@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,7 +11,9 @@ const CURRENT_DIR =
 const MOD_ROOT = resolve(CURRENT_DIR, "../../mod");
 const MOD_DIR = join(MOD_ROOT, "bot-chat");
 const SHEET_SIDE_DIR = join(MOD_ROOT, "bot-sheet-side");
+const DOCK_BADGE_DIR = join(MOD_ROOT, "herdr-dock-badge");
 const LAYOUT_PATH = join(MOD_ROOT, "layouts", "herdr-bot.json");
+const SYNC_MOD = resolve(MOD_ROOT, "../scripts/sync-mod.sh");
 const HERDR_APP_BIN = join(homedir(), ".local", "bin", "herdr-app");
 const CHECK_TIMEOUT_MS = 30_000;
 
@@ -43,8 +45,8 @@ function checkMod(modDir: string, overrideRole?: string) {
   try {
     const checkDir = join(root, basename(modDir));
     mkdirSync(checkDir);
-    const files = readdirSync(modDir).filter((file) => file.endsWith(".js"));
-    for (const file of [...files, "mod.json", "jsconfig.json"]) {
+    const files = readdirSync(modDir).filter((file) => file.endsWith(".js") || file === "mod.json" || file === "jsconfig.json");
+    for (const file of files) {
       copyFileSync(join(modDir, file), join(checkDir, file));
     }
     if (overrideRole) {
@@ -181,4 +183,58 @@ describe("GPUI Mod bot-chat & TUI-First Layout E2E static check", () => {
       checkMod(SHEET_SIDE_DIR);
     }, CHECK_TIMEOUT_MS + 1_000);
   }
+});
+
+describe("Herdr Dock Badge mod", () => {
+  it("uses the bottom spacer in the bundled Bot layout", () => {
+    const layout = JSON.parse(readFileSync(LAYOUT_PATH, "utf8")) as LayoutNode;
+    const work = layout.children?.find(({ id }) => id === "work");
+    expect(work?.children?.find(({ id }) => id === "work-bottom")?.content?.mod).toBe("herdr-dock-badge");
+  });
+
+  it("installs only the badge and mounts it without replacing a customized Bot layout", () => {
+    const appHome = mkdtempSync(join(tmpdir(), "herdr-dock-badge-"));
+    try {
+      mkdirSync(join(appHome, "layouts"));
+      const path = join(appHome, "layouts", "herdr-bot.json");
+      const tabs = { id: "custom-tabs", type: "stack", active: "bot-tabs" };
+      const spacer = { id: "work-bottom", type: "row", children: [], size: { px: 12 } };
+      const layout = { id: "root", type: "row", children: [{ id: "work", type: "column", children: [tabs, spacer] }] };
+      writeFileSync(path, JSON.stringify(layout));
+
+      const install = () => {
+        const result = spawnSync("bash", [SYNC_MOD, "--dock-badge"], {
+          env: { ...process.env, HERDR_APP_HOME: appHome },
+          encoding: "utf8",
+          timeout: CHECK_TIMEOUT_MS,
+        });
+        if (result.error) throw result.error;
+        expect({ status: result.status, stderr: result.stderr.trim() }).toEqual({ status: 0, stderr: "" });
+      };
+
+      install();
+      const modsPath = join(appHome, "mods");
+      expect(readdirSync(modsPath)).toEqual(["herdr-dock-badge"]);
+      for (const file of ["main.js", "mod.json"]) {
+        expect(readFileSync(join(modsPath, "herdr-dock-badge", file), "utf8")).toBe(readFileSync(join(DOCK_BADGE_DIR, file), "utf8"));
+      }
+      const mounted = JSON.parse(readFileSync(path, "utf8"));
+      expect(mounted).toEqual({
+        ...layout,
+        children: [{ id: "work", type: "column", children: [tabs, {
+          id: spacer.id, type: "block", content: { mod: "herdr-dock-badge" }, size: spacer.size,
+        }] }],
+      });
+
+      const inode = statSync(path).ino;
+      install();
+      expect(statSync(path).ino).toBe(inode);
+    } finally {
+      rmSync(appHome, { recursive: true, force: true });
+    }
+  });
+
+  it("passes herdr-app check for herdr-dock-badge with exit code 0 and zero errors", () => {
+    checkMod(DOCK_BADGE_DIR);
+  }, CHECK_TIMEOUT_MS + 1_000);
 });

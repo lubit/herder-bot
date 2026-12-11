@@ -17,11 +17,11 @@ function readExisting(path: string): ExistingFile | undefined {
   return { content: readFileSync(path, "utf8"), mode: info.mode & 0o777 };
 }
 
-function object(value: unknown, field: string): Readonly<Record<string, unknown>> {
+function object(value: unknown, field: string): Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     throw new Error(field + " must be a JSON object");
   }
-  return value as Readonly<Record<string, unknown>>;
+  return value as Record<string, unknown>;
 }
 
 function withoutLegacyProgram(existing: ExistingFile, hcBotBin: string): string {
@@ -76,6 +76,33 @@ function isLegacyTemplate(content: string): boolean {
     "---", "name: herdr-bot", "description: Open the Herdr Bot terminal workspace", "command", "---", "",
     "Use /board to view work, /workers to list terminals, and /help to see the available commands.", "",
   ].join("\n");
+}
+
+export function mountHerdrDockBadge(herdrAppHome: string): void {
+  const layoutPath = join(herdrAppHome, "layouts", "herdr-bot.json");
+  const existing = readExisting(layoutPath);
+  if (!existing) throw new Error("Herdr Bot layout is missing; run scripts/sync-mod.sh to install it.");
+
+  const layout = object(JSON.parse(existing.content), layoutPath);
+  let slot = layout;
+  for (const id of ["work", "work-bottom"]) {
+    const children = Array.isArray(slot.children) ? slot.children : [];
+    const child = children.find(node => node?.id === id);
+    if (!child) throw new Error("Missing layout block " + id + " in " + layoutPath);
+    slot = child;
+  }
+
+  const content = slot.content as { mod?: string } | undefined;
+  if (slot.type === "block" && content?.mod === "herdr-dock-badge") return;
+  if (slot.type !== "row" || slot.content !== undefined || !Array.isArray(slot.children) || slot.children.length > 0) {
+    throw new Error("Cannot replace the customized work-bottom block in " + layoutPath);
+  }
+
+  // Keep the existing spacer's dimensions and all other layout blocks.
+  delete slot.children;
+  slot.type = "block";
+  slot.content = { mod: "herdr-dock-badge" };
+  writeAtomic(layoutPath, JSON.stringify(layout, null, 2) + "\n", existing);
 }
 
 export function syncHerdrIntegration({ herdrAppHome, herdrCoreConfigDir, hcBotBin }: HerdrIntegrationOptions): void {
