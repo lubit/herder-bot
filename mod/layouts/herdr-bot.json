@@ -448,8 +448,10 @@
         },
         {
           "id": "work-bottom",
-          "type": "row",
-          "children": [],
+          "type": "block",
+          "content": {
+            "mod": "herdr-dock-badge"
+          },
           "size": {
             "px": 8
           }

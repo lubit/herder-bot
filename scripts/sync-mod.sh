@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 MOD_ROOT="$(cd "$(dirname "$0")/../mod" && pwd)"
-APP_HOME="$HOME/.config/herdr-app"
+APP_HOME="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 GPUI_TYPES="$APP_HOME/gpui-kit.d.ts"
 
 copy_if_changed() {
@@ -26,9 +26,12 @@ sync_mod() {
     rm -f -- "$destination"
   fi
   mkdir -p -- "$destination"
-  for file in "$source"/*.js "$source/mod.json" "$source/jsconfig.json"; do
+  for file in "$source"/*.js "$source/mod.json"; do
     copy_if_changed "$file" "$destination/${file##*/}"
   done
+  if [ -f "$source/jsconfig.json" ]; then
+    copy_if_changed "$source/jsconfig.json" "$destination/jsconfig.json"
+  fi
   for file in "$destination"/*.js; do
     if [ ! -f "$source/${file##*/}" ]; then
       rm -f -- "$file"
@@ -40,10 +43,21 @@ sync_mod() {
   printf 'Synced %s -> %s\n' "$source" "$destination"
 }
 
+if [ "${1:-}" = "--dock-badge" ]; then
+  sync_mod herdr-dock-badge
+  bun -e '
+    import { pathToFileURL } from "node:url";
+    const { mountHerdrDockBadge } = await import(pathToFileURL(process.argv[1]).href);
+    mountHerdrDockBadge(process.argv[2]);
+  ' -- "$MOD_ROOT/../src/core/herdr-integration.ts" "$APP_HOME"
+  exit 0
+fi
+
 sync_mod bot-chat
 if [ -d "$MOD_ROOT/bot-sheet-side" ]; then
   sync_mod bot-sheet-side
 fi
+sync_mod herdr-dock-badge
 
 LAYOUT="$MOD_ROOT/layouts/herdr-bot.json"
 if [ -f "$LAYOUT" ]; then
