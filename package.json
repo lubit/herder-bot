@@ -1,0 +1,23 @@
+{
+  "name": "herdr-bot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "hc-bot": "./bin/hc-bot.ts",
+    "hc-bot-wrap": "./bin/hc-bot-wrap.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "test:coverage": "bun test --coverage",
+    "typecheck": "bun x tsc --noEmit",
+    "daemon": "bun run ./bin/hc-bot.ts daemon run"
+  },
+  "dependencies": {
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "20.19.27",
+    "typescript": "5.9.3"
+  }
+}

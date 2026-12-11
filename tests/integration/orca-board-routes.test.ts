@@ -1,0 +1,359 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { loadConfig } from "../../src/core/config.ts";
+import { openDatabase, saveEpisode } from "../../src/core/db.ts";
+import { BrainEngine, DeterministicStreamModelProvider, FileSystemPromptFilesProvider, FtsMemoryRecallProvider } from "../../src/chat/brain.ts";
+import { HerdrLocalChannelAdapter, InboundHub } from "../../src/chat/channel.ts";
+import { SqliteChatStore } from "../../src/chat/contracts.ts";
+import { ChatServer } from "../../src/chat/server.ts";
+
+describe("Stage 6 Track E: Orca Board API (/v1/orca/board & /v1/orca/items/action)", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()?.();
+    }
+  });
+
+  async function startSeededServer() {
+    const root = mkdtempSync(join(tmpdir(), "herdr-bot-orca-board-"));
+    const configDir = join(root, "config");
+    const stateDir = join(root, "state");
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HERDR_BOT_CONFIG_DIR: configDir,
+      HERDR_BOT_STATE_DIR: stateDir,
+      HERDR_BOT_MODEL: "deterministic",
+    };
+    const config = loadConfig(env);
+    mkdirSync(config.botDir, { recursive: true });
+    mkdirSync(config.memoryDir, { recursive: true });
+    writeFileSync(join(config.botDir, "SOUL.md"), "# SOUL\nLocal-first Orca style bot.\n", "utf8");
+    writeFileSync(join(config.botDir, "MEMORY.md"), "# MEMORY\nKeep WAL enabled.\n", "utf8");
+    writeFileSync(join(config.memoryDir, "USER.md"), "# USER\nPrefers concise diffs.\n", "utf8");
+
+    const db = openDatabase(config.dbPath, { recoverRunning: false });
+    const now = Date.now();
+
+    // Seed chats + turns + workers
+    db.run(
+      `INSERT INTO chats(chat_id, channel, scope_repo, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+      "default", "herdr_local", "herdr-bot", now - 60_000, now - 10_000,
+    );
+    db.run(
+      `INSERT INTO chats(chat_id, channel, scope_repo, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+      "thread-wal", "herdr_local", "herdr-bot", now - 120_000, now - 20_000,
+    );
+    db.run(
+      `INSERT INTO chat_turns(turn_id, chat_id, client_msg_id, user_text, status, reply_md, started_at, completed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      "turn-1", "thread-wal", "msg-1", "Investigate SQLite WAL lock", "succeeded", "WAL fixed.", now - 25_000, now - 20_000,
+    );
+    db.run(
+      `INSERT INTO bot_work(work_id, source, external_id, generation, run_id, attempt_id, host_id, terminal_id, human_kept, current, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      "work-1", "chat", "default", 1, "run-1", "att-1", "local", "t99", 0, 1, now - 5_000,
+    );
+
+    // Seed episodes
+    saveEpisode(db, {
+      episode_id: "ep-1", host_id: "local", space_id: "sp-1", repo_slug: "herdr-bot",
+      harness: "claude-code", title: "SQLite WAL deadlock fix", goal: "Fix busy timeout",
+      verified_level: "verified", summary_md: "Enabled busy_timeout=5000", pitfalls_md: null,
+      user_corrections_json: null, git_commits_json: null, md_path: join(config.memoryDir, "ep-1.md"),
+      deleted_at: null, created_at: now - 30_000,
+    });
+    saveEpisode(db, {
+      episode_id: "ep-2", host_id: "local", space_id: "sp-1", repo_slug: "herdr-bot",
+      harness: "codex", title: "Avoid raw HTML in GPUI markdown", goal: "Prevent XSS",
+      verified_level: "pitfall", summary_md: "Always pass raw_html(false)", pitfalls_md: "raw_html(true) breaks layout",
+      user_corrections_json: null, git_commits_json: null, md_path: join(config.memoryDir, "ep-2.md"),
+      deleted_at: null, created_at: now - 15_000,
+    });
+
+    // Seed candidate & active skill
+    const manifestPath = join(config.memoryDir, "skills", "_candidates", "wal-guard", "v1", "manifest.json");
+    mkdirSync(join(config.memoryDir, "skills", "_candidates", "wal-guard", "v1"), { recursive: true });
+    writeFileSync(manifestPath, JSON.stringify({ skill_slug: "wal-guard", version: 1 }), "utf8");
+    db.run(
+      `INSERT INTO skills_registry(skill_slug, version, artifact_kind, repo_scope, status, oracle_cmd, manifest_path, source_episodes_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      "wal-guard", 1, "skill", "herdr-bot", "shadow", "bun test", manifestPath, JSON.stringify(["ep-1"]), now - 40_000,
+    );
+    db.run(
+      `INSERT INTO skills_registry(skill_slug, version, artifact_kind, repo_scope, status, oracle_cmd, manifest_path, source_episodes_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      "lint-check", 2, "script", "*", "active", "bun run typecheck", manifestPath, JSON.stringify(["ep-2"]), now - 50_000,
+    );
+    db.run(
+      `INSERT INTO autonomy_grants(skill_slug, repo_scope, level, active_version, total_runs, consecutive_clean_passes, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      "lint-check", "*", 3, 2, 6, 4, now - 10_000,
+    );
+
+    // Seed 4-state bot_items (including 7 closed items to test remaining_closed)
+    const items: Array<[string, string, string, string, Record<string, unknown>]> = [
+      ["item-ny-1", "skill_proposal", "needs_you", "Adopt wal-guard v1", { skill_slug: "wal-guard", version: 1, repo_scope: "herdr-bot" }],
+      ["item-ny-2", "approval", "needs_you", "Approve PR merge", { terminal_id: "t99" }],
+      ["item-wip-1", "task", "working", "Refactor sidebar tree", { terminal_id: "t99", repo: "herdr-bot" }],
+      ["item-plan-1", "task", "waiting", "Add dark mode contrast check", {}],
+      ["item-c-1", "task", "done", "Closed 1", {}],
+      ["item-c-2", "task", "done", "Closed 2", {}],
+      ["item-c-3", "task", "done", "Closed 3", {}],
+      ["item-c-4", "task", "done", "Closed 4", {}],
+      ["item-c-5", "task", "done", "Closed 5", {}],
+      ["item-c-6", "task", "canceled", "Closed 6", {}],
+      ["item-c-7", "task", "done", "Closed 7", {}],
+    ];
+    for (let i = 0; i < items.length; i += 1) {
+      const [itemId, kind, status, title, payload] = items[i]!;
+      db.run(
+        `INSERT INTO bot_items(item_id, chat_id, kind, status, title, payload_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        itemId, "default", kind, status, title, JSON.stringify(payload), now - (items.length - i) * 1000, now - (items.length - i) * 1000,
+      );
+    }
+
+    const store = new SqliteChatStore(db, { secrets: config.bot.dlp.secrets });
+    const hub = new InboundHub();
+    const adapter = new HerdrLocalChannelAdapter();
+    hub.register(adapter);
+    const brain = new BrainEngine({
+      store, hub, modelProvider: new DeterministicStreamModelProvider(),
+      promptFiles: new FileSystemPromptFilesProvider({
+        soulPath: join(config.botDir, "SOUL.md"),
+        memoryPath: join(config.botDir, "MEMORY.md"),
+        userPath: join(config.memoryDir, "USER.md"),
+      }),
+      memoryRecall: new FtsMemoryRecallProvider(db),
+    });
+    const server = new ChatServer({
+      store, hub, localAdapter: adapter, brain, db,
+      botDir: config.botDir, memoryDir: config.memoryDir,
+      endpointPath: join(stateDir, "endpoint.json"),
+      host: "127.0.0.1", port: 0,
+    });
+    const started = await server.start();
+    cleanups.push(async () => {
+      await server.stop();
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    });
+    return { started, db, adapter };
+  }
+
+  it("requires auth and returns full 4-state board, bot tree, skills, episodes, and files from GET /v1/orca/board", async () => {
+    const { started } = await startSeededServer();
+    const base = `http://127.0.0.1:${started.port}`;
+
+    const unauth = await fetch(`${base}/v1/orca/board`);
+    expect(unauth.status).toBe(401);
+
+    const res = await fetch(`${base}/v1/orca/board`, {
+      headers: { Authorization: `Bearer ${started.token}` },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, any>;
+
+    expect(body.ok).toBe(true);
+    expect(Array.isArray(body.bots)).toBe(true);
+    expect(body.bots[0].name).toBe("Herdr Bot");
+    expect(body.bots[0].status).toBe("needs_you");
+    expect(body.bots[0].needs_you_count).toBe(2);
+    expect(body.bots[0].working_count).toBe(1);
+    expect(body.bots[0].home_chat.workers.length).toBe(1);
+    expect(body.bots[0].home_chat.workers[0].terminal_id).toBe("t99");
+    expect(body.bots[0].home_chat.workers[0].branch).toBe("bot/run-1");
+    expect(body.bots[0].threads.some((t: any) => t.chat_id === "thread-wal")).toBe(true);
+
+    expect(body.board.needs_you.length).toBe(2);
+    expect(body.board.needs_you[0].version).toBe(1);
+    expect(String(body.board.needs_you[0].short_id).startsWith("#")).toBe(true);
+    expect(body.board.in_progress.length).toBe(1);
+    expect(body.board.planned.length).toBe(1);
+    expect(body.board.closed.length).toBe(5);
+    expect(body.board.remaining_closed).toBe(2);
+
+    expect(body.skills.length).toBe(2);
+    expect(body.skills.find((s: any) => s.skill_slug === "lint-check").level).toBe(3);
+
+    expect(body.episodes_summary.total).toBe(2);
+    expect(body.episodes_summary.verified).toBe(1);
+    expect(body.episodes_summary.pitfall).toBe(1);
+    expect(body.recent_episodes.length).toBe(2);
+
+    expect(body.files.soul.exists).toBe(true);
+    expect(body.files.soul.preview).toContain("Orca style bot");
+    expect(body.files.memory.preview).toContain("WAL enabled");
+    expect(body.files.user.preview).toContain("concise diffs");
+
+    // Verify closed_limit expansion for "Show N more"
+    const resAll = await fetch(`${base}/v1/orca/board?closed_limit=20`, {
+      headers: { Authorization: `Bearer ${started.token}` },
+    });
+    const bodyAll = (await resAll.json()) as Record<string, any>;
+    expect(bodyAll.board.closed.length).toBe(7);
+    expect(bodyAll.board.remaining_closed).toBe(0);
+  });
+
+  it("handles POST /v1/orca/items/action (adopt, defer, approve, close) and broadcasts board update events", async () => {
+    const { started, adapter } = await startSeededServer();
+    const base = `http://127.0.0.1:${started.port}`;
+    const headers = { "Content-Type": "application/json", Authorization: `Bearer ${started.token}` };
+
+    const received: Array<{ kind: string; payload: Record<string, unknown> }> = [];
+    const unsub = adapter.subscribe((env) => received.push({ kind: env.event.kind, payload: env.event.payload }));
+    cleanups.push(unsub);
+
+    // 1) adopt skill_proposal -> done + skill activated
+    const adoptRes = await fetch(`${base}/v1/orca/items/action`, {
+      method: "POST", headers,
+      body: JSON.stringify({ item_id: "item-ny-1", action: "adopt" }),
+    });
+    expect(adoptRes.status).toBe(200);
+    const adoptJson = (await adoptRes.json()) as Record<string, unknown>;
+    expect(adoptJson.ok).toBe(true);
+    expect(adoptJson.item_id).toBe("item-ny-1");
+    expect(adoptJson.action).toBe("adopt");
+    expect(adoptJson.status).toBe("done");
+
+    // 2) defer approval -> waiting (Planned)
+    const deferRes = await fetch(`${base}/v1/orca/items/action`, {
+      method: "POST", headers,
+      body: JSON.stringify({ item_id: "item-ny-2", action: "defer" }),
+    });
+    expect(deferRes.status).toBe(200);
+    const deferJson = (await deferRes.json()) as Record<string, unknown>;
+    expect(deferJson.ok).toBe(true);
+    expect(deferJson.status).toBe("waiting");
+
+    // 3) start planned task -> working (In progress) with version bump
+    const startRes = await fetch(`${base}/v1/orca/items/action`, {
+      method: "POST", headers,
+      body: JSON.stringify({ item_id: "item-plan-1", action: "start", expected_version: 1 }),
+    });
+    expect(startRes.status).toBe(200);
+    const startJson = (await startRes.json()) as Record<string, unknown>;
+    expect(startJson.ok).toBe(true);
+    expect(startJson.status).toBe("working");
+    expect(startJson.version).toBe(2);
+
+    // 4) stale expected_version -> 409 version_conflict
+    const conflictRes = await fetch(`${base}/v1/orca/items/action`, {
+      method: "POST", headers,
+      body: JSON.stringify({ item_id: "item-plan-1", action: "close", expected_version: 1 }),
+    });
+    expect(conflictRes.status).toBe(409);
+    expect(((await conflictRes.json()) as Record<string, unknown>).error).toBe("version_conflict");
+
+    // 5) close working item -> done, cancel another -> canceled
+    const closeRes = await fetch(`${base}/v1/orca/items/action`, {
+      method: "POST", headers,
+      body: JSON.stringify({ item_id: "item-wip-1", action: "close", choice: "ship-it" }),
+    });
+    expect(closeRes.status).toBe(200);
+    const closeJson = (await closeRes.json()) as Record<string, unknown>;
+    expect(closeJson.ok).toBe(true);
+    expect(closeJson.status).toBe("done");
+
+    const cancelRes = await fetch(`${base}/v1/orca/items/action`, {
+      method: "POST", headers,
+      body: JSON.stringify({ item_id: "item-ny-2", action: "cancel" }),
+    });
+    expect(cancelRes.status).toBe(200);
+    expect(((await cancelRes.json()) as Record<string, unknown>).status).toBe("canceled");
+
+    // 6) missing item -> 404
+    const missingRes = await fetch(`${base}/v1/orca/items/action`, {
+      method: "POST", headers,
+      body: JSON.stringify({ item_id: "nonexistent", action: "close" }),
+    });
+    expect(missingRes.status).toBe(404);
+
+    // Verify board state reflects transitions, choice persistence, and broadcast events
+    const afterBoard = (await (await fetch(`${base}/v1/orca/board?closed_limit=20`, { headers })).json()) as Record<string, any>;
+    expect(afterBoard.board.needs_you.length).toBe(0);
+    expect(afterBoard.board.in_progress.length).toBe(1);
+    expect(afterBoard.board.in_progress[0].item_id).toBe("item-plan-1");
+    expect(afterBoard.board.in_progress[0].version).toBe(2);
+    const closedWip = afterBoard.board.closed.find((i: any) => i.item_id === "item-wip-1");
+    expect(closedWip?.payload?.choice).toBe("ship-it");
+    expect(received.filter((e) => e.kind === "board_item_updated").length).toBe(5);
+  });
+
+  it("enforces DLP redaction, rejects symlink docs, validates proposal payload, and discovers multiple bots", async () => {
+    const { started, db } = await startSeededServer();
+    const base = `http://127.0.0.1:${started.port}`;
+    const headers = { "Content-Type": "application/json", Authorization: `Bearer ${started.token}` };
+    const secret = "sk-ant-api03-SECRETTOKEN1234567890ABCDEF";
+
+    // Inspect current files to find dirs
+    const initBoard = (await (await fetch(`${base}/v1/orca/board`, { headers })).json()) as Record<string, any>;
+    const soulPath = String(initBoard.files.soul.path);
+    const userPath = String(initBoard.files.user.path);
+    const botsRoot = dirname(dirname(soulPath));
+
+    // Inject secret into SOUL.md and replace USER.md with a symlink to a secret file
+    writeFileSync(soulPath, `# SOUL\nUse key ${secret}\n`, "utf8");
+    const leakTarget = join(dirname(userPath), "secret-target.txt");
+    writeFileSync(leakTarget, `top secret ${secret}\n`, "utf8");
+    rmSync(userPath, { force: true });
+    symlinkSync(leakTarget, userPath);
+
+    // Add a second bot directory + a symlinked bot directory (must be ignored)
+    const reviewerDir = join(botsRoot, "reviewer");
+    mkdirSync(reviewerDir, { recursive: true });
+    writeFileSync(join(reviewerDir, "bot.toml"), 'name = "PR Reviewer"\n', "utf8");
+    symlinkSync(reviewerDir, join(botsRoot, "symlink-bot"));
+
+    const now = Date.now();
+    db.run(
+      `INSERT INTO chats(chat_id, channel, scope_repo, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+      "reviewer:pr-42", "herdr_local", "herdr-bot", now, now,
+    );
+    db.run(
+      `INSERT INTO chat_turns(turn_id, chat_id, client_msg_id, user_text, status, started_at, completed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      "turn-rev-1", "reviewer:pr-42", "m-rev-1", `Review PR with ${secret}`, "succeeded", now, now,
+    );
+    saveEpisode(db, {
+      episode_id: "ep-secret", host_id: "local", space_id: "sp-1", repo_slug: "herdr-bot",
+      harness: "claude-code", title: `Leak ${secret}`, goal: "Test DLP",
+      verified_level: "pitfall", summary_md: `Summary ${secret}`, pitfalls_md: `Pitfall ${secret}`,
+      user_corrections_json: null, git_commits_json: null, md_path: join(dirname(userPath), "ep-secret.md"),
+      deleted_at: null, created_at: now + 1000,
+    });
+    db.run(
+      `INSERT INTO bot_items(item_id, chat_id, kind, status, title, payload_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      "item-bad-prop", "default", "skill_proposal", "needs_you",
+      `Proposal ${secret}`, JSON.stringify({ api_key: secret, bad: true }), now + 2000, now + 2000,
+    );
+
+    const board = (await (await fetch(`${base}/v1/orca/board`, { headers })).json()) as Record<string, any>;
+    const serialized = JSON.stringify(board);
+    expect(serialized).not.toContain(secret);
+    expect(board.files.soul.preview).toContain("[REDACTED]");
+    expect(board.files.user.exists).toBe(false);
+    expect(board.files.user.preview).toBe("");
+
+    // Multi-bot discovery: main first, reviewer second, symlink-bot ignored
+    expect(board.bots.map((b: any) => b.id)).toEqual(["main", "reviewer"]);
+    expect(board.bots[1].name).toBe("PR Reviewer");
+    expect(board.bots[1].threads.some((t: any) => t.chat_id === "reviewer:pr-42")).toBe(true);
+    expect(board.bots[1].threads[0].title).toContain("[REDACTED]");
+
+    // Invalid skill_proposal payload must return 400 and stay needs_you
+    const badAdopt = await fetch(`${base}/v1/orca/items/action`, {
+      method: "POST", headers,
+      body: JSON.stringify({ item_id: "item-bad-prop", action: "adopt" }),
+    });
+    expect(badAdopt.status).toBe(400);
+    expect(((await badAdopt.json()) as Record<string, unknown>).error).toBe("invalid_proposal_payload");
+    const stillPending = db.query<{ status: string }>("SELECT status FROM bot_items WHERE item_id = ?").get("item-bad-prop");
+    expect(stillPending?.status).toBe("needs_you");
+  });
+});

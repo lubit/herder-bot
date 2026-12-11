@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.DS_Store
+.env
+.env.*
+.claude/
+.ai-coding/
+.harness/
+*.png
+*.sqlite*
+.tmp-*
+mod/*/gpui-kit.d.ts

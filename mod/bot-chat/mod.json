@@ -1,0 +1,27 @@
+{
+  "place": "none",
+  "title": "Bot Chat",
+  "focusable": true,
+  "overlay": {
+    "width": 420,
+    "height": 620
+  },
+  "palette": [
+    {
+      "title": "Bot Chat: Open",
+      "command": "mod.open",
+      "args": { "name": "bot-chat" },
+      "words": "bot chat assistant herdr"
+    },
+    {
+      "title": "Bot Chat: Focus Input",
+      "command": "bot-chat.focus",
+      "words": "bot chat focus input"
+    },
+    {
+      "title": "Bot Chat: New Thread",
+      "command": "bot-chat.new_thread",
+      "words": "bot chat reset new thread"
+    }
+  ]
+}
