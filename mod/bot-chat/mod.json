@@ -14,9 +14,9 @@
       "words": "bot chat assistant herdr"
     },
     {
-      "title": "Bot Chat: Focus Input",
+      "title": "Bot Chat: Focus Active Thread",
       "command": "bot-chat.focus",
-      "words": "bot chat focus input"
+      "words": "bot chat focus terminal agent"
     },
     {
       "title": "Bot Chat: New Thread",

@@ -1,0 +1,686 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { stripVTControlCharacters } from "node:util";
+import { redactText } from "../core/redact.ts";
+import type { ModelStreamChunk, ModelStreamRequest } from "./contracts.ts";
+
+type JsonObject = Record<string, unknown>;
+
+export interface ParsedFrame {
+  readonly chunks: readonly ModelStreamChunk[];
+  readonly completed?: true;
+}
+
+export type FrameParserFactory = () => (frame: JsonObject) => ParsedFrame | undefined;
+
+export interface NdjsonSessionSpec {
+  readonly kind: "ndjson";
+  readonly provider: string;
+  readonly key: string;
+  readonly binary: string;
+  readonly args: readonly string[];
+  readonly cwd?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly secrets?: readonly string[];
+  readonly createParser: FrameParserFactory;
+  readonly formatInput: (request: ModelStreamRequest, isFirstTurn: boolean) => string;
+}
+
+export interface CodexAppServerSpec {
+  readonly kind: "codex-app-server";
+  readonly provider: "codex";
+  readonly key: string;
+  readonly binary: string;
+  readonly model: string;
+  readonly frozenPrefix: string;
+  readonly cwd?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly secrets?: readonly string[];
+  readonly formatInput: (request: ModelStreamRequest, isFirstTurn: boolean) => string;
+}
+
+export type PersistentSessionSpec = NdjsonSessionSpec | CodexAppServerSpec;
+
+export interface PersistentCliPoolOptions {
+  readonly idleTtlMs?: number;
+  readonly maxSessions?: number;
+  readonly interruptGraceMs?: number;
+}
+
+const STDERR_TAIL_BYTES = 4096;
+const DEFAULT_IDLE_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_MAX_SESSIONS = 8;
+const DEFAULT_INTERRUPT_GRACE_MS = 500;
+const HANDSHAKE_TIMEOUT_MS = 15_000;
+
+function asObject(value: unknown): JsonObject | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as JsonObject) : undefined;
+}
+
+function asText(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function killProcessTree(child: ChildProcessWithoutNullStreams, hasProcessGroup: boolean): void {
+  try {
+    if (child.pid !== undefined && hasProcessGroup) {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+        return;
+      } catch {
+        // macOS can report EPERM for a group whose leader is already exiting.
+      }
+    }
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+      // Best-effort cleanup during teardown.
+    }
+  } finally {
+    child.stdin.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
+  }
+}
+
+class JsonLineProcess {
+  readonly child: ChildProcessWithoutNullStreams;
+  private readonly hasProcessGroup = process.platform !== "win32";
+  private readonly queue: JsonObject[] = [];
+  private waiter: ((frame: JsonObject | null) => void) | null = null;
+  private decoder = new TextDecoder("utf-8");
+  private buffer = "";
+  private stderrTail = Buffer.alloc(0);
+  private closed = false;
+  private stopping = false;
+  private ioError: Error | undefined;
+  private exitInfo: { readonly code: number | null; readonly signal: NodeJS.Signals | null } | null = null;
+  private readonly onClosedCallbacks = new Set<() => void>();
+
+  constructor(
+    readonly binary: string,
+    readonly args: readonly string[],
+    options: { readonly cwd?: string; readonly env?: NodeJS.ProcessEnv },
+  ) {
+    this.child = spawn(binary, args, {
+      cwd: options.cwd,
+      detached: this.hasProcessGroup,
+      stdio: ["pipe", "pipe", "pipe"],
+      ...(options.env ? { env: { ...process.env, ...options.env } } : {}),
+    });
+    this.child.stdout.on("data", (chunk: Buffer) => this.handleStdout(chunk));
+    this.child.stderr.on("data", (chunk: Buffer) => {
+      const tail = chunk.subarray(-STDERR_TAIL_BYTES);
+      const keepFrom = Math.min(this.stderrTail.length, Math.max(0, this.stderrTail.length + tail.length - STDERR_TAIL_BYTES));
+      this.stderrTail = Buffer.concat([this.stderrTail.subarray(keepFrom), tail]);
+    });
+    this.child.on("error", (err) => this.fail(this.stopping ? "could not stop CLI" : "spawn failed", err));
+    this.child.stdin.on("error", (err) => this.fail("stdin failed", err));
+    this.child.stderr.on("error", (err) => this.fail("stderr failed", err));
+    this.child.once("close", (code, signal) => {
+      this.flushTail();
+      this.closed = true;
+      this.exitInfo = { code, signal };
+      const wake = this.waiter;
+      this.waiter = null;
+      wake?.(null);
+      for (const cb of this.onClosedCallbacks) cb();
+      this.onClosedCallbacks.clear();
+    });
+  }
+
+  get alive(): boolean {
+    return !this.closed && !this.stopping && !this.ioError && this.child.exitCode === null && this.child.signalCode === null;
+  }
+
+  get failure(): Error | undefined {
+    return this.ioError;
+  }
+
+  get exit(): { readonly code: number | null; readonly signal: NodeJS.Signals | null } | null {
+    return this.exitInfo;
+  }
+
+  onClose(cb: () => void): void {
+    if (this.closed) { cb(); return; }
+    this.onClosedCallbacks.add(cb);
+  }
+
+  resetTurnDiagnostics(): void {
+    this.stderrTail = Buffer.alloc(0);
+  }
+
+  formatError(provider: string, err: unknown, secrets?: readonly string[]): Error {
+    const detail = stripVTControlCharacters(this.stderrTail.toString("utf8")).trim();
+    const message = errorMessage(this.ioError ?? err) + (detail ? "\n" + detail : "");
+    return new Error(provider + ": " + redactText(message, secrets));
+  }
+
+  writeLine(line: string): void {
+    if (!this.alive || this.child.stdin.destroyed || !this.child.stdin.writable) {
+      throw this.ioError ?? new Error("CLI session is closed");
+    }
+    this.child.stdin.write(line.endsWith("\n") ? line : line + "\n", "utf8");
+  }
+
+  drainBufferedFrames(handler: (frame: JsonObject) => void): void {
+    while (this.queue.length > 0) {
+      handler(this.queue.shift()!);
+    }
+  }
+
+  nextFrame(signal?: AbortSignal): Promise<JsonObject | null> {
+    if (this.queue.length > 0) return Promise.resolve(this.queue.shift()!);
+    if (this.closed || this.ioError) return Promise.resolve(null);
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    return new Promise<JsonObject | null>((resolve, reject) => {
+      const onAbort = () => {
+        if (this.waiter === finish) this.waiter = null;
+        reject(signal!.reason);
+      };
+      const finish = (frame: JsonObject | null) => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(frame);
+      };
+      this.waiter = finish;
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  dispose(): void {
+    if (this.stopping || this.closed) return;
+    this.stopping = true;
+    killProcessTree(this.child, this.hasProcessGroup);
+    const wake = this.waiter;
+    this.waiter = null;
+    wake?.(null);
+  }
+
+  private pushLine(line: string): void {
+    if (!line.trimStart().startsWith("{")) return;
+    let parsed: JsonObject | undefined;
+    try { parsed = asObject(JSON.parse(line)); } catch { return; }
+    if (!parsed) return;
+    if (this.waiter) {
+      const wake = this.waiter;
+      this.waiter = null;
+      wake(parsed);
+    } else {
+      this.queue.push(parsed);
+    }
+  }
+
+  private handleStdout(chunk: Buffer): void {
+    this.buffer += this.decoder.decode(chunk, { stream: true });
+    const lines = this.buffer.split("\n");
+    this.buffer = lines.pop() ?? "";
+    for (const line of lines) this.pushLine(line);
+  }
+
+  private flushTail(): void {
+    const tail = this.buffer + this.decoder.decode();
+    this.buffer = "";
+    if (tail) this.pushLine(tail);
+  }
+
+  private fail(where: string, err: Error): void {
+    this.ioError ??= new Error(where + ": " + err.message);
+    this.dispose();
+  }
+}
+
+interface PoolEntry {
+  readonly chatId: string;
+  readonly spec: PersistentSessionSpec;
+  readonly proc: JsonLineProcess;
+  busy: boolean;
+  turnsCompleted: number;
+  lastUsedAt: number;
+  lastModel: string;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  // Codex app-server handshake state.
+  codexReady?: Promise<string>;
+  codexThreadId?: string;
+  nextRpcId: number;
+}
+
+function codexToolEvent(method: string, item: JsonObject, secrets?: readonly string[]): ModelStreamChunk | undefined {
+  const type = asText(item.type);
+  const normalized = type === "commandExecution" ? "command_execution"
+    : type === "mcpToolCall" ? "mcp_tool_call"
+    : type === "fileChange" ? "file_change"
+    : type;
+  if (normalized !== "command_execution" && normalized !== "mcp_tool_call" && normalized !== "file_change") return;
+  const id = asText(item.id);
+  const tool = asText(item.tool) || asText(item.name) || normalized;
+  const paths = Array.isArray(item.changes) ? item.changes.map((c) => asText(asObject(c)?.path)).filter(Boolean) : [];
+  const rawCommand = Array.isArray(item.command) ? item.command.map(asText).join(" ") : asText(item.command);
+  const description = rawCommand || asText(item.path) || paths.join(", ");
+  const summary = redactText(stripVTControlCharacters(description), secrets).slice(0, 120);
+  const exitCode = typeof item.exitCode === "number" ? item.exitCode : typeof item.exit_code === "number" ? item.exit_code : 0;
+  const failed = item.status === "failed" || exitCode > 0;
+  return {
+    kind: "tool_event",
+    payload: {
+      ...(id ? { id } : {}),
+      tool,
+      ...(summary ? { summary } : {}),
+      state: method === "item/started" ? "running" : failed ? "error" : "done",
+    },
+  };
+}
+
+function extractAgentMessageText(item: JsonObject): string {
+  const direct = asText(item.text);
+  if (direct) return direct;
+  if (!Array.isArray(item.content)) return "";
+  return item.content.map((part) => {
+    const block = asObject(part);
+    return asText(block?.text);
+  }).join("");
+}
+
+export class PersistentCliPool {
+  private readonly entries = new Map<string, PoolEntry>();
+  private readonly idleTtlMs: number;
+  private readonly maxSessions: number;
+  private readonly interruptGraceMs: number;
+
+  constructor(options: PersistentCliPoolOptions = {}) {
+    this.idleTtlMs = options.idleTtlMs ?? DEFAULT_IDLE_TTL_MS;
+    this.maxSessions = Math.max(1, options.maxSessions ?? DEFAULT_MAX_SESSIONS);
+    this.interruptGraceMs = options.interruptGraceMs ?? DEFAULT_INTERRUPT_GRACE_MS;
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  warm(chatId: string, spec: PersistentSessionSpec): void {
+    const existing = this.entries.get(chatId);
+    if (existing && existing.spec.key === spec.key && existing.proc.alive) {
+      this.touchIdle(existing);
+      return;
+    }
+    if (existing?.busy) return;
+    if (existing) this.evict(chatId);
+    const entry = this.spawnEntry(chatId, spec);
+    if (spec.kind === "codex-app-server") {
+      entry.codexReady = this.initCodex(entry).catch((error) => {
+        if (this.entries.get(chatId) === entry) this.evict(chatId);
+        throw error;
+      });
+      void entry.codexReady.catch(() => undefined);
+    }
+    this.touchIdle(entry);
+  }
+
+  closeChat(chatId: string): void {
+    this.evict(chatId);
+  }
+
+  closeAll(): void {
+    for (const chatId of [...this.entries.keys()]) {
+      this.evict(chatId);
+    }
+  }
+
+  async *stream(chatId: string, spec: PersistentSessionSpec, request: ModelStreamRequest, signal?: AbortSignal): AsyncIterable<ModelStreamChunk> {
+    signal?.throwIfAborted();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const existing = this.entries.get(chatId);
+      const canReuse = Boolean(existing && existing.spec.key === spec.key && existing.proc.alive && !existing.busy);
+      if (existing && !canReuse) {
+        if (existing.busy) throw new Error(spec.provider + ": session is already running a turn for chat " + chatId);
+        this.evict(chatId);
+      }
+      const entry = canReuse ? existing! : this.spawnEntry(chatId, spec);
+      this.clearIdle(entry);
+      entry.busy = true;
+      entry.lastUsedAt = Date.now();
+      entry.proc.resetTurnDiagnostics();
+      let emitted = false;
+      let completed = false;
+      try {
+        const gen = spec.kind === "codex-app-server"
+          ? this.runCodexTurn(entry, spec, request, signal)
+          : this.runNdjsonTurn(entry, spec, request, signal);
+        for await (const chunk of gen) {
+          if (chunk.kind === "meta" && chunk.model) entry.lastModel = chunk.model;
+          else emitted = true;
+          yield chunk;
+        }
+        completed = true;
+        entry.turnsCompleted += 1;
+        entry.lastUsedAt = Date.now();
+        return;
+      } catch (error) {
+        this.evictIfCurrent(chatId, entry);
+        signal?.throwIfAborted();
+        // If a previously warm process died before producing output, respawn once with full history.
+        if (canReuse && !emitted && attempt === 0) continue;
+        throw error instanceof Error && error.message.startsWith(spec.provider + ": ")
+          ? error
+          : entry.proc.formatError(spec.provider, error, spec.secrets);
+      } finally {
+        entry.busy = false;
+        if (completed && entry.proc.alive && this.entries.get(chatId) === entry) {
+          this.touchIdle(entry);
+        } else if (!completed) {
+          this.evictIfCurrent(chatId, entry);
+        }
+      }
+    }
+  }
+
+  private spawnEntry(chatId: string, spec: PersistentSessionSpec): PoolEntry {
+    this.evictOverflow(chatId);
+    const args = spec.kind === "codex-app-server" ? ["app-server"] : spec.args;
+    const proc = new JsonLineProcess(spec.binary, args, { cwd: spec.cwd, env: spec.env });
+    const entry: PoolEntry = {
+      chatId, spec, proc, busy: false, turnsCompleted: 0, lastUsedAt: Date.now(), lastModel: "", idleTimer: null, nextRpcId: 1,
+    };
+    this.entries.set(chatId, entry);
+    proc.onClose(() => {
+      if (!entry.busy) this.evictIfCurrent(chatId, entry);
+    });
+    return entry;
+  }
+
+  private evictOverflow(incomingChatId: string): void {
+    while (this.entries.size >= this.maxSessions) {
+      let oldest: PoolEntry | undefined;
+      for (const candidate of this.entries.values()) {
+        if (candidate.chatId === incomingChatId || candidate.busy) continue;
+        if (!oldest || candidate.lastUsedAt < oldest.lastUsedAt) oldest = candidate;
+      }
+      if (!oldest) break;
+      this.evict(oldest.chatId);
+    }
+  }
+
+  private clearIdle(entry: PoolEntry): void {
+    if (entry.idleTimer !== null) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+  }
+
+  private touchIdle(entry: PoolEntry): void {
+    this.clearIdle(entry);
+    entry.idleTimer = setTimeout(() => {
+      if (!entry.busy) this.evictIfCurrent(entry.chatId, entry);
+    }, this.idleTtlMs);
+    entry.idleTimer.unref?.();
+  }
+
+  private evictIfCurrent(chatId: string, entry: PoolEntry): void {
+    if (this.entries.get(chatId) === entry) this.evict(chatId);
+    else {
+      this.clearIdle(entry);
+      entry.proc.dispose();
+    }
+  }
+
+  private evict(chatId: string): void {
+    const entry = this.entries.get(chatId);
+    if (!entry) return;
+    this.entries.delete(chatId);
+    this.clearIdle(entry);
+    entry.proc.dispose();
+  }
+
+  private async *runNdjsonTurn(
+    entry: PoolEntry,
+    spec: NdjsonSessionSpec,
+    request: ModelStreamRequest,
+    signal?: AbortSignal,
+  ): AsyncIterable<ModelStreamChunk> {
+    const parser = spec.createParser();
+    // Consume any early init frame emitted right after prewarm spawn.
+    entry.proc.drainBufferedFrames((frame) => {
+      try {
+        const parsed = parser(frame);
+        for (const chunk of parsed?.chunks ?? []) {
+          if (chunk.kind === "meta" && chunk.model) entry.lastModel = chunk.model;
+        }
+      } catch {
+        // Ignore stale diagnostic frame prior to turn submission.
+      }
+    });
+    if (entry.lastModel) {
+      yield { kind: "meta", provider: spec.provider, model: entry.lastModel };
+    }
+    const isFirstTurn = entry.turnsCompleted === 0;
+    entry.proc.writeLine(spec.formatInput(request, isFirstTurn));
+
+    let hasReply = false;
+    let completed = false;
+    while (true) {
+      const frame = await entry.proc.nextFrame(signal);
+      if (frame === null) break;
+      signal?.throwIfAborted();
+      const parsed = parser(frame);
+      if (!parsed) continue;
+      for (const chunk of parsed.chunks) {
+        if (chunk.kind === "delta" && chunk.text) hasReply = true;
+        if (chunk.kind === "meta" && chunk.model && chunk.model === entry.lastModel) continue;
+        yield chunk;
+      }
+      if (parsed.completed) {
+        completed = true;
+        break;
+      }
+    }
+    signal?.throwIfAborted();
+    if (entry.proc.failure) throw entry.proc.failure;
+    if (!completed) {
+      const exit = entry.proc.exit;
+      if (exit && exit.code !== 0) {
+        throw new Error(exit.signal ? "terminated by " + exit.signal : "exited with code " + exit.code);
+      }
+      throw new Error("session closed before completing the turn");
+    }
+    if (!hasReply) throw new Error("returned no reply text");
+  }
+
+  private rejectServerRequest(entry: PoolEntry, frame: JsonObject): boolean {
+    if (frame.id !== undefined && typeof frame.method === "string") {
+      try {
+        entry.proc.writeLine(JSON.stringify({
+          jsonrpc: "2.0",
+          id: frame.id,
+          error: { code: -32601, message: "Interactive server request unsupported in headless Bot session: " + frame.method },
+        }));
+      } catch {
+        // Write errors surface via JsonLineProcess failure handler.
+      }
+      return true;
+    }
+    return false;
+  }
+
+  private async rpcCall(entry: PoolEntry, method: string, params: JsonObject, signal?: AbortSignal): Promise<JsonObject> {
+    const id = entry.nextRpcId++;
+    entry.proc.writeLine(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+    const timeout = AbortSignal.timeout(HANDSHAKE_TIMEOUT_MS);
+    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    while (true) {
+      const frame = await entry.proc.nextFrame(combined);
+      if (frame === null) throw entry.proc.failure ?? new Error("codex app-server closed during " + method);
+      if (this.rejectServerRequest(entry, frame)) continue;
+      if (frame.id !== id) continue;
+      const err = asObject(frame.error);
+      if (err) throw new Error(asText(err.message) || method + " failed");
+      return asObject(frame.result) ?? {};
+    }
+  }
+
+  private async initCodex(entry: PoolEntry, signal?: AbortSignal): Promise<string> {
+    const spec = entry.spec as CodexAppServerSpec;
+    await this.rpcCall(entry, "initialize", { clientInfo: { name: "herdr-bot", version: "0.1.0" } }, signal);
+    entry.proc.writeLine(JSON.stringify({ jsonrpc: "2.0", method: "initialized", params: {} }));
+    const started = await this.rpcCall(entry, "thread/start", {
+      cwd: spec.cwd ?? process.cwd(),
+      model: spec.model || null,
+      approvalPolicy: "never",
+      sandbox: "read-only",
+      baseInstructions: spec.frozenPrefix,
+      ephemeral: true,
+    }, signal);
+    const threadId = asText(asObject(started.thread)?.id);
+    if (!threadId) throw new Error("codex app-server returned no thread id");
+    entry.codexThreadId = threadId;
+    const model = asText(started.model);
+    if (model) entry.lastModel = model;
+    return threadId;
+  }
+
+  private async *runCodexTurn(
+    entry: PoolEntry,
+    spec: CodexAppServerSpec,
+    request: ModelStreamRequest,
+    signal?: AbortSignal,
+  ): AsyncIterable<ModelStreamChunk> {
+    if (!entry.codexThreadId) {
+      entry.codexReady ??= this.initCodex(entry, signal);
+      const threadId = await (signal
+        ? Promise.race([
+            entry.codexReady,
+            new Promise<never>((_, reject) => {
+              if (signal.aborted) { reject(signal.reason); return; }
+              signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+            }),
+          ])
+        : entry.codexReady);
+      entry.codexThreadId = threadId;
+    }
+    const threadId = entry.codexThreadId;
+    if (entry.lastModel) {
+      yield { kind: "meta", provider: "codex", model: entry.lastModel };
+    }
+    const isFirstTurn = entry.turnsCompleted === 0;
+    const turnRpcId = entry.nextRpcId++;
+    const body = spec.formatInput(request, isFirstTurn);
+    entry.proc.writeLine(JSON.stringify({
+      jsonrpc: "2.0",
+      id: turnRpcId,
+      method: "turn/start",
+      params: {
+        threadId,
+        input: [{ type: "text", text: body }],
+      },
+    }));
+
+    let turnId = "";
+    let hasReply = false;
+    let completed = false;
+    let fallbackReply = "";
+    const onAbort = () => {
+      if (turnId && entry.proc.alive) {
+        try {
+          entry.proc.writeLine(JSON.stringify({
+            jsonrpc: "2.0",
+            id: entry.nextRpcId++,
+            method: "turn/interrupt",
+            params: { threadId, turnId },
+          }));
+        } catch {
+          // Will dispose below.
+        }
+      }
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      while (true) {
+        const frame = await entry.proc.nextFrame(signal);
+        if (frame === null) break;
+        if (this.rejectServerRequest(entry, frame)) continue;
+        if (frame.id === turnRpcId) {
+          const err = asObject(frame.error);
+          if (err) throw new Error(asText(err.message) || "turn/start failed");
+          const resolvedId = asText(asObject(asObject(frame.result)?.turn)?.id);
+          if (resolvedId) turnId = resolvedId;
+          continue;
+        }
+        const method = asText(frame.method);
+        const params = asObject(frame.params);
+        if (!method || !params) continue;
+        const frameThread = asText(params.threadId) || asText(asObject(params.thread)?.id);
+        if (frameThread && frameThread !== threadId) continue;
+        const frameTurn = asText(params.turnId) || asText(asObject(params.turn)?.id);
+        if (method === "turn/started" && !turnId && frameTurn) {
+          turnId = frameTurn;
+          continue;
+        }
+        if (turnId && frameTurn && frameTurn !== turnId) continue;
+
+        if (method === "item/agentMessage/delta") {
+          const text = asText(params.delta);
+          if (text) {
+            hasReply = true;
+            yield { kind: "delta", text };
+          }
+        } else if (method === "item/reasoning/summaryTextDelta" || method === "item/reasoning/textDelta") {
+          const text = asText(params.delta);
+          if (text) yield { kind: "thinking_delta", text };
+        } else if (method === "item/started" || method === "item/completed") {
+          const item = asObject(params.item);
+          if (!item) continue;
+          const toolChunk = codexToolEvent(method, item, spec.secrets);
+          if (toolChunk) yield toolChunk;
+          const itemType = asText(item.type);
+          if (method === "item/completed" && (itemType === "agentMessage" || itemType === "agent_message") && !hasReply) {
+            const text = extractAgentMessageText(item);
+            if (text) fallbackReply = text;
+          }
+        } else if (method === "error") {
+          if (params.willRetry === true) continue;
+          const errMsg = asText(asObject(params.error)?.message) || asText(params.message) || "reported an error";
+          throw new Error(errMsg);
+        } else if (method === "turn/completed") {
+          const turn = asObject(params.turn);
+          const status = asText(turn?.status);
+          if (status === "failed") {
+            const errMsg = asText(asObject(turn?.error)?.message) || "reported a failed turn";
+            throw new Error(errMsg);
+          }
+          if (!hasReply && fallbackReply) {
+            hasReply = true;
+            yield { kind: "delta", text: fallbackReply };
+          }
+          completed = true;
+          break;
+        }
+      }
+    } catch (error) {
+      if (signal?.aborted && turnId && entry.proc.alive && this.interruptGraceMs > 0) {
+        const grace = AbortSignal.timeout(this.interruptGraceMs);
+        try {
+          while (true) {
+            const frame = await entry.proc.nextFrame(grace);
+            if (frame === null || asText(frame.method) === "turn/completed") break;
+          }
+        } catch {
+          // Exceeded interrupt grace period; caller finally block will dispose.
+        }
+      }
+      throw error;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+    signal?.throwIfAborted();
+    if (entry.proc.failure) throw entry.proc.failure;
+    if (!completed) {
+      const exit = entry.proc.exit;
+      if (exit && exit.code !== 0) {
+        throw new Error(exit.signal ? "terminated by " + exit.signal : "exited with code " + exit.code);
+      }
+      throw new Error("codex app-server closed before completing the turn");
+    }
+    if (!hasReply) throw new Error("returned no reply text");
+  }
+}

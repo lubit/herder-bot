@@ -4,12 +4,15 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync,
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
+import { ModelSelectionSchema, writeModelSelection } from "../core/config.ts";
 import { adoptCandidate } from "../evolution/autonomy.ts";
 import { buildBotSummary, computeEvolutionStats } from "../evolution/stats.ts";
+import { ProjectsSyncSchema, ThreadOpenSchema, ThreadStopSchema, type ThreadManager } from "../worker/thread-manager.ts";
 import { buildOrcaBoardPayload, OrcaItemActionSchema, performOrcaItemAction } from "./board-routes.ts";
 import type { BrainEngine } from "./brain.ts";
 import type { HerdrLocalChannelAdapter, InboundHub } from "./channel.ts";
 import {
+  ChatCancelRequestSchema,
   CorrectionRequestSchema,
   EndpointFileSchema,
   EventsQuerySchema,
@@ -45,6 +48,7 @@ export interface ChatServerOptions {
   readonly memoryDir?: string;
   readonly secrets?: readonly string[];
   readonly workerActions?: WorkerActionHandler;
+  readonly threads?: Pick<ThreadManager, "openThread" | "stopThread" | "syncProjects" | "notify">;
   readonly endpointPath?: string;
   readonly host?: string;
   readonly port?: number;
@@ -92,6 +96,7 @@ export class ChatServer {
   private readonly memoryDir?: string;
   private readonly secrets?: readonly string[];
   private readonly workerActions?: WorkerActionHandler;
+  private readonly threads?: ChatServerOptions["threads"];
   private readonly endpointPath: string;
   private readonly host: string;
   private readonly requestedPort: number;
@@ -113,6 +118,7 @@ export class ChatServer {
     this.memoryDir = options.memoryDir;
     this.secrets = options.secrets;
     this.workerActions = options.workerActions;
+    this.threads = options.threads;
     this.endpointPath = options.endpointPath ?? join(homedir(), ".local", "state", "herdr-bot", "endpoint.json");
     this.host = options.host ?? "127.0.0.1";
     this.requestedPort = options.port ?? 0;
@@ -184,11 +190,11 @@ export class ChatServer {
     }
   }
 
-  private isAuthorizedHttp(req: Request): boolean {
+  private isAuthorizedHttp(req: Request, bearerOnly: boolean): boolean {
     const auth = req.headers.get("authorization");
     const token = auth && auth.toLowerCase().startsWith("bearer ")
       ? auth.slice(7).trim()
-      : req.headers.get("x-bot-token")?.trim() ?? null;
+      : bearerOnly ? null : req.headers.get("x-bot-token")?.trim();
     return constantTimeTokenMatch(this.token, token);
   }
 
@@ -208,7 +214,9 @@ export class ChatServer {
     if (pathname === "/v1/health" && req.method === "GET") {
       return jsonResponse({ ok: true, pid: process.pid, generation: this.generation, channel: this.localAdapter.id });
     }
-    if (!this.isAuthorizedHttp(req)) {
+    const threadMutation = pathname === "/v1/threads/open" || pathname === "/v1/threads/stop" || pathname === "/v1/projects/sync";
+    const bearerOnly = threadMutation || pathname === "/v1/models" || pathname === "/v1/models/select" || pathname === "/v1/chat/cancel";
+    if (!this.isAuthorizedHttp(req, bearerOnly)) {
       return jsonResponse({ ok: false, error: "unauthorized" }, 401);
     }
     if (pathname === "/v1/stats" && req.method === "GET") {
@@ -255,9 +263,12 @@ export class ChatServer {
           db: this.db, store: this.store, localAdapter: this.localAdapter,
           botDir: this.botDir, memoryDir: this.memoryDir, secrets: this.secrets,
         },
-        { repoScope: repoScope || undefined, closedLimit },
+        { repoScope: repoScope || undefined, closedLimit, modelConfig: this.brain.providers.catalog() },
       );
       return jsonResponse(payload, 200);
+    }
+    if (pathname === "/v1/models" && req.method === "GET") {
+      return jsonResponse({ ok: true, ...this.brain.providers.catalog() });
     }
     if (pathname === "/v1/chat/events" && req.method === "GET") {
       const parsed = EventsQuerySchema.safeParse({
@@ -272,6 +283,23 @@ export class ChatServer {
     }
 
     const body = await req.json().catch(() => null);
+    if (threadMutation && req.method === "POST") return this.handleThreadMutation(pathname, body);
+    if (pathname === "/v1/models/select" && req.method === "POST") {
+      const parsed = ModelSelectionSchema.safeParse(body);
+      if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
+      try {
+        if (this.botDir && existsSync(this.botDir)) writeModelSelection(this.botDir, parsed.data);
+        return jsonResponse({ ok: true, active: this.brain.providers.select(parsed.data) });
+      } catch {
+        return jsonResponse({ ok: false, error: "model_config_write_failed" }, 500);
+      }
+    }
+    if (pathname === "/v1/chat/cancel" && req.method === "POST") {
+      const parsed = ChatCancelRequestSchema.safeParse(body);
+      if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
+      const turnId = this.brain.cancelTurn(parsed.data.chat_id, parsed.data.turn_id);
+      return jsonResponse({ ok: true, cancelled: turnId !== null, turn_id: turnId });
+    }
     if (pathname === "/v1/chat/send" && req.method === "POST") {
       const parsed = SendChatRequestSchema.safeParse(body);
       if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
@@ -316,9 +344,26 @@ export class ChatServer {
         },
         parsed.data,
       );
+      if (this.threads && out.notification) {
+        const { chatId, message } = out.notification;
+        void this.threads.notify(chatId, message).catch(() => undefined);
+      }
       return jsonResponse(out.body, out.statusCode);
     }
     return jsonResponse({ ok: false, error: "not_found" }, 404);
+  }
+
+  private async handleThreadMutation(pathname: string, body: unknown): Promise<Response> {
+    if (!this.threads) return jsonResponse({ ok: false, error: "threads_unavailable" }, 503);
+    try {
+      if (pathname === "/v1/threads/open") return jsonResponse(await this.threads.openThread(ThreadOpenSchema.parse(body)));
+      if (pathname === "/v1/threads/stop") return jsonResponse(await this.threads.stopThread(ThreadStopSchema.parse(body)));
+      return jsonResponse(this.threads.syncProjects(ProjectsSyncSchema.parse(body)));
+    } catch (error) {
+      if (error instanceof z.ZodError) return jsonResponse({ ok: false, error: "invalid_payload", issues: error.issues }, 400);
+      const message = error instanceof Error ? error.message : String(error);
+      return jsonResponse({ ok: false, error: "thread_operation_failed", message }, 500);
+    }
   }
 
   private async performWorkerKeep(input: WorkerKeepRequest) {
@@ -402,6 +447,22 @@ export class ChatServer {
     for (const ws of this.wsClients) this.sendEventToClient(ws, ev);
   }
 
+  private subscribeWs(ws: Bun.ServerWebSocket<WsConnData>, type: "auth_ok" | "subscribed", chatId: string | undefined, afterSeq: number): void {
+    ws.data.chatId = chatId;
+    ws.data.lastSentSeq = afterSeq;
+    ws.send(JSON.stringify({ type, chat_id: chatId ?? null, after_seq: afterSeq }));
+    const batchSize = 500;
+    let cursor = afterSeq;
+    for (;;) {
+      const batch = this.store.listEventsAfter(chatId, cursor, batchSize);
+      for (const event of batch) {
+        this.sendEventToClient(ws, event);
+        cursor = event.seq;
+      }
+      if (batch.length < batchSize) return;
+    }
+  }
+
   private async handleWsMessage(ws: Bun.ServerWebSocket<WsConnData>, rawMessage: string | Buffer): Promise<void> {
     const rawText = typeof rawMessage === "string" ? rawMessage : rawMessage.toString("utf8");
     let parsedJson: unknown;
@@ -422,22 +483,7 @@ export class ChatServer {
       if (ws.data.authTimer) clearTimeout(ws.data.authTimer);
       ws.data.authTimer = null;
       ws.data.authenticated = true;
-      ws.data.chatId = auth.data.chat_id;
-      ws.data.lastSentSeq = auth.data.after_seq;
-
-      ws.send(JSON.stringify({ type: "auth_ok", chat_id: auth.data.chat_id ?? null, after_seq: auth.data.after_seq }));
-      const batchSize = 500;
-      let cursor = auth.data.after_seq;
-      for (;;) {
-        const batch = this.store.listEventsAfter(auth.data.chat_id, cursor, batchSize);
-        for (const ev of batch) {
-          this.sendEventToClient(ws, ev);
-          cursor = ev.seq;
-        }
-        if (batch.length < batchSize) {
-          break;
-        }
-      }
+      this.subscribeWs(ws, "auth_ok", auth.data.chat_id, auth.data.after_seq);
       return;
     }
 
@@ -451,20 +497,32 @@ export class ChatServer {
       case "ping":
         ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
         break;
-      case "chat_send":
+      case "subscribe":
+        this.subscribeWs(ws, "subscribed", msg.data.chat_id, msg.data.after_seq);
+        break;
+      case "chat_cancel": {
+        const chatId = msg.data.chat_id
+          ?? (msg.data.turn_id ? this.store.getTurn(msg.data.turn_id)?.chat_id : undefined)
+          ?? ws.data.chatId ?? "default";
+        const turnId = this.brain.cancelTurn(chatId, msg.data.turn_id);
+        ws.send(JSON.stringify({ type: "chat_cancel_ok", chat_id: chatId, turn_id: turnId, cancelled: turnId !== null }));
+        break;
+      }
+      case "chat_send": {
+        const { type: _type, ...input } = msg.data;
+        const chatId = input.chat_id ?? ws.data.chatId ?? "default";
         try {
           const enqueued = this.brain.enqueueTurn({
-            chat_id: msg.data.chat_id ?? ws.data.chatId ?? "default",
-            client_msg_id: msg.data.client_msg_id,
-            text: msg.data.text,
+            ...input,
+            chat_id: chatId,
             channel: this.localAdapter.id,
-            scope_space_id: msg.data.scope_space_id,
-            scope_repo: msg.data.scope_repo,
-            context_refs: msg.data.context_refs,
           });
           ws.send(JSON.stringify({
             type: "ack", client_msg_id: msg.data.client_msg_id, turn_id: enqueued.turn.turn_id, duplicate: enqueued.duplicate,
           }));
+          if (ws.data.chatId !== undefined && ws.data.chatId !== chatId) {
+            this.subscribeWs(ws, "subscribed", chatId, 0);
+          }
         } catch (err) {
           ws.send(JSON.stringify({
             type: "error",
@@ -473,6 +531,7 @@ export class ChatServer {
           }));
         }
         break;
+      }
       case "worker_keep": {
         const result = await this.performWorkerKeep(msg.data);
         ws.send(JSON.stringify({ type: "worker_keep_ok", ...result }));

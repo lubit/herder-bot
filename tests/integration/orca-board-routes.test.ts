@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { loadConfig } from "../../src/core/config.ts";
@@ -142,8 +142,54 @@ describe("Stage 6 Track E: Orca Board API (/v1/orca/board & /v1/orca/items/actio
       db.close();
       rmSync(root, { recursive: true, force: true });
     });
-    return { started, db, adapter };
+    return { started, db, adapter, config, env };
   }
+
+  it("authenticates model discovery and selection, persists the defaults, and exposes them on the board", async () => {
+    const { started, config, env } = await startSeededServer();
+    const base = "http://127.0.0.1:" + started.port;
+    const token = { Authorization: "Bearer " + started.token };
+    const toml = join(config.botDir, "bot.toml");
+    const otherSettings = '[spaces.private]\nmemory = "off"\n\n[dlp]\nsecrets = ["literal-test-secret"]\n';
+    const source = '[model] # defaults\nprovider = "claude"\nmodel = "sonnet"\nstrict_mcp = false\ntimeout_ms = 9000\n\n' + otherSettings;
+    writeFileSync(toml, source);
+
+    const select = (input: Record<string, unknown>, authorization: Record<string, string> = token) => fetch(base + "/v1/models/select", {
+      method: "POST", headers: { "Content-Type": "application/json", ...authorization }, body: JSON.stringify(input),
+    });
+    expect((await fetch(base + "/v1/models")).status).toBe(401);
+    expect((await select({ provider: "codex" }, { "x-bot-token": started.token })).status).toBe(401);
+    const initial = await fetch(base + "/v1/models", { headers: token });
+    expect(initial.status).toBe(200);
+    const catalog = await initial.json() as {
+      ok: boolean; active: { provider: string; model: string };
+      providers: Array<{ id: string; label: string; models: string[]; installed: boolean }>;
+    };
+    expect(catalog.ok).toBe(true);
+    expect(catalog.active).toEqual({ provider: "deterministic", model: "" });
+    expect(catalog.providers.map(({ id }) => id)).toEqual(["auto", "gateway", "claude", "claude-carbon", "codex", "agy", "deterministic"]);
+    expect(catalog.providers.every((p) => p.label && Array.isArray(p.models) && typeof p.installed === "boolean")).toBe(true);
+    expect(catalog.providers.find(({ id }) => id === "deterministic")?.installed).toBe(true);
+
+    expect((await select({ provider: "unknown" })).status).toBe(400);
+    expect((await select({ provider: "agy", model: "x".repeat(129) })).status).toBe(400);
+    expect(readFileSync(toml, "utf8")).toBe(source);
+    const active = { provider: "codex", model: "custom-codex" };
+    const result = await select(active);
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual({ ok: true, active });
+    const current = { active, providers: catalog.providers };
+    expect(await (await fetch(base + "/v1/models", { headers: token })).json()).toEqual({ ok: true, ...current });
+    const board = await (await fetch(base + "/v1/orca/board", { headers: token })).json() as { model_config: unknown };
+    expect(board.model_config).toEqual(current);
+    expect(loadConfig(env).bot.model).toEqual({ ...active, strict_mcp: false, timeout_ms: 9000, session_idle_ms: 600_000 });
+    expect(readFileSync(toml, "utf8")).toContain(otherSettings);
+    expect(statSync(toml).mode & 0o777).toBe(0o600);
+
+    const reset = { provider: "agy", model: "" };
+    expect(await (await select({ provider: reset.provider })).json()).toEqual({ ok: true, active: reset });
+    expect(loadConfig(env).bot.model).toEqual({ ...reset, strict_mcp: false, timeout_ms: 9000, session_idle_ms: 600_000 });
+  });
 
   it("requires auth and returns full 4-state board, bot tree, skills, episodes, and files from GET /v1/orca/board", async () => {
     const { started } = await startSeededServer();

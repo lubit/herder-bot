@@ -7,7 +7,11 @@ import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
 import { loadConfig } from "../core/config.ts";
 import { openDatabase, type EpisodeRow } from "../core/db.ts";
+import { HcClient } from "../core/hc-client.ts";
 import { redactText } from "../core/redact.ts";
+import { BoardUpsertSchema, ControlPlane } from "../worker/control-plane.ts";
+import { WorkerDispatcher } from "../worker/dispatcher.ts";
+import { workerAgent } from "../worker/instance-guard.ts";
 import { distillEpisode } from "./distiller.ts";
 import { searchMemory } from "./search.ts";
 
@@ -250,9 +254,64 @@ const TOOL_DEFINITIONS = [
       required: ["title", "goal", "summary_md"],
     },
   },
+  {
+    name: "board_upsert_item",
+    description: "Create or update an item on the user's Herdr Board. Pass the current chat_id to receive actions in this thread.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        item_id: { type: "string" },
+        chat_id: { type: "string" },
+        kind: { type: "string", enum: BoardUpsertSchema.shape.kind.options },
+        status: { type: "string", enum: BoardUpsertSchema.shape.status.options },
+        title: { type: "string" },
+        summary: { type: "string" },
+        choices: { type: "array", items: { type: "string" } },
+      },
+      required: ["kind", "status", "title"],
+    },
+  },
+  {
+    name: "worker_dispatch",
+    description: "Dispatch a sandboxed coding worker in a linked worktree and create a Board item for the task.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        chat_id: { type: "string", default: "default" },
+        repo_path: { type: "string", description: "Absolute path to the target Git repository." },
+        task_spec: { type: "string", description: "Task, scope, and acceptance criteria." },
+        agent: { type: "string", enum: workerAgent.options, default: "codex" },
+        title: { type: "string" },
+        external_id: { type: "string", description: "Stable task identifier to prevent multiple active dispatches for the same task." },
+      },
+      required: ["repo_path", "task_spec"],
+    },
+  },
+  {
+    name: "worker_status",
+    description: "List active and recent workers and their replies, optionally filtered by work_id or chat_id.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        work_id: { type: "string" },
+        chat_id: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 20 },
+      },
+    },
+  },
+  {
+    name: "worker_stop",
+    description: "Stop a worker that the user has not kept, without removing its worktree.",
+    inputSchema: {
+      type: "object",
+      properties: { work_id: { type: "string" } },
+      required: ["work_id"],
+    },
+  },
 ] as const;
 
 export interface McpServerOptions extends MemoryMcpServiceOptions {
+  readonly controls?: ControlPlane;
   readonly input?: Readable;
   readonly output?: Writable;
 }
@@ -260,13 +319,15 @@ export interface McpServerOptions extends MemoryMcpServiceOptions {
 export interface McpServerHandle {
   readonly service: MemoryMcpService;
   start(): void;
-  stop(): void;
+  stop(): Promise<void>;
 }
 
 type FramingMode = "ndjson" | "content-length";
 
 export function createMcpServer(options: McpServerOptions): McpServerHandle {
   const service = new MemoryMcpService(options);
+  const controls = options.controls ?? new ControlPlane(options.db, undefined, options.secrets);
+  const inFlight = new Set<Promise<void>>();
   const input = options.input ?? process.stdin;
   const output = options.output ?? process.stdout;
   let buffer = Buffer.alloc(0);
@@ -302,6 +363,20 @@ export function createMcpServer(options: McpServerOptions): McpServerHandle {
       return; // Notification (e.g., notifications/initialized) requires no response.
     }
 
+    const reportError = (err: unknown) => {
+      const message = redactText(err instanceof Error ? err.message : String(err), options.secrets);
+      writeFrame({ jsonrpc: "2.0", id, error: { code: -32602, message } }, mode);
+    };
+
+    const writeToolResult = (result: unknown) => writeFrame({
+      jsonrpc: "2.0", id,
+      result: {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        structuredContent: result,
+        isError: false,
+      },
+    }, mode);
+
     try {
       if (method === "initialize") {
         writeFrame({
@@ -329,26 +404,22 @@ export function createMcpServer(options: McpServerOptions): McpServerHandle {
         if (call.name === "memory_search") result = service.memorySearch(call.arguments);
         else if (call.name === "repo_pitfalls") result = service.repoPitfalls(call.arguments);
         else if (call.name === "record_lesson") result = service.recordLesson(call.arguments);
+        else if (call.name === "board_upsert_item") result = controls.upsertItem(call.arguments);
+        else if (call.name === "worker_status") result = controls.workerStatus(call.arguments);
+        else if (call.name === "worker_dispatch") result = controls.dispatchWorker(call.arguments);
+        else if (call.name === "worker_stop") result = controls.stopWorker(call.arguments);
         else {
           writeFrame({ jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${call.name}` } }, mode);
           return;
         }
-        writeFrame({
-          jsonrpc: "2.0",
-          id,
-          result: {
-            content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-            structuredContent: result,
-            isError: false,
-          },
-        }, mode);
+        if (result instanceof Promise) {
+          const pending = result.then(writeToolResult, reportError).finally(() => inFlight.delete(pending));
+          inFlight.add(pending);
+        } else writeToolResult(result);
         return;
       }
       writeFrame({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } }, mode);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      writeFrame({ jsonrpc: "2.0", id, error: { code: -32602, message } }, mode);
-    }
+    } catch (err) { reportError(err); }
   };
 
   const drainBuffer = () => {
@@ -422,10 +493,10 @@ export function createMcpServer(options: McpServerOptions): McpServerHandle {
       active = true;
       input.on("data", onData);
     },
-    stop() {
-      if (!active) return;
+    async stop() {
       active = false;
       input.off("data", onData);
+      await Promise.allSettled(inFlight);
     },
   };
 }
@@ -433,22 +504,28 @@ export function createMcpServer(options: McpServerOptions): McpServerHandle {
 export async function startStdioMcpServer(env: NodeJS.ProcessEnv = process.env): Promise<void> {
   const config = loadConfig(env);
   const db = openDatabase(config.dbPath, { recoverRunning: false });
+  const secrets = config.bot.dlp.secrets;
+  const dispatcher = new WorkerDispatcher(db, new HcClient(), { stateDir: config.stateDir, secrets });
   const server = createMcpServer({
-    db,
-    memoryDir: config.memoryDir,
-    secrets: config.bot.dlp.secrets,
+    db, memoryDir: config.memoryDir, secrets, controls: new ControlPlane(db, dispatcher, secrets),
   });
-  server.start();
 
-  await new Promise<void>((resolveDone) => {
-    const shutdown = () => {
-      server.stop();
-      db.close();
-      resolveDone();
-    };
-    process.stdin.once("end", shutdown);
-    process.stdin.once("close", shutdown);
-    process.once("SIGINT", shutdown);
-    process.once("SIGTERM", shutdown);
-  });
+  let done!: () => void;
+  const ended = new Promise<void>((resolveDone) => { done = resolveDone; });
+  process.stdin.once("end", done);
+  process.stdin.once("close", done);
+  process.once("SIGINT", done);
+  process.once("SIGTERM", done);
+  try {
+    server.start();
+    await ended;
+    await server.stop();
+  } finally {
+    process.stdin.off("end", done);
+    process.stdin.off("close", done);
+    process.off("SIGINT", done);
+    process.off("SIGTERM", done);
+    process.stdin.pause();
+    db.close();
+  }
 }

@@ -1,6 +1,30 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, hc, run, shared, setAgentOrder, window, layoutOptions } from "herdr";
+import { agents, terminals, panes, focused, spaces, hc, run, shared, setShared, setAgentOrder, window, layout, layoutOptions } from "herdr";
+
+function findStackNode(node, id) {
+  if (!node) return null;
+  if (node.id === id) return node;
+  for (const child of node.children ?? []) {
+    const hit = findStackNode(child, id);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+const BOT_STACK_NODES = new Set(["bot-term", "bot-launcher", "bot-main"]);
+
+function switchToSpaceView() {
+  const ws = shared("bot.workspace");
+  const stack = findStackNode(layout(), "main-stack");
+  const inBot = BOT_STACK_NODES.has(stack?.active) || Boolean(ws && typeof ws === "object" && ws.mode === "bot");
+  if (ws && typeof ws === "object" && ws.mode === "bot") {
+    setShared("bot.workspace", { ...ws, mode: "space" });
+  }
+  if (!inBot) return;
+  run("layout.select", { stack: "work-top", child: "tabs" });
+  run("layout.select", { stack: "main-stack", child: "main" });
+}
 
 const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
 const urgency = status => rank[status] ?? 0;
@@ -205,7 +229,7 @@ export class AgentList {
         else if (this.hovered === a.address) this.hovered = null;
         cx.notify();
       })
-      .on_click(() => run("pane.focus", { pane: a.pane }))
+      .on_click(() => { switchToSpaceView(); run("pane.focus", { pane: a.pane }); })
       .when(Boolean(pic), el => el.child(div().id(`agent-icon-${a.address}`).flex_none().child(pic)
         .when(members.length > 0 && !forced, icon => icon.on_click(toggle))))
       .child(h_flex().flex_1().min_w(0).items_center().gap(5)
@@ -236,7 +260,7 @@ export class AgentList {
     const pic = appIcon(k.program, 14, t);
     return h_flex().id(`helper-${parent}-${k.address}`).h(26).pl(28).pr(8).rounded(7).flex_none().items_center()
       .when(k.address === shown, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
-      .on_click(() => run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address }))
+      .on_click(() => { switchToSpaceView(); run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address }); })
       .children(lines.map(line => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
         .when(Boolean(line), el => el.border_l(1.5).border_color(t.input))
         .when(line === "└" || line === "├", el => el.border_b(1.5).rounded_bl(6))))
@@ -291,7 +315,7 @@ export class AgentList {
     // A fixed cell centered in the rail: the rail is wider where window buttons sit above it.
     if (rail) return ordered.map(({ agent: a }, i) => h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
       .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
-      .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => run("pane.focus", { pane: a.pane }))
+      .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => { switchToSpaceView(); run("pane.focus", { pane: a.pane }); })
       .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
       .child(mark(t, a.status, true))));
 

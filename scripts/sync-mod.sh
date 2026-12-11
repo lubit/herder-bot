@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 MOD_ROOT="$(cd "$(dirname "$0")/../mod" && pwd)"
-APP_HOME="$HOME/.config/herdr-app"
+APP_HOME="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 GPUI_TYPES="$APP_HOME/gpui-kit.d.ts"
 
 copy_if_changed() {

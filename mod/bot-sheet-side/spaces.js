@@ -5,7 +5,36 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layout, layoutOptions } from "herdr";
+
+function findStackNode(node, id) {
+  if (!node) return null;
+  if (node.id === id) return node;
+  for (const child of node.children ?? []) {
+    const hit = findStackNode(child, id);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+const BOT_STACK_NODES = new Set(["bot-term", "bot-launcher", "bot-main"]);
+
+function isBotModeActive() {
+  const stack = findStackNode(layout(), "main-stack");
+  if (stack && typeof stack.active === "string") return BOT_STACK_NODES.has(stack.active);
+  const ws = shared("bot.workspace");
+  return Boolean(ws && typeof ws === "object" && ws.mode === "bot");
+}
+
+function switchToSpaceView() {
+  const ws = shared("bot.workspace");
+  if (ws && typeof ws === "object" && ws.mode === "bot") {
+    setShared("bot.workspace", { ...ws, mode: "space" });
+  }
+  if (!isBotModeActive() && !(ws && typeof ws === "object" && ws.mode === "bot")) return;
+  run("layout.select", { stack: "work-top", child: "tabs" });
+  run("layout.select", { stack: "main-stack", child: "main" });
+}
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
@@ -525,6 +554,7 @@ export class SpaceList {
 
   row({ w, i, g, tree }, t, fill, fromIndex, sp) {
     const on = w.active;
+    const botMode = isBotModeActive();
     const emoji = EMOJI.exec(w.name)?.[0];
     const letters = lettersOn();
     return v_flex()
@@ -535,7 +565,8 @@ export class SpaceList {
       .flex_none()
       .justify_center()
       .rounded(7)
-      .when(on, (el) => el.bg(t.selected))
+      .when(on && !botMode, (el) => el.bg(t.selected))
+      .when(on && botMode, (el) => el.border(1).border_color(t.border).hover((s) => s.bg(t.hover)))
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
       .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
       .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
@@ -564,7 +595,10 @@ export class SpaceList {
         if (from !== null && over === w.id && from !== w.id) {
           const index = spaces().findIndex(s => s.id === w.id);
           if (index !== -1) run("space.move", { id: from, index: index + 1 });
-        } else if (from === w.id) run("space.select", { id: w.id });
+        } else if (from === w.id) {
+          switchToSpaceView();
+          run("space.select", { id: w.id });
+        }
         cx.notify();
       })
       .on_mouse_down("right", () => this.menu(w))
@@ -576,13 +610,14 @@ export class SpaceList {
           .when(!tree && letters, el => el.child(letterMark(w.name, fill, 18, 10.5)))
           .when(!tree && !letters, el => el.child(h_flex().w(15).flex_none().items_center().justify_center()
             .child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill))))
-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(on ? t.foreground : t.muted).child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
+          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(on && !botMode ? t.foreground : t.muted).child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
           .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()),
       );
   }
 
   compact({ w }, t, fill) {
     const emoji = EMOJI.exec(w.name)?.[0];
+    const botMode = isBotModeActive();
     return railCell(h_flex()
       .id(`space-${w.id}`)
       .relative()
@@ -591,9 +626,10 @@ export class SpaceList {
       .rounded(6)
       .justify_center()
       .items_center()
-      .when(w.active, (el) => el.bg(t.selected))
+      .when(w.active && !botMode, (el) => el.bg(t.selected))
+      .when(w.active && botMode, (el) => el.border(1).border_color(t.border).hover((s) => s.bg(t.hover)))
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
-      .on_click(() => run("space.select", { id: w.id }))
+      .on_click(() => { switchToSpaceView(); run("space.select", { id: w.id }); })
       .on_mouse_down("right", () => this.menu(w))
       .tooltip(w.name)
       // The same mark as the open list (the color dot a size up), so a folded space is still recognised.

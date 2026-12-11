@@ -5,8 +5,11 @@ import { join } from "node:path";
 import {
   EndpointFileSchema,
   InMemoryChatStore,
+  SqliteChatStore,
+  type ChatStore,
   type MemoryRecallProvider,
   type MemorySnippet,
+  type ModelProvider,
   type ModelStreamRequest,
   type PromptFilesProvider,
 } from "../../src/chat/contracts.ts";
@@ -15,8 +18,12 @@ import {
   BrainEngine,
   buildClaudePromptBody,
   DeterministicStreamModelProvider,
+  FtsMemoryRecallProvider,
+  ProviderRegistry,
 } from "../../src/chat/brain.ts";
 import { ChatServer } from "../../src/chat/server.ts";
+import { modelConfigSchema } from "../../src/core/config.ts";
+import { openDatabase, saveEpisode } from "../../src/core/db.ts";
 
 interface WsCollector {
   readonly ws: WebSocket;
@@ -79,12 +86,16 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
 
   function createHarness(options?: {
     memorySnippets?: readonly MemorySnippet[];
+    memoryRecall?: MemoryRecallProvider;
+    modelProvider?: ModelProvider;
+    store?: ChatStore;
+    timeoutMs?: number;
     chunkDelayMs?: number;
     dynamicFiles?: { soul: string; memory: string; user: string };
   }) {
     const tempDir = mkdtempSync(join(tmpdir(), "herdr-bot-ws-test-"));
     const endpointPath = join(tempDir, "endpoint.json");
-    const store = new InMemoryChatStore();
+    const store = options?.store ?? new InMemoryChatStore();
     const hub = new InboundHub();
     const localAdapter = new HerdrLocalChannelAdapter();
     hub.register(localAdapter);
@@ -110,7 +121,12 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
         `memories=${req.recalledMemories.length})`,
       ],
     });
-    const brain = new BrainEngine({ store, hub, modelProvider, promptFiles, memoryRecall: recallProvider });
+    const providerRegistry = new ProviderRegistry(modelConfigSchema.parse({ timeout_ms: options?.timeoutMs }), {
+      modelProvider: options?.modelProvider ?? modelProvider,
+    });
+    const brain = new BrainEngine({
+      store, hub, providerRegistry, promptFiles, memoryRecall: options?.memoryRecall ?? recallProvider,
+    });
     const server = new ChatServer({ store, hub, localAdapter, brain, endpointPath, generation: 1 });
 
     cleanups.push(async () => {
@@ -163,13 +179,17 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
     const sendRes = await fetch(`http://127.0.0.1:${info.port}/v1/chat/send`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${info.token}` },
-      body: JSON.stringify({ chat_id: "chat-stream", client_msg_id: "msg-1", text: "ping brain" }),
+      body: JSON.stringify({ chat_id: "chat-stream", client_msg_id: "msg-1", text: "ping brain", provider: "deterministic", model: "http-model" }),
     });
     expect(sendRes.status).toBe(202);
     await client.waitFor((m) => m.type === "event" && m.kind === "turn_done");
 
     const events = client.messages.filter((m) => m.type === "event");
     expect(events[0]?.kind).toBe("user_msg");
+    expect(events[0]?.payload).toEqual({
+      client_msg_id: "msg-1", text: "ping brain", context_refs: [], requested_provider: "deterministic", requested_model: "http-model",
+    });
+    expect(events[1]?.payload).toEqual({ status: "running", phase: "recalling", provider: "deterministic", model: "http-model" });
     expect(events.filter((e) => e.kind === "delta").length).toBeGreaterThanOrEqual(2);
     expect(events[events.length - 1]?.kind).toBe("turn_done");
 
@@ -181,6 +201,87 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
       .join("");
     expect(combined).toContain("Echo: ping brain");
     client.close();
+  });
+
+  it("streams and replays redacted thinking batches with phase and recall metadata", async () => {
+    const db = openDatabase(":memory:");
+    cleanups.push(() => db.close());
+    const releaseReply = Promise.withResolvers<void>();
+    const { server, brain, store } = createHarness({
+      store: new SqliteChatStore(db, { secrets: ["fixture-secret"] }),
+      memorySnippets: [{ episode_id: "ep-1", title: "Cached note", summary: "A note", verified_level: "verified", md_path: "episodes/ep-1.md" }],
+      modelProvider: {
+        id: "deterministic",
+        async *stream() {
+          yield { kind: "meta", provider: "deterministic", model: "runtime-initial" };
+          yield { kind: "meta", provider: "deterministic", model: "runtime-initial" };
+          yield { kind: "delta", text: "" };
+          yield { kind: "thinking_delta", text: "核对 fixture-" };
+          yield { kind: "thinking_delta", text: "secret" };
+          await releaseReply.promise;
+          yield { kind: "meta", provider: "deterministic", model: "runtime-final" };
+          yield { kind: "thinking_delta", text: " 完成" };
+          yield { kind: "delta", text: "正文" };
+        },
+      },
+    });
+    const chatId = "chat-thinking";
+    const info = await server.start();
+    const wsUrl = `ws://127.0.0.1:${info.port}/v1/ws`;
+    const client = await connectWs(wsUrl);
+    cleanups.push(() => client.close());
+    client.sendJson({ type: "auth", token: info.token, chat_id: chatId });
+    await client.waitFor((m) => m.type === "auth_ok");
+
+    const queued = brain.enqueueTurn({ chat_id: chatId, client_msg_id: "think", text: "think first", model: "requested" });
+    try {
+      // The model is still blocked here. The timer must publish the merged batch independently.
+      const firstBatch = await client.waitFor((m) => m.kind === "thinking_delta");
+      expect(firstBatch.payload).toEqual({ text: "核对 [REDACTED]", index: 0 });
+      releaseReply.resolve();
+      const done = await client.waitFor((m) => m.kind === "turn_done");
+      const donePayload = done.payload as Record<string, unknown>;
+      expect(typeof donePayload.thinking_ms).toBe("number");
+      expect(Number(donePayload.thinking_ms)).toBeGreaterThanOrEqual(0);
+      expect(donePayload.status).toBe("succeeded");
+      expect(donePayload.provider).toBe("deterministic");
+      expect(donePayload.model).toBe("runtime-final");
+      expect(donePayload.recalled_count).toBe(1);
+      expect(donePayload.thinking_md).toBe("核对 [REDACTED] 完成");
+      expect(donePayload.reply_md).toBe("正文");
+      expect((await queued.done).reply_md).toBe("正文");
+
+      const events = client.messages.filter((m) => m.type === "event");
+      expect(events.map(({ kind }) => kind)).toEqual([
+        "user_msg", "turn_status", "turn_status", "turn_status", "turn_status", "thinking_delta",
+        "turn_status", "thinking_delta", "turn_status", "delta", "turn_done",
+      ]);
+      const running = { status: "running", provider: "deterministic" };
+      expect(events.filter(({ kind }) => kind === "turn_status").map(({ payload }) => payload)).toEqual([
+        { ...running, phase: "recalling", model: "requested" },
+        { ...running, phase: "starting", model: "requested", recalled_count: 1 },
+        { ...running, phase: "starting", model: "runtime-initial", recalled_count: 1 },
+        { ...running, phase: "thinking", model: "runtime-initial", recalled_count: 1 },
+        { ...running, phase: "thinking", model: "runtime-final", recalled_count: 1 },
+        { ...running, phase: "streaming", model: "runtime-final", recalled_count: 1, thinking_ms: donePayload.thinking_ms },
+      ]);
+      expect(events[7]?.payload).toEqual({ text: " 完成", index: 1 });
+      expect(events[9]?.payload).toEqual({ text: "正文", index: 0 });
+      expect(JSON.stringify(store.listEventsAfter(chatId, 0))).not.toContain("fixture-secret");
+
+      client.close();
+      await client.closed;
+      const resumed = await connectWs(wsUrl);
+      cleanups.push(() => resumed.close());
+      const afterSeq = Number(firstBatch.seq);
+      resumed.sendJson({ type: "auth", token: info.token, chat_id: chatId, after_seq: afterSeq });
+      await resumed.waitFor((m) => m.kind === "turn_done");
+      expect(resumed.messages.filter((m) => m.type === "event")).toEqual(events.filter((m) => Number(m.seq) > afterSeq));
+    } finally {
+      releaseReply.resolve();
+      brain.cancelTurn(chatId, queued.turn.turn_id);
+      await queued.done;
+    }
   });
 
   it("replays exact missed events with zero duplicates and zero gaps after reconnect using after_seq", async () => {
@@ -220,8 +321,8 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
     client2.close();
   });
 
-  it("paginates replay across >1000 missed offline events with zero drops and zero duplicates", async () => {
-    const { server, store } = createHarness();
+  it("switches chat on the same WebSocket and paginates >1000 missed events without gaps", async () => {
+    const { server, store, brain } = createHarness();
     const info = await server.start();
     const chatId = "chat-large-replay";
     store.ensureChat({ chat_id: chatId });
@@ -242,8 +343,11 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
     }
 
     const client = await connectWs(`ws://127.0.0.1:${info.port}/v1/ws`);
-    client.sendJson({ type: "auth", token: info.token, chat_id: chatId, after_seq: afterSeq });
-    await client.waitFor((m) => m.type === "event" && m.kind === "turn_done", 5000);
+    client.sendJson({ type: "auth", token: info.token, chat_id: "previous-chat" });
+    await client.waitFor((m) => m.type === "auth_ok");
+    client.sendJson({ type: "subscribe", chat_id: chatId, after_seq: afterSeq });
+    expect(await client.waitFor((m) => m.type === "subscribed")).toEqual({ type: "subscribed", chat_id: chatId, after_seq: afterSeq });
+    await client.waitFor((m) => m.type === "event" && m.turn_id === "t-big" && m.kind === "turn_done");
 
     const events = client.messages.filter((m) => m.type === "event");
     expect(events).toHaveLength(offlineCount);
@@ -252,7 +356,162 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
     expect(seqs[seqs.length - 1]).toBe(afterSeq + offlineCount);
     expect(new Set(seqs).size).toBe(offlineCount);
     for (let i = 1; i < seqs.length; i += 1) expect(seqs[i]).toBe(seqs[i - 1]! + 1);
+    await brain.runTurn({ chat_id: "previous-chat", client_msg_id: "filtered", text: "old subscription" });
+    const live = await brain.runTurn({ chat_id: chatId, client_msg_id: "live", text: "new subscription" });
+    await client.waitFor((m) => m.type === "event" && m.turn_id === live.turn_id && m.kind === "turn_done");
+    expect(client.messages.filter((m) => m.type === "event").every((m) => m.chat_id === chatId)).toBe(true);
+    expect(client.ws.readyState).toBe(WebSocket.OPEN);
     client.close();
+  });
+
+  it("delivers echo and result for chat_send targeting a different chat than the current subscription", async () => {
+    const { server, modelProvider } = createHarness();
+    const info = await server.start();
+    const client = await connectWs(`ws://127.0.0.1:${info.port}/v1/ws`);
+    client.sendJson({ type: "auth", token: info.token, chat_id: "previous-chat" });
+    await client.waitFor((m) => m.type === "auth_ok");
+    client.sendJson({ type: "chat_send", chat_id: "other-chat", client_msg_id: "other", text: "new chat", provider: "deterministic", model: "ws-model" });
+    const ack = await client.waitFor((m) => m.type === "ack");
+    expect(ack.duplicate).toBe(false);
+    const echo = await client.waitFor((m) => m.kind === "user_msg" && m.turn_id === ack.turn_id);
+    expect(echo.chat_id).toBe("other-chat");
+    expect(echo.payload).toEqual({
+      client_msg_id: "other", text: "new chat", context_refs: [], requested_provider: "deterministic", requested_model: "ws-model",
+    });
+    const done = await client.waitFor((m) => m.kind === "turn_done" && m.turn_id === ack.turn_id);
+    expect((done.payload as Record<string, unknown>).status).toBe("succeeded");
+    expect(modelProvider.capturedRequests[0]?.model).toBe("ws-model");
+    client.close();
+  });
+
+  it("echoes queued messages immediately and releases the queue when WS cancels a turn stuck in recall", async () => {
+    const recallGate = Promise.withResolvers<readonly MemorySnippet[]>();
+    let recalls = 0;
+    const db = openDatabase(":memory:");
+    cleanups.push(() => db.close());
+    const { server, store, brain, modelProvider } = createHarness({
+      store: new SqliteChatStore(db),
+      memoryRecall: { async recall() { recalls += 1; return recalls === 1 ? recallGate.promise : []; } },
+    });
+    const info = await server.start();
+    const chatId = "chat-queue";
+    const client = await connectWs(`ws://127.0.0.1:${info.port}/v1/ws`);
+    client.sendJson({ type: "auth", token: info.token, chat_id: chatId });
+    await client.waitFor((m) => m.type === "auth_ok");
+    const first = brain.enqueueTurn({ chat_id: chatId, client_msg_id: "first", text: "blocked recall" });
+    try {
+      const nextInput = { chat_id: chatId, client_msg_id: "next", text: "queued message" };
+      const next = brain.enqueueTurn(nextInput);
+      expect(brain.enqueueTurn(nextInput).duplicate).toBe(true);
+      expect(store.listEventsAfter(chatId, 0).map(({ kind, turn_id }) => [kind, turn_id])).toEqual([
+        ["user_msg", first.turn.turn_id], ["user_msg", next.turn.turn_id],
+      ]);
+      await client.waitFor((m) => m.kind === "user_msg" && m.turn_id === next.turn.turn_id);
+      await client.waitFor((m) => m.kind === "turn_status" && m.turn_id === first.turn.turn_id);
+      expect(recalls).toBe(1);
+      expect(store.getTurn(next.turn.turn_id)?.status).toBe("queued");
+
+      client.sendJson({ type: "chat_cancel", turn_id: first.turn.turn_id });
+      expect(await client.waitFor((m) => m.type === "chat_cancel_ok")).toEqual({
+        type: "chat_cancel_ok", chat_id: chatId, turn_id: first.turn.turn_id, cancelled: true,
+      });
+      expect((await first.done).status).toBe("interrupted");
+      expect((await next.done).status).toBe("succeeded");
+      const terminal = await client.waitFor((m) => m.kind === "turn_done" && m.turn_id === first.turn.turn_id);
+      const payload = terminal.payload as Record<string, unknown>;
+      expect(payload.status).toBe("interrupted");
+      expect(payload.error).toBe("Turn cancelled");
+      expect(payload.provider).toBe("deterministic");
+      expect(payload.model).toBe("");
+      expect(Number(payload.duration_ms)).toBeGreaterThanOrEqual(0);
+      expect(modelProvider.capturedRequests.map(({ userText }) => userText)).toEqual([nextInput.text]);
+      expect(store.listEventsAfter(chatId, 0).filter(({ kind }) => kind === "user_msg")).toHaveLength(2);
+    } finally {
+      recallGate.resolve([]);
+      client.close();
+    }
+  });
+
+  it("requires Bearer auth to cancel a queued turn over HTTP and binds cancellation to its chat", async () => {
+    const recallGate = Promise.withResolvers<readonly MemorySnippet[]>();
+    const { server, brain, store } = createHarness({ memoryRecall: { async recall() { return recallGate.promise; } } });
+    const info = await server.start();
+    const first = brain.enqueueTurn({ chat_id: "cancel-chat", client_msg_id: "first", text: "first" });
+    const queued = brain.enqueueTurn({ chat_id: "cancel-chat", client_msg_id: "queued", text: "queued" });
+    const cancel = (chatId: string, auth: Record<string, string>, turnId?: string) => fetch(
+      `http://127.0.0.1:${info.port}/v1/chat/cancel`, {
+        method: "POST", headers: { "Content-Type": "application/json", ...auth },
+        body: JSON.stringify({ chat_id: chatId, turn_id: turnId }),
+      },
+    );
+    try {
+      const turnId = queued.turn.turn_id;
+      const bearer = { Authorization: "Bearer " + info.token };
+      expect((await cancel("cancel-chat", { "x-bot-token": info.token }, turnId)).status).toBe(401);
+      const absent = { ok: true, cancelled: false, turn_id: null };
+      expect(await (await cancel("wrong-chat", bearer, turnId)).json()).toEqual(absent);
+      expect(await (await cancel("cancel-chat", bearer, turnId)).json()).toEqual({ ok: true, cancelled: true, turn_id: turnId });
+      expect((await queued.done).status).toBe("interrupted");
+      expect(await (await cancel("cancel-chat", bearer, turnId)).json()).toEqual(absent);
+      expect(store.listEventsAfter("cancel-chat", 0).filter((event) => event.turn_id === turnId).map(({ kind }) => kind))
+        .toEqual(["user_msg", "turn_done"]);
+      expect(await (await cancel("cancel-chat", bearer)).json()).toEqual({ ok: true, cancelled: true, turn_id: first.turn.turn_id });
+      expect((await first.done).status).toBe("interrupted");
+    } finally {
+      recallGate.resolve([]);
+      await Promise.all([first.done, queued.done]);
+    }
+  });
+
+  it("fails a hung turn at the configured timeout and runs the next turn despite a recall error", async () => {
+    const recallGate = Promise.withResolvers<readonly MemorySnippet[]>();
+    let recalls = 0;
+    const { brain, store, modelProvider } = createHarness({
+      timeoutMs: 80,
+      chunkDelayMs: 0,
+      memoryRecall: { async recall() {
+        recalls += 1;
+        if (recalls === 1) return recallGate.promise;
+        throw new Error("memory temporarily unavailable");
+      } },
+    });
+    const chatId = "timeout-chat";
+    const first = brain.enqueueTurn({ chat_id: chatId, client_msg_id: "first", text: "blocked" });
+    const next = brain.enqueueTurn({ chat_id: chatId, client_msg_id: "next", text: "continue" });
+    brain.providers.select({ provider: "deterministic", model: "new-default" });
+    try {
+      expect((await first.done).status).toBe("failed");
+      expect((await next.done).status).toBe("succeeded");
+      const terminalEvents = store.listEventsAfter(chatId, 0).filter(({ kind }) => kind === "turn_done");
+      expect(terminalEvents.map(({ turn_id }) => turn_id)).toEqual([first.turn.turn_id, next.turn.turn_id]);
+      expect(terminalEvents[0]?.payload.error).toBe("Turn timed out after 80 ms");
+      expect(terminalEvents[0]?.payload.model).toBe("");
+      expect(terminalEvents[1]?.payload.model).toBe("");
+      expect(modelProvider.capturedRequests[0]?.recalledMemories).toEqual([]);
+      await brain.runTurn({ chat_id: chatId, client_msg_id: "later", text: "new default" });
+      expect(modelProvider.capturedRequests[1]?.model).toBe("new-default");
+      recallGate.resolve([]);
+      await Bun.sleep(0);
+      expect(store.listEventsAfter(chatId, 0).filter((event) => event.turn_id === first.turn.turn_id).map(({ kind }) => kind))
+        .toEqual(["user_msg", "turn_status", "turn_done"]);
+    } finally { recallGate.resolve([]); }
+  });
+
+  it("recalls FTS results with a long input while passing the whole message to the model", async () => {
+    const db = openDatabase(":memory:");
+    cleanups.push(() => db.close());
+    saveEpisode(db, {
+      episode_id: "wal-memory", host_id: "local", space_id: "space", repo_slug: "herdr-bot", harness: "claude",
+      title: "SQLite WAL", goal: "", summary_md: "Enable WAL for concurrent readers.", pitfalls_md: null,
+      verified_level: "verified", user_corrections_json: null, git_commits_json: null,
+      md_path: "episodes/wal.md", deleted_at: null, created_at: Date.now(),
+    });
+    const { brain, modelProvider } = createHarness({ store: new SqliteChatStore(db), memoryRecall: new FtsMemoryRecallProvider(db) });
+    const text = "SQLite " + "长输入 ".repeat(900) + "尾部信息";
+    const turn = await brain.runTurn({ chat_id: "long-input", client_msg_id: "long", text });
+    expect(turn.status).toBe("succeeded");
+    expect(modelProvider.capturedRequests[0]?.userText).toBe(text);
+    expect(modelProvider.capturedRequests[0]?.recalledMemories.map(({ episode_id }) => episode_id)).toEqual(["wal-memory"]);
   });
 
   it("keeps frozen prefix byte-identical across multi-turn follow-ups and includes history in Claude prompt body", async () => {

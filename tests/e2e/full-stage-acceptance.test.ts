@@ -6,9 +6,9 @@ import { dirname, join, resolve } from "node:path";
 
 const HOME = homedir();
 const HERDR_APP_BIN = join(HOME, ".local", "bin", "herdr-app");
-const HC_BOT_BIN = join(HOME, ".local", "bin", "hc-bot");
-const INSTALLED_MOD_DIR = join(HOME, ".config", "herdr-app", "mods", "bot-chat");
 const REPO_ROOT = resolve(import.meta.dir, "../..");
+const HC_BOT_BIN = resolve(REPO_ROOT, "bin", "hc-bot.ts");
+const INSTALLED_MOD_DIR = join(HOME, ".config", "herdr-app", "mods", "bot-chat");
 
 describe("Full Stage E2E Local Installation & Live Herdr Acceptance", () => {
   const cleanups: Array<() => void> = [];
@@ -119,16 +119,37 @@ describe("Full Stage E2E Local Installation & Live Herdr Acceptance", () => {
     expect(statsRes.status).toBe(0);
     expect(typeof (JSON.parse(statsRes.stdout) as { totalRuns: number }).totalRuns).toBe("number");
 
-    // 5) setup in isolated herdr app home
+    // 5) setup cleans legacy hc-bot tui registration in isolated herdr app home while keeping other programs
     const appHomeDir = join(root, "herdr-app-home");
+    mkdirSync(appHomeDir, { recursive: true });
+    mkdirSync(join(configDir, "templates"), { recursive: true });
+    writeFileSync(
+      join(appHomeDir, "programs.json"),
+      JSON.stringify({
+        programs: {
+          "herdr-bot": { name: "Herdr Bot", match: ["hc-bot"], run: [HC_BOT_BIN, "tui"] },
+          keep: { name: "Keep", match: ["keep"], run: ["keep"] },
+        },
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(configDir, "templates", "herdr-bot.md"),
+      [
+        "---", "name: herdr-bot", "description: Open the Herdr Bot terminal workspace", `command: '${HC_BOT_BIN}' tui`, "---", "",
+        "Use /board to view work, /workers to list terminals, and /help to see the available commands.", "",
+      ].join("\n"),
+      "utf8",
+    );
     const setupRes = runHcBot(["setup", "--app-home", appHomeDir, "--bin", HC_BOT_BIN]);
     expect(setupRes.status).toBe(0);
     const setupJson = JSON.parse(setupRes.stdout) as { ok: boolean; herdr_app_home: string; core_config_dir: string };
     expect(setupJson.ok).toBe(true);
     expect(setupJson.herdr_app_home).toBe(appHomeDir);
     expect(setupJson.core_config_dir).toBe(configDir);
-    expect(existsSync(join(appHomeDir, "programs.json"))).toBe(true);
-    expect(readFileSync(join(appHomeDir, "programs.json"), "utf8")).toContain('"herdr-bot"');
-    expect(existsSync(join(configDir, "templates", "herdr-bot.md"))).toBe(true);
+    const cleanedPrograms = JSON.parse(readFileSync(join(appHomeDir, "programs.json"), "utf8")) as { programs: Record<string, unknown> };
+    expect(cleanedPrograms.programs["herdr-bot"]).toBeUndefined();
+    expect(cleanedPrograms.programs.keep).toBeDefined();
+    expect(existsSync(join(configDir, "templates", "herdr-bot.md"))).toBe(false);
   }, 30_000);
 });

@@ -88,7 +88,11 @@ export class HcClient {
   }
 
   async runTerminal(args: readonly string[]): Promise<HcTerminal> {
-    return terminalSchema.parse(await this.readJson(["run", "--json", ...argsSchema.parse(args)]));
+    const launched = terminalSchema.parse(await this.readJson(["run", "--json", ...argsSchema.parse(args)]));
+    if (launched.labels === undefined || launched.created_ms === undefined) {
+      return await this.get(launched.address);
+    }
+    return launched;
   }
 
   async coreSession(): Promise<HcCoreSession> {

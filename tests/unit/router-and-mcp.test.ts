@@ -74,7 +74,9 @@ describe("In-Process Coverage: MemoryMcpService/createMcpServer & brain-router",
     const byId = (id: number) => frames.find((f) => f.id === id);
     expect((byId(1)?.result as { serverInfo?: { name?: string } })?.serverInfo?.name).toBe("herdr-bot-mcp");
     expect(byId(2)?.result).toEqual({});
-    expect(((byId(3)?.result as { tools?: unknown[] })?.tools ?? []).length).toBe(3);
+    expect((byId(3)?.result as { tools: { name: string }[] }).tools.map(({ name }) => name).sort()).toEqual([
+      "board_upsert_item", "memory_search", "record_lesson", "repo_pitfalls", "worker_dispatch", "worker_status", "worker_stop",
+    ]);
     const searchRes = (byId(5)?.result as { structuredContent: { episodes: Array<{ summary_md: string }>; user_preferences: string } }).structuredContent;
     expect(searchRes.episodes[0]?.summary_md).not.toContain("TOP_SECRET_999");
     expect(searchRes.user_preferences).toContain("WAL");

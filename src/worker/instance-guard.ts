@@ -3,7 +3,7 @@ import { z } from "zod";
 import { HcCommandError } from "../core/hc-client.ts";
 import type { HcClient, HcCoreSession, HcTerminal } from "../core/hc-client.ts";
 
-export const workerAgent = z.enum(["claude", "codex", "agy"]);
+export const workerAgent = z.enum(["claude", "claude-carbon", "codex", "agy"]);
 type WorkerAgent = z.infer<typeof workerAgent>;
 export const attemptLabel = "bot_attempt";
 const id = z.string().min(1).max(512);
@@ -33,6 +33,7 @@ export type GuardResult =
 
 const appNames: Readonly<Record<WorkerAgent, readonly string[]>> = {
   claude: ["claude", "claude-code", "claude code", "claude.exe"],
+  "claude-carbon": ["claude", "claude-carbon", "claude-code", "claude code", "claude.exe", "python", "python3", "python3.11"],
   codex: ["codex", "codex-cli", "codex.exe"],
   agy: ["agy", "antigravity", "antigravity-cli"],
 };

@@ -271,7 +271,9 @@ describe("Wave 2: DLP ChatStore, FTS Recall, Stdio MCP & hc-bot CLI", () => {
 
     const listed = await client.call("tools/list");
     const tools = listed.result.tools as Array<{ name: string }>;
-    expect(tools.map((t) => t.name).sort()).toEqual(["memory_search", "record_lesson", "repo_pitfalls"]);
+    expect(tools.map((t) => t.name).sort()).toEqual([
+      "board_upsert_item", "memory_search", "record_lesson", "repo_pitfalls", "worker_dispatch", "worker_status", "worker_stop",
+    ]);
 
     // record_lesson with embedded secret -> must redact and persist
     const secret = "sk-ant-secretvalue12345678901234567890";

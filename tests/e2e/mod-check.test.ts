@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,12 +17,28 @@ const CHECK_TIMEOUT_MS = 30_000;
 
 interface LayoutNode {
   readonly id: string;
+  readonly type?: string;
+  readonly active?: string;
   readonly children?: readonly LayoutNode[];
-  readonly content?: { readonly props?: { readonly hideSearch?: boolean } };
+  readonly content?: {
+    readonly mod?: string;
+    readonly tab?: string;
+    readonly terminal?: string;
+    readonly props?: { readonly hideSearch?: boolean; readonly role?: string; readonly bare?: boolean };
+  };
 }
 
-function checkMod(modDir: string) {
-  // The checker can generate type declarations. Check the same files shipped by sync-mod in isolation.
+function findLayoutNode(node: LayoutNode | undefined, id: string): LayoutNode | undefined {
+  if (!node) return undefined;
+  if (node.id === id) return node;
+  for (const child of node.children ?? []) {
+    const found = findLayoutNode(child, id);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function checkMod(modDir: string, overrideRole?: string) {
   const root = mkdtempSync(join(tmpdir(), "herdr-bot-mod-check-"));
   try {
     const checkDir = join(root, basename(modDir));
@@ -30,6 +46,14 @@ function checkMod(modDir: string) {
     const files = readdirSync(modDir).filter((file) => file.endsWith(".js"));
     for (const file of [...files, "mod.json", "jsconfig.json"]) {
       copyFileSync(join(modDir, file), join(checkDir, file));
+    }
+    if (overrideRole) {
+      const origMain = readFileSync(join(checkDir, "main.js"), "utf8");
+      writeFileSync(
+        join(checkDir, "main.js"),
+        origMain.replace("const opts = props() ?? {};", `const opts = { ...(props() ?? {}), role: ${JSON.stringify(overrideRole)} };`),
+        "utf8",
+      );
     }
     const result = spawnSync(HERDR_APP_BIN, ["check", checkDir], {
       encoding: "utf8",
@@ -42,8 +66,8 @@ function checkMod(modDir: string) {
   }
 }
 
-describe("GPUI Mod bot-chat E2E static check", () => {
-  it("has valid mod.json sidebar/overlay configuration, modular JS files (<420 lines), and palette actions", () => {
+describe("GPUI Mod bot-chat & TUI-First Layout E2E static check", () => {
+  it("has valid mod.json configuration, modular JS files (<420 lines), and removes legacy chat/TUI files", () => {
     const raw = readFileSync(join(MOD_DIR, "mod.json"), "utf8");
     const manifest = JSON.parse(raw) as Record<string, unknown>;
 
@@ -54,23 +78,57 @@ describe("GPUI Mod bot-chat E2E static check", () => {
     expect(Array.isArray(manifest.palette)).toBe(true);
     expect((manifest.palette as unknown[]).length).toBeGreaterThanOrEqual(1);
 
-    for (const file of ["main.js", "sidebar-tree.js", "thread-view.js", "inspector-board.js", "cards.js"]) {
+    const jsFiles = readdirSync(MOD_DIR).filter((file) => file.endsWith(".js")).sort();
+    expect(jsFiles).toEqual(
+      ["bot-tabs.js", "cards.js", "inspector-board.js", "launcher-view.js", "main.js", "sidebar-tree.js", "workspace-state.js"],
+    );
+    expect(jsFiles).not.toContain("thread-view.js");
+    expect(jsFiles).not.toContain("message-row.js");
+
+    for (const file of jsFiles) {
       const source = readFileSync(join(MOD_DIR, file), "utf8");
       const lines = source.split("\n").length;
       expect(lines).toBeLessThan(420);
       expect(source).not.toContain("console.log");
       expect(source).not.toContain("setTimeout");
+      expect(source).not.toContain("hc-bot tui");
+      expect(source).not.toContain("openInTerminal");
+      expect(source).not.toContain("bot-tree-cli-");
     }
   });
 
-  it("places Search or run above Bots and wires the command palette", () => {
+  it("places Search or run above Bots, wires palette, and guards layout.set against thrashing", () => {
     const sidebar = readFileSync(join(MOD_DIR, "sidebar-tree.js"), "utf8");
     const searchPosition = sidebar.indexOf('"Search or run"');
     expect(sidebar).toContain('"sheet-search"');
     expect(searchPosition).toBeGreaterThanOrEqual(0);
     expect(sidebar.indexOf('.child("Bots")')).toBeGreaterThan(searchPosition);
-    expect(readFileSync(join(MOD_DIR, "main.js"), "utf8")).toContain('"app.palette"');
+
+    const mainSrc = readFileSync(join(MOD_DIR, "main.js"), "utf8");
+    expect(mainSrc).toContain('"app.palette"');
+    expect(mainSrc).not.toContain("layout.set");
+
+    const wsSrc = readFileSync(join(MOD_DIR, "workspace-state.js"), "utf8");
+    expect(wsSrc).toContain("/v1/threads/open");
+    expect(wsSrc).toContain("/v1/threads/stop");
+    expect(wsSrc).toContain("/v1/projects/sync");
+    expect(wsSrc).toContain("existing.content?.terminal !== addr");
+    expect(wsSrc).toContain('run("pane.focus", { terminal: addr })');
+
+    const inspSrc = readFileSync(join(MOD_DIR, "inspector-board.js"), "utf8");
+    expect(inspSrc).toContain('"insp-tab-soul"');
   });
+
+  if (existsSync(SHEET_SIDE_DIR)) {
+    it("updates bot-sheet-side spaces and agents to recognize bot-term and bot-launcher modes", () => {
+      const spacesSrc = readFileSync(join(SHEET_SIDE_DIR, "spaces.js"), "utf8");
+      const agentsSrc = readFileSync(join(SHEET_SIDE_DIR, "agents.js"), "utf8");
+      expect(spacesSrc).toContain('"bot-term"');
+      expect(spacesSrc).toContain('"bot-launcher"');
+      expect(agentsSrc).toContain('"bot-term"');
+      expect(agentsSrc).toContain('"bot-launcher"');
+    });
+  }
 
   if (existsSync(LAYOUT_PATH)) {
     it("orders the sidebar as Bots, Spaces, Agents and hides the Spaces search", () => {
@@ -80,11 +138,43 @@ describe("GPUI Mod bot-chat E2E static check", () => {
       expect(lists?.children?.map(({ id }) => id)).toEqual(["bots", "spaces", "agents"]);
       expect(lists?.children?.find(({ id }) => id === "spaces")?.content?.props?.hideSearch).toBe(true);
     });
+
+    it("configures work-top & main-stack (main + bot-launcher) while preserving sheet/main/panel IDs", () => {
+      const layout = JSON.parse(readFileSync(LAYOUT_PATH, "utf8")) as LayoutNode;
+      const workTop = findLayoutNode(layout, "work-top");
+      expect(workTop?.type).toBe("stack");
+      expect(workTop?.active).toBe("tabs");
+      expect(workTop?.children?.map(({ id }) => id)).toEqual(["tabs", "bot-tabs"]);
+      expect(workTop?.children?.find(({ id }) => id === "tabs")?.content?.mod).toBe("sheet-tabs");
+      expect(workTop?.children?.find(({ id }) => id === "bot-tabs")?.content).toEqual({
+        mod: "bot-chat",
+        props: { role: "tabs" },
+      });
+
+      const sheet = findLayoutNode(layout, "sheet");
+      expect(sheet?.children?.map(({ id }) => id)).toEqual(["main-stack", "panel"]);
+
+      const mainStack = findLayoutNode(layout, "main-stack");
+      expect(mainStack?.type).toBe("stack");
+      expect(mainStack?.active).toBe("main");
+      expect(mainStack?.children?.map(({ id }) => id)).toEqual(["main", "bot-launcher"]);
+      expect(findLayoutNode(layout, "main")?.content?.tab).toBe("active");
+      expect(findLayoutNode(layout, "bot-launcher")?.content).toEqual({
+        mod: "bot-chat",
+        props: { role: "launcher" },
+      });
+      expect(findLayoutNode(layout, "bot-main")).toBeUndefined();
+      expect(findLayoutNode(layout, "panel")?.id).toBe("panel");
+      expect(findLayoutNode(layout, "bot-inspector")?.content?.props?.role).toBe("inspector");
+    });
   }
 
-  it("passes herdr-app check for bot-chat with exit code 0 and zero errors", () => {
+  it("passes herdr-app check for bot-chat across all 4 roles (launcher, sidebar, tabs, inspector)", () => {
     checkMod(MOD_DIR);
-  }, CHECK_TIMEOUT_MS + 1_000);
+    checkMod(MOD_DIR, "sidebar");
+    checkMod(MOD_DIR, "tabs");
+    checkMod(MOD_DIR, "inspector");
+  }, CHECK_TIMEOUT_MS * 2);
 
   if (existsSync(SHEET_SIDE_DIR)) {
     it("passes herdr-app check for bot-sheet-side with exit code 0 and zero errors", () => {

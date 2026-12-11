@@ -1,13 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, realpathSync, rmdirSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, realpathSync, rmdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { ensurePrivateDirectory } from "../core/config.ts";
-import { ChatLedger } from "../core/db.ts";
+import { ChatLedger, ensureWorkerStorage } from "../core/db.ts";
 import { HcCommandError } from "../core/hc-client.ts";
 import type { HcClient, HcResult } from "../core/hc-client.ts";
 import { redactText } from "../core/redact.ts";
@@ -20,6 +20,7 @@ const message = z.string().min(1).max(128_000).regex(/^[^\x00]*$/u);
 const dispatchInput = z.object({
   chatId: id, source: id.default("bot"), externalId: id,
   repoPath: z.string().max(4096).refine(isAbsolute), agent: workerAgent, taskSpec: message,
+  title: z.string().trim().min(1).max(256).optional(),
 }).strict();
 const keepInput = z.object({ terminalId: id, workId: id }).strict();
 const controlInput = z.discriminatedUnion("kind", [
@@ -39,21 +40,7 @@ type WorkerRow = Readonly<{
   reap_phase: "killed" | "removed" | null; reply_identity: string | null;
 }>;
 
-// Extend the ledger without changing its existing bot_work schema or active-generation index.
-export function ensureWorkerStorage(db: Database): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS bot_worker_attempts (
-      work_id TEXT PRIMARY KEY REFERENCES bot_work(work_id) ON DELETE CASCADE,
-      chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
-      repo_path TEXT NOT NULL, worktree_path TEXT NOT NULL,
-      attempt_path TEXT NOT NULL UNIQUE, attempt_identity TEXT,
-      fingerprint_json TEXT CHECK(json_valid(fingerprint_json)),
-      last_activity_at INTEGER NOT NULL,
-      reap_phase TEXT CHECK(reap_phase IN ('killed', 'removed')),
-      close_status TEXT, stale_reason TEXT, reply_identity TEXT
-    )
-  `);
-}
+export { ensureWorkerStorage } from "../core/db.ts";
 
 export function readWorkerAttempt(db: Database, workId: string): WorkerRow | null {
   return db.query<WorkerRow>(`
@@ -70,6 +57,18 @@ export function markHumanKept(db: Database, input: z.input<typeof keepInput>): b
 }
 
 const wrapper = resolve(import.meta.dir, "../../bin/hc-bot-wrap.ts");
+
+function workerCommand(agent: z.infer<typeof workerAgent>): string {
+  if (agent !== "claude-carbon") return agent;
+  const installed = join(homedir(), ".local", "share", "claude-carbon", "outputs", "claude-carbon");
+  try {
+    accessSync(installed, constants.X_OK);
+    if (statSync(installed).isFile()) return installed;
+  } catch {
+    // The wrapper can still resolve a Carbon installation on PATH.
+  }
+  return agent;
+}
 
 function git(repo: string, ...args: string[]): string {
   const result = spawnSync("/usr/bin/git", ["-C", repo, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], {
@@ -146,6 +145,13 @@ export class WorkerDispatcher {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, workId, task.source, task.externalId, next, runId, attemptId, core.hostId, now);
       this.db.run(`INSERT INTO bot_worker_attempts(work_id, chat_id, repo_path, worktree_path, attempt_path, last_activity_at)
         VALUES (?, ?, ?, ?, ?, ?)`, workId, task.chatId, repo, worktreePath, attemptDir, now);
+      const payload = {
+        work_id: workId, branch, repo: redactText(basename(repo), this.secrets), agent: task.agent,
+        summary: redactText(task.taskSpec, this.secrets).slice(0, 512),
+      };
+      this.db.run(`INSERT INTO bot_items(item_id, chat_id, kind, status, title, payload_json, created_at, updated_at)
+        VALUES (?, ?, 'task', 'working', ?, ?, ?, ?)`,
+      workId, task.chatId, redactText(task.title ?? "Worker", this.secrets), JSON.stringify(payload), now, now);
       return next;
     }).immediate();
 
@@ -169,13 +175,15 @@ export class WorkerDispatcher {
       const terminal = await this.hc.runTerminal(["--bg", "--no-parent", "--no-notify", "--name", terminalName,
         "--cwd", worktreePath, "--label", attemptLabel + "=" + attemptId, "--", process.execPath,
         "--config=/dev/null", "--no-env-file", "--no-install", wrapper, "--worktree", worktreePath, "--attempt-dir", attemptDir,
-        "--git-dir", commonDir, "--", task.agent]);
+        "--git-dir", commonDir, "--", workerCommand(task.agent)]);
       const fingerprint = bindTerminalInstance(core, terminal, { terminalName, attemptId, agent: task.agent });
       this.db.transaction(() => {
         this.db.run("UPDATE bot_work SET terminal_id = ?, instance_id = ? WHERE work_id = ?",
           fingerprint.terminal_id, fingerprint.instance_id, workId);
         this.db.run("UPDATE bot_worker_attempts SET attempt_identity = ?, fingerprint_json = ? WHERE work_id = ?",
           identity, JSON.stringify(fingerprint), workId);
+        this.db.run(`UPDATE bot_items SET payload_json = json_set(payload_json, '$.terminal_id', ?),
+          version = version + 1, updated_at = ? WHERE item_id = ?`, fingerprint.terminal_id, this.clock(), workId);
       }).immediate();
 
       const deadline = performance.now() + (this.options.startupTimeoutMs ?? 15_000);
@@ -191,12 +199,15 @@ export class WorkerDispatcher {
       return { workId, chatId: task.chatId, runId, generation, terminalId: fingerprint.terminal_id, terminalName,
         worktreePath, attemptDir, fingerprint };
     } catch (error) {
-      if (!launchRequested) {
-        if (preparedTree) git(repo, "worktree", "remove", "--", worktreePath);
-        if (preparedAttempt) rmdirSync(attemptDir);
+      try {
+        if (!launchRequested) {
+          if (preparedTree) git(repo, "worktree", "remove", "--", worktreePath);
+          if (preparedAttempt) rmdirSync(attemptDir);
+        }
+      } finally {
+        // Once a launch was requested, Core may have started it even if its reply was lost.
+        this.close(workId, "dispatch_failed");
       }
-      // Once a launch was requested, Core may have started it even if its reply was lost.
-      this.close(workId, "dispatch_failed");
       throw error;
     }
   }
@@ -212,8 +223,20 @@ export class WorkerDispatcher {
 
   control(workId: string, action: z.input<typeof controlInput>): Promise<ActionResult> {
     const command = controlInput.parse(action);
-    return this.serial(id.parse(workId), () => this.act(workId, (name) => command.kind === "kill"
-      ? this.hc.kill(name) : this.hc.label(name, command.labels)));
+    return this.serial(id.parse(workId), async () => {
+      const result = await this.act(workId, (name) => command.kind === "kill"
+        ? this.hc.kill(name) : this.hc.label(name, command.labels));
+      if (command.kind === "kill" && result.status === "ok") this.close(workId, "stopped");
+      return result;
+    });
+  }
+
+  replyCandidates(): readonly { work_id: string; chat_id: string; terminal_id: string; attempt_path: string }[] {
+    return this.db.query<{ work_id: string; chat_id: string; terminal_id: string; attempt_path: string }>(
+      'SELECT w.work_id, a.chat_id, w.terminal_id, a.attempt_path FROM bot_work w JOIN bot_worker_attempts a USING (work_id)'
+      + ' WHERE w.current = 1 AND w.closed_at IS NULL AND w.terminal_id IS NOT NULL AND a.fingerprint_json IS NOT NULL'
+      + ' ORDER BY w.created_at, w.work_id',
+    ).all();
   }
 
   async reapIdleWorkers(options: z.input<typeof idleInput>): Promise<readonly string[]> {
@@ -312,6 +335,9 @@ export class WorkerDispatcher {
         WHERE work_id = ? AND current = 1 AND closed_at IS NULL AND human_kept = 0`, this.clock(), workId);
       if (!changed.changes) return;
       this.db.run("UPDATE bot_worker_attempts SET close_status = ?, stale_reason = ? WHERE work_id = ?", status, reason ?? null, workId);
+      this.db.run(`UPDATE bot_items SET status = 'canceled',
+        payload_json = json_set(payload_json, '$.close_status', ?), version = version + 1, updated_at = ?
+        WHERE item_id = ? AND status IN ('working','waiting')`, status, this.clock(), workId);
       const work = readWorkerAttempt(this.db, workId);
       if (work) this.card(work, status, reason);
     }).immediate();

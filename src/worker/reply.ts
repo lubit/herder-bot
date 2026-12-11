@@ -4,9 +4,9 @@ import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, open
 import { isAbsolute, join } from "node:path";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import { ChatLedger } from "../core/db.ts";
+import { ChatLedger, ensureWorkerStorage } from "../core/db.ts";
 import { redactText } from "../core/redact.ts";
-import { ensureWorkerStorage, fileIdentity, readWorkerAttempt } from "./dispatcher.ts";
+import { fileIdentity, readWorkerAttempt, type WorkerDispatcher } from "./dispatcher.ts";
 import { terminalFingerprint } from "./instance-guard.ts";
 
 const replySchema = z.object({
@@ -123,8 +123,14 @@ export function consumeWorkerReply(db: Database, value: z.input<typeof consumeIn
       ...reply, work_id: workId, terminal_id: bound.terminal_id, status, needs_you: needsYou,
       title: "Worker", summary: reply.text, human_kept: work.human_kept === 1,
     };
-    db.run("INSERT INTO bot_items(item_id, chat_id, kind, status, title, payload_json, mail_state, created_at, updated_at) " +
-      "VALUES (?, ?, 'task', ?, 'Worker', ?, ?, ?, ?)", workId, work.chat_id, status, JSON.stringify(payload),
+    const item = db.query<{ title: string; payload_json: string }>("SELECT title, payload_json FROM bot_items WHERE item_id = ?").get(workId);
+    payload.title = item?.title ?? payload.title;
+    db.run(`INSERT INTO bot_items(item_id, chat_id, kind, status, title, payload_json, mail_state, created_at, updated_at)
+      VALUES (?, ?, 'task', ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(item_id) DO UPDATE SET chat_id = excluded.chat_id, status = excluded.status,
+        payload_json = excluded.payload_json, mail_state = excluded.mail_state, version = bot_items.version + 1,
+        updated_at = excluded.updated_at`,
+    workId, work.chat_id, status, payload.title, JSON.stringify({ ...JSON.parse(item?.payload_json ?? "{}"), ...payload }),
     quiet ? "sent" : "owed", now, now);
     new ChatLedger(db, () => now).appendEvent({ chatId: work.chat_id, kind: "worker_card", payload });
     db.run("UPDATE bot_worker_attempts SET reply_identity = ? WHERE work_id = ?", staged.identity, workId);
@@ -135,4 +141,32 @@ export function consumeWorkerReply(db: Database, value: z.input<typeof consumeIn
   const current = lstatSync(consumed.path, { bigint: true, throwIfNoEntry: false });
   if (current && fileIdentity(current) === consumed.identity) unlinkIfPresent(consumed.path);
   return consumed.reply;
+}
+
+export async function pollWorkerReplies(db: Database, dispatcher: Pick<WorkerDispatcher, "replyCandidates">, options: {
+  readonly notify: (chatId: string, message: string) => Promise<boolean>;
+  readonly secrets?: readonly string[];
+  readonly onError: (error: unknown) => void;
+}): Promise<void> {
+  for (const attempt of dispatcher.replyCandidates()) {
+    try {
+      if (lstatSync(join(attempt.attempt_path, "reply.json"), { throwIfNoEntry: false })) {
+        consumeWorkerReply(db, { workId: attempt.work_id, terminalId: attempt.terminal_id, secrets: options.secrets });
+      }
+    } catch (error) { options.onError(error); }
+  }
+
+  // Keep the notification owed until Core accepts it, including across daemon restarts.
+  const owed = db.query<{ work_id: string; chat_id: string; summary: string; needs_you: number }>(
+    "SELECT a.work_id, a.chat_id, json_extract(i.payload_json, '$.text') AS summary,"
+    + " json_extract(i.payload_json, '$.needs_you') AS needs_you"
+    + " FROM bot_worker_attempts a JOIN bot_items i ON i.item_id = a.work_id"
+    + " WHERE a.reply_identity IS NOT NULL AND i.mail_state = 'owed'",
+  ).all();
+  await Promise.all(owed.map(async ({ work_id, chat_id, summary, needs_you }) => {
+    try {
+      const message = "[Herdr worker " + work_id + "] " + (needs_you ? "Needs a decision: " : "Done: ") + summary.slice(0, 1200);
+      if (await options.notify(chat_id, message)) db.run("UPDATE bot_items SET mail_state = 'sent' WHERE item_id = ?", work_id);
+    } catch (error) { options.onError(error); }
+  }));
 }

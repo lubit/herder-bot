@@ -1,5 +1,4 @@
 import type { Database } from "bun:sqlite";
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -9,6 +8,7 @@ import type { InboundHub } from "./channel.ts";
 import {
   SendChatRequestSchema,
   type ChatEventRecord,
+  type ChatRecord,
   type ChatStore,
   type ChatTurnRecord,
   type ContextRef,
@@ -18,12 +18,30 @@ import {
   type MemoryRecallQuery,
   type MemorySnippet,
   type ModelProvider,
-  type ModelStreamChunk,
   type ModelStreamRequest,
   type PromptFilesProvider,
   type SendChatInput,
   type SendChatRequest,
 } from "./contracts.ts";
+
+import { ProviderRegistry, type TurnModel } from "./model-providers.ts";
+
+export {
+  AgyStreamJsonModelProvider,
+  buildClaudePromptBody,
+  ClaudeStreamJsonModelProvider,
+  CodexExecJsonModelProvider,
+  createProviderRegistry,
+  DeterministicStreamModelProvider,
+  ProviderRegistry,
+  type ClaudeStreamJsonOptions,
+  type CreateProviderRegistryOptions,
+  type DeterministicModelOptions,
+  type ModelCatalog,
+  type ProviderRegistryOptions,
+} from "./model-providers.ts";
+export { GatewayStreamModelProvider, type GatewayStreamModelOptions, type GatewayToolContext } from "./gateway-provider.ts";
+export type { ToolEventPayload } from "./contracts.ts";
 
 const DEFAULT_SOUL = "# SOUL\nYou are Herdr Bot, a local-first engineering copilot.";
 const DEFAULT_MEMORY = "# MEMORY\nNo consolidated memory yet.";
@@ -77,7 +95,7 @@ export class FtsMemoryRecallProvider implements MemoryRecallProvider {
     const repoFromRef = query.contextRefs.find((r) => r.kind === "repo" || r.kind === "space")?.id;
     const repoSlug = query.repoSlug ?? repoFromRef ?? undefined;
     const hits = searchMemory(this.db, {
-      query: query.query,
+      query: query.query.slice(0, 1024),
       repoSlug: repoSlug && repoSlug.length > 0 ? repoSlug : undefined,
       limit: query.limit ?? 5,
     });
@@ -158,140 +176,11 @@ function sha256Hex(content: string): string {
   return createHash("sha256").update(content, "utf8").digest("hex");
 }
 
-export interface DeterministicModelOptions {
-  readonly chunkDelayMs?: number;
-  readonly responseBuilder?: (request: ModelStreamRequest) => readonly string[];
-  readonly extraCardsBuilder?: (request: ModelStreamRequest) => readonly ModelStreamChunk[];
-}
-
-export class DeterministicStreamModelProvider implements ModelProvider {
-  readonly id = "deterministic";
-  private readonly chunkDelayMs: number;
-  private readonly responseBuilder: (request: ModelStreamRequest) => readonly string[];
-  private readonly extraCardsBuilder?: (request: ModelStreamRequest) => readonly ModelStreamChunk[];
-  private readonly captured: ModelStreamRequest[] = [];
-
-  constructor(options?: DeterministicModelOptions) {
-    this.chunkDelayMs = options?.chunkDelayMs ?? 0;
-    this.responseBuilder = options?.responseBuilder ?? ((req) => [
-      `Understood: ${req.userText}`,
-      req.contextRefs.length > 0 ? ` [context: ${req.contextRefs.map((r) => `${r.kind}:${r.id}`).join(", ")}]` : "",
-    ].filter((part) => part.length > 0));
-    this.extraCardsBuilder = options?.extraCardsBuilder;
-  }
-
-  get capturedRequests(): readonly ModelStreamRequest[] {
-    return this.captured;
-  }
-
-  async *stream(request: ModelStreamRequest, signal?: AbortSignal): AsyncIterable<ModelStreamChunk> {
-    this.captured.push(request);
-    for (const part of this.responseBuilder(request)) {
-      if (signal?.aborted) return;
-      if (this.chunkDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, this.chunkDelayMs));
-      if (signal?.aborted) return;
-      yield { kind: "delta", text: part };
-    }
-    if (this.extraCardsBuilder) {
-      for (const card of this.extraCardsBuilder(request)) {
-        if (signal?.aborted) return;
-        yield card;
-      }
-    }
-  }
-}
-
-export interface ClaudeStreamJsonOptions {
-  readonly binary?: string;
-  readonly cwd?: string;
-  readonly extraArgs?: readonly string[];
-}
-
-export function buildClaudePromptBody(request: ModelStreamRequest): string {
-  const sections: string[] = [];
-  if (request.dynamicContext.trim().length > 0) {
-    sections.push(request.dynamicContext.trim());
-  }
-  if (request.history.length > 0) {
-    const historyLines = request.history.map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`);
-    sections.push(["### Conversation History", ...historyLines].join("\n"));
-  }
-  sections.push(sections.length > 0 ? `### Current Message\n${request.userText}` : request.userText);
-  return sections.join("\n\n");
-}
-
-export class ClaudeStreamJsonModelProvider implements ModelProvider {
-  readonly id = "claude-stream-json";
-  private readonly binary: string;
-  private readonly cwd?: string;
-  private readonly extraArgs: readonly string[];
-
-  constructor(options?: ClaudeStreamJsonOptions) {
-    this.binary = options?.binary ?? "claude";
-    this.cwd = options?.cwd;
-    this.extraArgs = options?.extraArgs ?? [];
-  }
-
-  async *stream(request: ModelStreamRequest, signal?: AbortSignal): AsyncIterable<ModelStreamChunk> {
-    const args = [
-      "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-      "--append-system-prompt", request.frozenPrefix, ...this.extraArgs,
-    ];
-    const child = spawn(this.binary, args, { cwd: this.cwd, stdio: ["pipe", "pipe", "pipe"] });
-    const onAbort = () => child.kill("SIGTERM");
-    signal?.addEventListener("abort", onAbort, { once: true });
-
-    const promptBody = buildClaudePromptBody(request);
-    child.stdin.write(`${JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "text", text: promptBody }] } })}\n`);
-    child.stdin.end();
-
-    let buffer = "";
-    let emitted = false;
-    try {
-      for await (const rawChunk of child.stdout) {
-        if (signal?.aborted) break;
-        buffer += typeof rawChunk === "string" ? rawChunk : rawChunk.toString("utf8");
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const line of lines) {
-          const text = extractClaudeDeltaText(line.trim(), emitted);
-          if (text) {
-            emitted = true;
-            yield { kind: "delta", text };
-          }
-        }
-      }
-      const trailing = extractClaudeDeltaText(buffer.trim(), emitted);
-      if (trailing) yield { kind: "delta", text: trailing };
-    } finally {
-      signal?.removeEventListener("abort", onAbort);
-      if (!child.killed) child.kill("SIGTERM");
-    }
-  }
-}
-
-function extractClaudeDeltaText(line: string, alreadyEmitted: boolean): string | null {
-  if (!line.startsWith("{")) return null;
-  try {
-    const parsed = JSON.parse(line) as Record<string, unknown>;
-    if (parsed.type === "stream_event" && typeof parsed.event === "object" && parsed.event !== null) {
-      const ev = parsed.event as Record<string, unknown>;
-      if (ev.type === "content_block_delta" && typeof ev.delta === "object" && ev.delta !== null) {
-        const delta = ev.delta as Record<string, unknown>;
-        if (delta.type === "text_delta" && typeof delta.text === "string") return delta.text;
-      }
-    }
-    if (!alreadyEmitted && parsed.type === "result" && typeof parsed.result === "string") return parsed.result;
-  } catch {
-    return null;
-  }
-  return null;
-}
-
 export interface BrainEngineOptions {
   readonly store: ChatStore;
   readonly hub: InboundHub;
-  readonly modelProvider: ModelProvider;
+  readonly modelProvider?: ModelProvider;
+  readonly providerRegistry?: ProviderRegistry;
   readonly promptFiles?: PromptFilesProvider;
   readonly memoryRecall?: MemoryRecallProvider;
 }
@@ -302,24 +191,55 @@ export interface EnqueueTurnResult {
   readonly done: Promise<ChatTurnRecord>;
 }
 
+interface PendingTurn {
+  readonly chat: ChatRecord;
+  readonly turn: ChatTurnRecord;
+  readonly input: SendChatRequest;
+  readonly contextRefs: readonly ContextRef[];
+  readonly selection: TurnModel;
+  readonly controller: AbortController;
+  readonly completion: PromiseWithResolvers<ChatTurnRecord>;
+}
+
+type TurnOutcome =
+  | { readonly status: "succeeded"; readonly reply_md: string }
+  | { readonly status: "failed" | "interrupted"; readonly error: string };
+
+const THINKING_BATCH_MS = 90;
+
+class TurnCancelledError extends Error {}
+
+async function runUntilAbort<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  const { promise, reject } = Promise.withResolvers<never>();
+  const onAbort = () => reject(signal.reason);
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    return await Promise.race([promise, run()]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export class BrainEngine {
+  readonly providers: ProviderRegistry;
   private readonly store: ChatStore;
   private readonly hub: InboundHub;
-  private readonly modelProvider: ModelProvider;
   private readonly promptFiles: PromptFilesProvider;
   private readonly memoryRecall: MemoryRecallProvider;
   private readonly frozenPrefixCache = new Map<string, FrozenPrefixSnapshot>();
   private readonly chatQueues = new Map<string, Promise<void>>();
+  private readonly pending = new Map<string, PendingTurn>();
 
   constructor(options: BrainEngineOptions) {
     this.store = options.store;
     this.hub = options.hub;
-    this.modelProvider = options.modelProvider;
+    this.providers = options.providerRegistry ?? new ProviderRegistry(undefined, { modelProvider: options.modelProvider });
     this.promptFiles = options.promptFiles ?? new FileSystemPromptFilesProvider();
     this.memoryRecall = options.memoryRecall ?? new NoopMemoryRecallProvider();
   }
 
-  async getFrozenPrefix(chatId: string): Promise<FrozenPrefixSnapshot> {
+  async getFrozenPrefix(chatId: string, signal?: AbortSignal): Promise<FrozenPrefixSnapshot> {
     const chat = this.store.ensureChat({ chat_id: chatId });
     const cacheKey = `${chat.chat_id}:${chat.frozen_memory_epoch}`;
     const cached = this.frozenPrefixCache.get(cacheKey);
@@ -330,6 +250,7 @@ export class BrainEngine {
       this.promptFiles.loadMemorySnapshot(chat.frozen_memory_epoch),
       this.promptFiles.loadUserProfile(),
     ]);
+    signal?.throwIfAborted();
     const content = buildFrozenPrefixText(soul, memorySnapshot.content, user, chat.frozen_memory_epoch);
     const snapshot: FrozenPrefixSnapshot = {
       chatId: chat.chat_id,
@@ -360,26 +281,70 @@ export class BrainEngine {
       return { turn: submitted.turn, duplicate: true, done: Promise.resolve(submitted.turn) };
     }
 
+    const { turn } = submitted;
+    const contextRefs = mergeContextRefs(input.context_refs, parseMentionRefs(input.text));
+    const selection = this.providers.forTurn(input);
+    const completion = Promise.withResolvers<ChatTurnRecord>();
+    const task = { chat, turn, input, contextRefs, selection, controller: new AbortController(), completion };
+    this.pending.set(turn.turn_id, task);
     const previous = this.chatQueues.get(chat.chat_id) ?? Promise.resolve();
-    const runPromise = previous.then(() => this.executeTurn(chat.channel, submitted.turn, input));
-    this.chatQueues.set(chat.chat_id, runPromise.then(() => undefined, () => undefined));
-    return { turn: submitted.turn, duplicate: false, done: runPromise };
+    const run = previous.then(async () => {
+      if (task.controller.signal.aborted) return;
+      try {
+        completion.resolve(await this.executeTurn(task));
+      } catch (error) {
+        completion.reject(error);
+      } finally {
+        this.pending.delete(turn.turn_id);
+      }
+    });
+    this.chatQueues.set(chat.chat_id, run);
+    void run.then(() => {
+      if (this.chatQueues.get(chat.chat_id) === run) this.chatQueues.delete(chat.chat_id);
+    });
+    // HTTP and WS acknowledge enqueue without awaiting completion.
+    void completion.promise.catch(() => undefined);
+    this.emitEvent(task, "user_msg", {
+      client_msg_id: turn.client_msg_id, text: turn.user_text, context_refs: contextRefs,
+      requested_provider: selection.provider, requested_model: selection.model,
+    });
+    return { turn, duplicate: false, done: completion.promise };
   }
 
   async runTurn(rawInput: SendChatInput): Promise<ChatTurnRecord> {
     return this.enqueueTurn(rawInput).done;
   }
 
-  private async emitEvent(
-    channel: string,
-    chatId: string,
-    turnId: string,
+  cancelTurn(chatId: string, turnId?: string): string | null {
+    const task = turnId === undefined
+      ? [...this.pending.values()].find((entry) => entry.chat.chat_id === chatId)
+      : this.pending.get(turnId);
+    if (!task || task.chat.chat_id !== chatId || task.controller.signal.aborted) return null;
+    const id = task.turn.turn_id;
+    const status = this.store.getTurn(id)?.status;
+    if (status !== "queued" && status !== "running") return null;
+
+    const error = new TurnCancelledError("Turn cancelled");
+    task.controller.abort(error);
+    if (status === "queued") {
+      this.pending.delete(id);
+      task.completion.resolve(this.completeTurn(task, { status: "interrupted", error: error.message }, task.selection.model, 0));
+    }
+    return id;
+  }
+
+  private emitEvent(
+    task: PendingTurn,
     kind: ChatEventRecord["kind"],
     payload: Readonly<Record<string, unknown>>,
-  ): Promise<ChatEventRecord> {
-    const event = this.store.appendEvent({ chat_id: chatId, turn_id: turnId, kind, payload });
-    await this.hub.deliver({ channel, chat_id: chatId, event });
-    return event;
+  ): void {
+    const { channel, chat_id } = task.chat;
+    const event = this.store.appendEvent({ chat_id, turn_id: task.turn.turn_id, kind, payload });
+    // The hub already falls back to Herdr for channels without their own adapter.
+    if (channel !== "herdr_local" && this.hub.getAdapter(channel)) {
+      void this.hub.deliver({ channel: "herdr_local", chat_id, event }).catch(() => undefined);
+    }
+    void this.hub.deliver({ channel, chat_id, event }).catch(() => undefined);
   }
 
   private buildHistory(chatId: string, excludeTurnId: string): readonly ConversationMessage[] {
@@ -392,68 +357,152 @@ export class BrainEngine {
     return messages;
   }
 
-  private async executeTurn(channel: string, turn: ChatTurnRecord, input: SendChatRequest): Promise<ChatTurnRecord> {
-    this.store.updateTurnStatus(turn.turn_id, "running", { started_at: Date.now() });
-    const chat = this.store.ensureChat({ chat_id: turn.chat_id });
-    const frozenPrefix = await this.getFrozenPrefix(turn.chat_id);
-    const contextRefs = mergeContextRefs(input.context_refs, parseMentionRefs(input.text));
-    const recalledMemories = await this.memoryRecall.recall({
-      query: input.text,
-      chatId: turn.chat_id,
-      repoSlug: input.scope_repo ?? chat.scope_repo,
-      spaceId: input.scope_space_id ?? chat.scope_space_id,
-      contextRefs,
-      limit: 5,
-    });
+  private async recallMemory(task: PendingTurn): Promise<readonly MemorySnippet[]> {
+    const { input, chat, contextRefs } = task;
+    try {
+      return await this.memoryRecall.recall({
+        query: input.text.slice(0, 1024), chatId: chat.chat_id,
+        repoSlug: input.scope_repo ?? chat.scope_repo, spaceId: input.scope_space_id ?? chat.scope_space_id,
+        contextRefs, limit: 5,
+      });
+    } catch {
+      return [];
+    }
+  }
 
-    await this.emitEvent(channel, turn.chat_id, turn.turn_id, "user_msg", {
-      client_msg_id: turn.client_msg_id,
-      text: turn.user_text,
-      context_refs: contextRefs,
-      prefix_hash: frozenPrefix.hash,
-      frozen_memory_epoch: frozenPrefix.epoch,
+  private completeTurn(task: PendingTurn, outcome: TurnOutcome, model: string, durationMs: number,
+    details: Readonly<{
+      recalled_count: number; thinking_md?: string; thinking_ms?: number; prefix_hash?: string; frozen_memory_epoch?: number;
+    }> = { recalled_count: 0 }, provider = task.selection.provider): ChatTurnRecord {
+    const completed = this.store.updateTurnStatus(task.turn.turn_id, outcome.status, {
+      completed_at: Date.now(), reply_md: outcome.status === "succeeded" ? outcome.reply_md : null,
     });
+    this.emitEvent(task, "turn_done", {
+      ...outcome, provider, model, duration_ms: durationMs, ...details,
+    });
+    return completed;
+  }
 
-    const request: ModelStreamRequest = {
-      chatId: turn.chat_id,
-      turnId: turn.turn_id,
-      frozenPrefix: frozenPrefix.content,
-      prefixHash: frozenPrefix.hash,
-      frozenMemoryEpoch: frozenPrefix.epoch,
-      dynamicContext: buildDynamicContextText(contextRefs, recalledMemories),
-      history: this.buildHistory(turn.chat_id, turn.turn_id),
-      userText: turn.user_text,
-      contextRefs,
-      recalledMemories,
+  private async executeTurn(task: PendingTurn): Promise<ChatTurnRecord> {
+    const { turn, contextRefs, selection, controller } = task;
+    const { adapter, timeoutMs } = selection;
+    const { signal } = controller;
+    const startedAt = Date.now();
+    let activeProvider = selection.provider;
+    let model = selection.model;
+    let currentPhase: "recalling" | "starting" | "thinking" | "tool" | "streaming" = "recalling";
+    let prefix: FrozenPrefixSnapshot | undefined;
+    let recalledCount = 0;
+    let thinkingMs: number | undefined;
+    const thinkingParts: string[] = [];
+    let pendingThinking = "";
+    let thinkingTimer: ReturnType<typeof setTimeout> | undefined;
+    let outcome: TurnOutcome;
+
+    const emitStatus = (firstReplyMs?: number) => this.emitEvent(task, "turn_status", {
+      status: "running", phase: currentPhase, provider: activeProvider, model,
+      ...(currentPhase === "recalling" ? {} : { recalled_count: recalledCount }),
+      ...(firstReplyMs === undefined ? {} : { thinking_ms: firstReplyMs }),
+    });
+    const flushThinking = () => {
+      clearTimeout(thinkingTimer);
+      thinkingTimer = undefined;
+      if (!pendingThinking) return;
+      const text = pendingThinking;
+      pendingThinking = "";
+      const index = thinkingParts.length;
+      thinkingParts.push(text);
+      this.emitEvent(task, "thinking_delta", { text, index });
     };
 
-    const deltaParts: string[] = [];
-    let chunkIndex = 0;
+    const timer = setTimeout(() => controller.abort(new Error("Turn timed out after " + timeoutMs + " ms")), timeoutMs);
     try {
-      for await (const chunk of this.modelProvider.stream(request)) {
-        if (chunk.kind === "delta") {
-          deltaParts.push(chunk.text);
-          await this.emitEvent(channel, turn.chat_id, turn.turn_id, "delta", { text: chunk.text, index: chunkIndex });
-          chunkIndex += 1;
-        } else {
-          await this.emitEvent(channel, turn.chat_id, turn.turn_id, chunk.kind, chunk.payload);
+      this.store.updateTurnStatus(turn.turn_id, "running", { started_at: startedAt });
+      emitStatus();
+      const reply = await runUntilAbort(signal, async () => {
+        if (!adapter) throw new Error("Unsupported model provider: " + activeProvider);
+        prefix = await this.getFrozenPrefix(turn.chat_id, signal);
+        signal.throwIfAborted();
+        const recalledMemories = await this.recallMemory(task);
+        signal.throwIfAborted();
+        recalledCount = recalledMemories.length;
+        const request: ModelStreamRequest = {
+          chatId: turn.chat_id, turnId: turn.turn_id, frozenPrefix: prefix.content,
+          prefixHash: prefix.hash, frozenMemoryEpoch: prefix.epoch, model: selection.model,
+          dynamicContext: buildDynamicContextText(contextRefs, recalledMemories),
+          history: this.buildHistory(turn.chat_id, turn.turn_id),
+          userText: turn.user_text, contextRefs, recalledMemories,
+        };
+        currentPhase = "starting";
+        emitStatus();
+        const parts: string[] = [];
+        for await (const chunk of adapter.stream(request, signal)) {
+          signal.throwIfAborted();
+          switch (chunk.kind) {
+            case "thinking_delta":
+              if (!chunk.text) break;
+              if (currentPhase === "starting" || currentPhase === "tool") {
+                currentPhase = "thinking";
+                emitStatus();
+              }
+              pendingThinking += chunk.text;
+              thinkingTimer ??= setTimeout(() => {
+                try { flushThinking(); } catch (error) { controller.abort(error); }
+              }, THINKING_BATCH_MS);
+              break;
+            case "tool_event":
+              flushThinking();
+              signal.throwIfAborted();
+              if (chunk.payload.state === "running" && currentPhase !== "tool") {
+                currentPhase = "tool";
+                emitStatus();
+              }
+              this.emitEvent(task, "tool_event", { ...chunk.payload });
+              break;
+            case "delta": {
+              if (!chunk.text) break;
+              if (currentPhase !== "streaming") {
+                flushThinking();
+                signal.throwIfAborted();
+                const firstReply = thinkingMs === undefined ? Math.max(0, Date.now() - startedAt) : undefined;
+                if (firstReply !== undefined) thinkingMs = firstReply;
+                currentPhase = "streaming";
+                emitStatus(firstReply);
+              }
+              const index = parts.length;
+              parts.push(chunk.text);
+              this.emitEvent(task, "delta", { text: chunk.text, index });
+              break;
+            }
+            case "meta":
+              if ((chunk.provider && chunk.provider !== activeProvider) || chunk.model !== model) {
+                activeProvider = chunk.provider || activeProvider;
+                model = chunk.model;
+                emitStatus();
+              }
+              break;
+            default:
+              this.emitEvent(task, chunk.kind, chunk.payload);
+          }
         }
-      }
-      const replyMd = deltaParts.join("");
-      const completed = this.store.updateTurnStatus(turn.turn_id, "succeeded", { reply_md: replyMd, completed_at: Date.now() });
-      await this.emitEvent(channel, turn.chat_id, turn.turn_id, "turn_done", {
-        status: "succeeded", reply_md: replyMd, prefix_hash: frozenPrefix.hash, frozen_memory_epoch: frozenPrefix.epoch,
-      });
-      return completed;
-    } catch (err) {
-      const failed = this.store.updateTurnStatus(turn.turn_id, "failed", { completed_at: Date.now() });
-      await this.emitEvent(channel, turn.chat_id, turn.turn_id, "turn_done", {
-        status: "failed",
-        error: err instanceof Error ? err.message : String(err),
-        prefix_hash: frozenPrefix.hash,
-        frozen_memory_epoch: frozenPrefix.epoch,
-      });
-      return failed;
+        return parts.join("");
+      }).finally(flushThinking);
+      signal.throwIfAborted();
+      outcome = { status: "succeeded", reply_md: reply };
+    } catch (error) {
+      const reason = signal.aborted ? signal.reason : error;
+      outcome = {
+        status: reason instanceof TurnCancelledError ? "interrupted" : "failed",
+        error: reason instanceof Error ? reason.message : String(reason),
+      };
+    } finally {
+      clearTimeout(timer);
     }
+    return this.completeTurn(task, outcome, model, Math.max(0, Date.now() - startedAt), {
+      recalled_count: recalledCount,
+      ...(thinkingParts.length > 0 ? { thinking_md: thinkingParts.join("") } : {}),
+      ...(thinkingMs !== undefined ? { thinking_ms: thinkingMs } : {}),
+      ...(prefix ? { prefix_hash: prefix.hash, frozen_memory_epoch: prefix.epoch } : {}),
+    }, activeProvider);
   }
 }

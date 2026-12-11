@@ -1,0 +1,283 @@
+import { afterEach, beforeEach, expect, it } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { BrainEngine, ProviderRegistry } from "../../src/chat/brain.ts";
+import { InboundHub } from "../../src/chat/channel.ts";
+import { InMemoryChatStore } from "../../src/chat/contracts.ts";
+import { modelConfigSchema } from "../../src/core/config.ts";
+
+let root: string;
+const registries: ProviderRegistry[] = [];
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "herdr-bot-pool-"));
+});
+
+afterEach(() => {
+  while (registries.length > 0) registries.pop()?.closeAll();
+  rmSync(root, { recursive: true, force: true });
+});
+
+function shellQuote(value: string): string {
+  return "'" + value.replaceAll("'", "'\"'\"'") + "'";
+}
+
+function makeMockBinary(name: string, body: string): { readonly binary: string; readonly logPath: string } {
+  const script = join(root, name + ".ts");
+  const binary = join(root, name);
+  const logPath = join(root, name + ".log.jsonl");
+  writeFileSync(binary, "#!/bin/sh\nexec " + shellQuote(process.execPath) + " " + shellQuote(script) + ' "$@"\n', { mode: 0o700 });
+  writeFileSync(script, [
+    'import { appendFileSync } from "node:fs";',
+    `const logPath = ${JSON.stringify(logPath)};`,
+    'const log = (entry: unknown) => appendFileSync(logPath, JSON.stringify({ pid: process.pid, ...entry as object }) + "\\n");',
+    'const emit = (frame: unknown) => process.stdout.write(JSON.stringify(frame) + "\\n");',
+    'const argv = process.argv.slice(2);',
+    'log({ event: "spawn", argv });',
+    'async function* readLines() {',
+    '  const dec = new TextDecoder();',
+    '  let buf = "";',
+    '  for await (const chunk of Bun.stdin.stream()) {',
+    '    buf += dec.decode(chunk, { stream: true });',
+    '    const parts = buf.split("\\n");',
+    '    buf = parts.pop() ?? "";',
+    '    for (const line of parts) if (line.trim()) yield JSON.parse(line);',
+    '  }',
+    '  const tail = (buf + dec.decode()).trim();',
+    '  if (tail) yield JSON.parse(tail);',
+    '}',
+    body,
+  ].join("\n"));
+  return { binary, logPath };
+}
+
+function readLog(logPath: string): Array<Record<string, unknown>> {
+  return readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+}
+
+function isAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+async function waitExited(pid: number, timeoutMs = 1500): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isAlive(pid)) return;
+    await Bun.sleep(15);
+  }
+  throw new Error("Process still alive: " + pid);
+}
+
+function makeRegistry(provider: "claude" | "codex" | "agy", binary: string, extra?: { sessionIdleMs?: number; maxSessions?: number }) {
+  const registry = new ProviderRegistry(modelConfigSchema.parse({ provider }), {
+    persistent: true,
+    sessionIdleMs: extra?.sessionIdleMs ?? 60_000,
+    maxSessions: extra?.maxSessions ?? 8,
+    detectExecutable: (cmd) => (cmd === provider ? binary : undefined),
+  });
+  registries.push(registry);
+  const store = new InMemoryChatStore();
+  const brain = new BrainEngine({ store, hub: new InboundHub(), providerRegistry: registry });
+  return { registry, store, brain };
+}
+
+it("reuses a single warm Claude stream-json process across turns without resending history, and respawns on model or epoch change", async () => {
+  const { binary, logPath } = makeMockBinary("claude", `
+    emit({ type: "system", subtype: "init", model: "claude-warm-1" });
+    let count = 0;
+    for await (const msg of readLines()) {
+      count += 1;
+      const text = msg.message.content[0].text;
+      log({ event: "turn", count, text });
+      emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "r" + count + ":" + process.pid } } });
+      emit({ type: "result", is_error: false, result: "r" + count + ":" + process.pid });
+    }
+  `);
+  const { registry, store, brain } = makeRegistry("claude", binary);
+
+  const t1 = await brain.runTurn({ chat_id: "c1", client_msg_id: "m1", text: "first question", model: "sonnet" });
+  const t2 = await brain.runTurn({ chat_id: "c1", client_msg_id: "m2", text: "second question", model: "sonnet" });
+  expect(t1.status).toBe("succeeded");
+  expect(t2.status).toBe("succeeded");
+  const pid1 = Number(t1.reply_md!.split(":")[1]);
+  const pid2 = Number(t2.reply_md!.split(":")[1]);
+  expect(pid2).toBe(pid1);
+  expect(isAlive(pid1)).toBe(true);
+
+  const entries = readLog(logPath);
+  expect(entries.filter((e) => e.event === "spawn")).toHaveLength(1);
+  const turns = entries.filter((e) => e.event === "turn");
+  expect(turns[0]?.text).toContain("first question");
+  expect(turns[1]?.text).toBe("second question");
+  expect(String(turns[1]?.text)).not.toContain("first question");
+
+  // Switching model spawns a fresh process and terminates the old one.
+  const t3 = await brain.runTurn({ chat_id: "c1", client_msg_id: "m3", text: "after model switch", model: "opus" });
+  expect(t3.status).toBe("succeeded");
+  const pid3 = Number(t3.reply_md!.split(":")[1]);
+  expect(pid3).not.toBe(pid1);
+  await waitExited(pid1);
+  expect(String(readLog(logPath).filter((e) => e.event === "turn")[2]?.text)).toContain("second question");
+
+  // Rotating frozen memory epoch changes prefixHash and respawns cleanly.
+  store.rotateFrozenMemoryEpoch("c1");
+  const t4 = await brain.runTurn({ chat_id: "c1", client_msg_id: "m4", text: "after reset", model: "opus" });
+  expect(t4.status).toBe("succeeded");
+  const pid4 = Number(t4.reply_md!.split(":")[1]);
+  expect(pid4).not.toBe(pid3);
+  await waitExited(pid3);
+
+  registry.closeChat("c1");
+  await waitExited(pid4);
+});
+
+it("transparently respawns once with full history if an idle warm process crashes before the next turn", async () => {
+  const marker = join(root, "crashed-once");
+  const { binary, logPath } = makeMockBinary("claude", `
+    import { existsSync, writeFileSync } from "node:fs";
+    const marker = ${JSON.stringify(marker)};
+    let count = 0;
+    for await (const msg of readLines()) {
+      count += 1;
+      const text = msg.message.content[0].text;
+      log({ event: "turn", count, text });
+      if (count === 2 && !existsSync(marker)) {
+        writeFileSync(marker, "1");
+        process.exit(1);
+      }
+      emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "ok:" + process.pid } } });
+      emit({ type: "result", is_error: false });
+    }
+  `);
+  const { brain } = makeRegistry("claude", binary);
+  const t1 = await brain.runTurn({ chat_id: "c1", client_msg_id: "m1", text: "hello" });
+  const t2 = await brain.runTurn({ chat_id: "c1", client_msg_id: "m2", text: "world" });
+  expect(t1.status).toBe("succeeded");
+  expect(t2.status).toBe("succeeded");
+  expect(t2.reply_md).not.toBe(t1.reply_md);
+  const turns = readLog(logPath).filter((e) => e.event === "turn");
+  expect(turns).toHaveLength(3);
+  expect(String(turns[2]?.text)).toContain("hello");
+  expect(String(turns[2]?.text)).toContain("world");
+});
+
+it("reuses a persistent Agy stream-json process across turns using the event=user NDJSON protocol", async () => {
+  const { binary, logPath } = makeMockBinary("agy", `
+    emit({ event: "init", init: { model: "gemini-4-neon-high" } });
+    for await (const msg of readLines()) {
+      log({ event: "turn", wireEvent: msg.event, text: msg.message.content[0].text });
+      emit({ event: "step_update", step_update: { step_type: "agent_response", text_delta: "agy:" + process.pid } });
+      emit({ event: "result", result: { status: "SUCCESS", response: "agy:" + process.pid } });
+    }
+  `);
+  const { brain, store } = makeRegistry("agy", binary);
+  const t1 = await brain.runTurn({ chat_id: "a1", client_msg_id: "m1", text: "hi agy" });
+  const t2 = await brain.runTurn({ chat_id: "a1", client_msg_id: "m2", text: "follow up" });
+  expect(t1.status).toBe("succeeded");
+  expect(t2.status).toBe("succeeded");
+  expect(t1.reply_md).toBe(t2.reply_md);
+  const log = readLog(logPath);
+  expect(log.filter((e) => e.event === "spawn")).toHaveLength(1);
+  expect(log[0]?.argv).toEqual(["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands"]);
+  const turns = log.filter((e) => e.event === "turn");
+  expect(turns[0]?.wireEvent).toBe("user");
+  expect(String(turns[0]?.text)).toContain("SOUL");
+  expect(turns[1]?.text).toBe("follow up");
+  // Cached model metadata is re-emitted on turn 2.
+  const turn2Done = store.listEventsAfter("a1", 0).filter((e) => e.kind === "turn_done")[1];
+  expect(turn2Done?.payload.model).toBe("gemini-4-neon-high");
+});
+
+it("keeps codex app-server warm across turns, rejects server requests, emits deltas/tools, and sends turn/interrupt on cancel", async () => {
+  const { binary, logPath } = makeMockBinary("codex", `
+    let n = 0;
+    for await (const msg of readLines()) {
+      log({ event: "rpc", method: msg.method ?? "reply", id: msg.id ?? null, params: msg.params ?? null, error: msg.error ?? null });
+      if (msg.method === "initialize") {
+        emit({ id: msg.id, result: { userAgent: "mock-codex" } });
+      } else if (msg.method === "thread/start") {
+        emit({ id: msg.id, result: { thread: { id: "thr_1" }, model: "gpt-5.4" } });
+      } else if (msg.method === "turn/start") {
+        n += 1;
+        const turnId = "turn_" + n;
+        const text = msg.params.input[0].text;
+        emit({ id: msg.id, result: { turn: { id: turnId } } });
+        emit({ method: "turn/started", params: { threadId: "thr_1", turn: { id: turnId } } });
+        if (text === "hang") {
+          emit({ method: "item/agentMessage/delta", params: { threadId: "thr_1", turnId, itemId: "i", delta: "wait" } });
+          continue;
+        }
+        emit({ id: 900 + n, method: "item/commandExecution/requestApproval", params: {} });
+        emit({ method: "item/reasoning/summaryTextDelta", params: { threadId: "thr_1", turnId, itemId: "r", delta: "plan" } });
+        emit({ method: "item/started", params: { threadId: "thr_1", turnId, item: { id: "c1", type: "commandExecution", command: "ls -la" } } });
+        emit({ method: "item/completed", params: { threadId: "thr_1", turnId, item: { id: "c1", type: "commandExecution", command: "ls -la", exitCode: 0 } } });
+        emit({ method: "item/agentMessage/delta", params: { threadId: "thr_1", turnId, itemId: "a", delta: "codex:" + process.pid } });
+        emit({ method: "turn/completed", params: { threadId: "thr_1", turn: { id: turnId, status: "completed" } } });
+      } else if (msg.method === "turn/interrupt") {
+        emit({ id: msg.id, result: {} });
+        emit({ method: "turn/completed", params: { threadId: "thr_1", turn: { id: msg.params.turnId, status: "interrupted" } } });
+      }
+    }
+  `);
+  const { brain, store } = makeRegistry("codex", binary);
+  const t1 = await brain.runTurn({ chat_id: "x1", client_msg_id: "m1", text: "one", model: "gpt-5.4" });
+  const t2 = await brain.runTurn({ chat_id: "x1", client_msg_id: "m2", text: "two", model: "gpt-5.4" });
+  expect(t1.status).toBe("succeeded");
+  expect(t2.status).toBe("succeeded");
+  expect(t1.reply_md).toBe(t2.reply_md);
+
+  const events = store.listEventsAfter("x1", 0);
+  expect(events.some((e) => e.kind === "thinking_delta" && e.payload.text === "plan")).toBe(true);
+  expect(events.some((e) => e.kind === "tool_event" && e.payload.tool === "command_execution" && e.payload.state === "done")).toBe(true);
+
+  const logBeforeCancel = readLog(logPath);
+  expect(logBeforeCancel.filter((e) => e.event === "spawn")).toHaveLength(1);
+  expect(logBeforeCancel[0]?.argv).toEqual(["app-server"]);
+  expect(logBeforeCancel.some((e) => e.event === "rpc" && e.id === 901 && (e.error as { code?: number })?.code === -32601)).toBe(true);
+  const turnStarts = logBeforeCancel.filter((e) => e.method === "turn/start");
+  expect((turnStarts[1]?.params as { input: Array<{ text: string }> }).input[0]?.text).toBe("two");
+
+  // Cancel issues turn/interrupt and closes the cancelled process.
+  const pid = Number(t1.reply_md!.split(":")[1]);
+  const queued = brain.enqueueTurn({ chat_id: "x1", client_msg_id: "m3", text: "hang", model: "gpt-5.4" });
+  const deadline = Date.now() + 2_000;
+  while (!store.listEventsAfter("x1", 0).some((e) => e.turn_id === queued.turn.turn_id && e.kind === "delta") && Date.now() < deadline) {
+    await Bun.sleep(10);
+  }
+  brain.cancelTurn("x1", queued.turn.turn_id);
+  expect((await queued.done).status).toBe("interrupted");
+  await waitExited(pid);
+  expect(readLog(logPath).some((e) => e.method === "turn/interrupt")).toBe(true);
+});
+
+it("prewarms a chat session, evicts LRU idle sessions over maxSessions, and reaps after idle TTL", async () => {
+  const { binary, logPath } = makeMockBinary("claude", `
+    emit({ type: "system", subtype: "init", model: "claude-warm" });
+    for await (const msg of readLines()) {
+      emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "pid:" + process.pid } } });
+      emit({ type: "result", is_error: false });
+    }
+  `);
+  const { registry, brain } = makeRegistry("claude", binary, { sessionIdleMs: 900, maxSessions: 1 });
+  const prefix = await brain.getFrozenPrefix("w1");
+  registry.warm({ chatId: "w1", frozenPrefix: prefix.content, prefixHash: prefix.hash });
+  const deadline = Date.now() + 2_500;
+  while (Date.now() < deadline) {
+    try {
+      if (readLog(logPath).some((e) => e.event === "spawn")) break;
+    } catch { /* wait for spawn log */ }
+    await Bun.sleep(15);
+  }
+  const warmedPid = Number(readLog(logPath)[0]!.pid);
+  const t1 = await brain.runTurn({ chat_id: "w1", client_msg_id: "m1", text: "instant" });
+  expect(t1.reply_md).toBe("pid:" + warmedPid);
+
+  // Second chat exceeds maxSessions=1 and evicts idle w1 immediately.
+  const t2 = await brain.runTurn({ chat_id: "w2", client_msg_id: "m1", text: "second chat" });
+  const pid2 = Number(t2.reply_md!.split(":")[1]);
+  await waitExited(warmedPid);
+
+  // Idle TTL reaps w2 automatically.
+  await waitExited(pid2, 2_500);
+});

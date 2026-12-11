@@ -308,11 +308,30 @@
       "type": "column",
       "children": [
         {
-          "id": "tabs",
-          "type": "block",
-          "content": {
-            "mod": "sheet-tabs"
-          },
+          "id": "work-top",
+          "type": "stack",
+          "children": [
+            {
+              "id": "tabs",
+              "type": "block",
+              "content": {
+                "mod": "sheet-tabs"
+              },
+              "window_drag": true
+            },
+            {
+              "id": "bot-tabs",
+              "type": "block",
+              "content": {
+                "mod": "bot-chat",
+                "props": {
+                  "role": "tabs"
+                }
+              },
+              "window_drag": true
+            }
+          ],
+          "active": "tabs",
           "size": {
             "px": 46
           },
@@ -336,34 +355,51 @@
               "type": "row",
               "children": [
                 {
-                  "id": "main",
-                  "type": "block",
-                  "content": {
-                    "tab": "active",
-                    "pane": {
-                      "header": {
-                        "content": {
-                          "mod": "sheet-pane"
-                        },
-                        "height": 32,
-                        "program_background": true
+                  "id": "main-stack",
+                  "type": "stack",
+                  "children": [
+                    {
+                      "id": "main",
+                      "type": "block",
+                      "content": {
+                        "tab": "active",
+                        "pane": {
+                          "header": {
+                            "content": {
+                              "mod": "sheet-pane"
+                            },
+                            "height": 32,
+                            "program_background": true
+                          },
+                          "background": "background",
+                          "border": {
+                            "width": 1,
+                            "color": "background"
+                          },
+                          "focus": {
+                            "width": 1,
+                            "color": "accent"
+                          },
+                          "focus_lone": false,
+                          "veil": 0.15000000596046448,
+                          "gap": 1,
+                          "lone": true
+                        }
                       },
-                      "background": "background",
-                      "border": {
-                        "width": 1,
-                        "color": "background"
-                      },
-                      "focus": {
-                        "width": 1,
-                        "color": "accent"
-                      },
-                      "focus_lone": false,
-                      "veil": 0.15000000596046448,
-                      "gap": 1,
-                      "lone": true
+                      "background": "border"
+                    },
+                    {
+                      "id": "bot-launcher",
+                      "type": "block",
+                      "content": {
+                        "mod": "bot-chat",
+                        "props": {
+                          "role": "launcher"
+                        }
+                      }
                     }
-                  },
-                  "background": "border"
+                  ],
+                  "active": "main"
                 },
                 {
                   "id": "panel",

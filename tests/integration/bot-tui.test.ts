@@ -1,7 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Readable, Writable } from "node:stream";
+import { PassThrough, Readable, Writable } from "node:stream";
+import { stripVTControlCharacters } from "node:util";
+import { BrainEngine } from "../../src/chat/brain.ts";
+import { HerdrLocalChannelAdapter, InboundHub } from "../../src/chat/channel.ts";
+import { SqliteChatStore, type ModelProvider } from "../../src/chat/contracts.ts";
+import { ChatServer } from "../../src/chat/server.ts";
+import { createMarkdownStreamer } from "../../src/chat/tui-format.ts";
 import { formatOsc7501, runBotTui, type TuiOptions } from "../../src/chat/tui.ts";
 import { loadConfig, type BotConfig } from "../../src/core/config.ts";
 import { openDatabase, saveEpisode } from "../../src/core/db.ts";
@@ -253,5 +260,194 @@ describe("Stage 6 native Bot REPL", () => {
     try {
       expect(verify.query("SELECT user_text FROM chat_turns").all()).toEqual([{ user_text: "Local fallback" }]);
     } finally { verify.close(); }
+  });
+
+  async function withLiveServer(modelProvider: ModelProvider, run: (ctx: {
+    readonly hub: InboundHub;
+    readonly adapter: HerdrLocalChannelAdapter;
+    readonly store: SqliteChatStore;
+    readonly brain: BrainEngine;
+    readonly port: number;
+    readonly token: string;
+  }) => Promise<void>) {
+    const db = openDatabase(config.dbPath);
+    const store = new SqliteChatStore(db);
+    const hub = new InboundHub();
+    const adapter = new HerdrLocalChannelAdapter();
+    hub.register(adapter);
+    const brain = new BrainEngine({ store, hub, modelProvider });
+    const server = new ChatServer({
+      store, hub, localAdapter: adapter, brain, db,
+      botDir: config.botDir, memoryDir: config.memoryDir,
+      endpointPath: join(config.stateDir, "endpoint.json"),
+    });
+    const started = await server.start();
+    try {
+      await run({ hub, adapter, store, brain, port: started.port, token: started.token });
+    } finally {
+      await server.stop();
+      db.close();
+    }
+  }
+
+  async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate() && Date.now() < deadline) await Bun.sleep(10);
+    if (!predicate()) throw new Error("Timed out waiting for condition");
+  }
+
+  it("streams WS thinking, tool_event, spinner, coalesced Markdown, and footer in TTY mode while staying clean in non-TTY", async () => {
+    const provider: ModelProvider = {
+      id: "gateway",
+      async *stream() {
+        yield { kind: "meta", provider: "gateway", model: "demo-model" };
+        await Bun.sleep(20);
+        yield { kind: "thinking_delta", text: "checking files" };
+        yield { kind: "tool_event", payload: { id: "t1", tool: "read_file", summary: "README.md", state: "running" } };
+        yield { kind: "tool_event", payload: { id: "t1", tool: "read_file", summary: "README.md", state: "done" } };
+        yield { kind: "delta", text: "## Title\nUse `bun test`\n```ts\nconst x = 1;\n```\n" };
+      },
+    };
+    await withLiveServer(provider, async () => {
+      // TTY mode: Braille spinner cleared before reply, ANSI Markdown runs, footer present.
+      let rawTty = "";
+      const input = new PassThrough();
+      const output = new Writable({ write(data, _, done) { rawTty += data.toString(); done(); } });
+      const done = runBotTui({ env, cwd: root, repoSlug: "repo", input, output, terminal: true, provider: "gateway" });
+      await waitFor(() => rawTty.includes("bot> "));
+      input.write("hello\n");
+      await waitFor(() => stripVTControlCharacters(rawTty).includes("demo-model"));
+      input.write("/thinking off\n");
+      await waitFor(() => stripVTControlCharacters(rawTty).includes("Thinking: off"));
+      const beforeSecond = rawTty.length;
+      input.write("second\n");
+      await waitFor(() => stripVTControlCharacters(rawTty.slice(beforeSecond)).includes("const x = 1;"));
+      input.write("/exit\n");
+      const res = await done;
+      expect(res.usedDaemon).toBe(true);
+      expect(res.turnsExecuted).toBe(2);
+      expect(rawTty).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u);
+      expect(rawTty).toContain("\x1b[1;33mbot> \x1b[0;93m");
+      expect(rawTty).toContain("\x1b[1;36massistant> \x1b[0m");
+      expect(rawTty).toContain("\r\x1b[2K");
+      expect(rawTty).toContain("\x1b[1;36m## Title\x1b[0m");
+      const plain = stripVTControlCharacters(rawTty);
+      expect(plain).toContain("thinking>");
+      expect(plain).toContain("checking files");
+      expect(plain).toContain("▸ read_file README.md");
+      expect(plain).toContain("✓ read_file · README.md");
+      expect(plain).toContain("[gateway · demo-model");
+      expect(stripVTControlCharacters(rawTty.slice(beforeSecond))).not.toContain("checking files");
+
+      // Non-TTY mode: no carriage return spinner garbage and no SGR escape sequences.
+      const nonTty = terminal(["plain run", "/exit"], { provider: "gateway" });
+      await nonTty.done;
+      const withoutOsc = nonTty.text().replace(/\x1b\]7501;[^\x07]*\x07/gu, "");
+      expect(withoutOsc).not.toContain("\r");
+      expect(withoutOsc).not.toContain("\x1b[");
+      expect(withoutOsc).toContain("## Title");
+      expect(withoutOsc).toContain("▸ read_file README.md");
+    });
+  });
+
+  it("delivers idle system_notice (syncing provider/model) and worker_card over WS, and handles /model and /dispatch", async () => {
+    const seenProviders: Array<{ provider?: string; model?: string }> = [];
+    const provider: ModelProvider = {
+      id: "deterministic",
+      async *stream(req) {
+        seenProviders.push({ provider: "deterministic", model: req.model });
+        yield { kind: "delta", text: "ok:" + (req.model ?? "") };
+      },
+    };
+    const nonGitRoot = mkdtempSync(join(tmpdir(), "herdr-tui-nongit-"));
+    const projectDir = join(nonGitRoot, "my_repo");
+    mkdirSync(projectDir);
+    writeFileSync(join(config.botDir, "projects.md"), `# Open Herdr projects\n\n- my\\_repo — \`${projectDir}\`\n`);
+    try {
+    await withLiveServer(provider, async ({ hub, adapter, store }) => {
+      let raw = "";
+      const input = new PassThrough();
+      const output = new Writable({ write(data, _, done) { raw += data.toString(); done(); } });
+      const isolatedEnv = { ...env, HC_SOCKET: join(root, "missing.sock"), HC_TERMINAL_SOCKET: join(root, "missing-term.sock") };
+      const done = runBotTui({ env: isolatedEnv, cwd: root, repoSlug: "repo", input, output, terminal: true });
+      await waitFor(() => raw.includes("bot> "));
+      await Bun.sleep(40);
+      const notice = store.appendEvent({
+        chat_id: "default",
+        kind: "system_notice",
+        payload: { text: "已切换引擎为 deterministic · m2", provider: "deterministic", model: "m2" },
+      });
+      await hub.deliver({ channel: adapter.id, chat_id: "default", event: notice });
+      const card = store.appendEvent({
+        chat_id: "default",
+        kind: "worker_card",
+        payload: { title: "Fix bug", status: "done", repo: "my_repo", terminal_id: "t99", summary: "All green" },
+      });
+      await hub.deliver({ channel: adapter.id, chat_id: "default", event: card });
+      await waitFor(() => stripVTControlCharacters(raw).includes("All green"));
+      input.write("ping\n");
+      await waitFor(() => stripVTControlCharacters(raw).includes("ok:m2"));
+      input.write("/model\n");
+      await waitFor(() => stripVTControlCharacters(raw).includes("Gateway API"));
+      input.write("/model codex gpt-5.4\n");
+      await waitFor(() => stripVTControlCharacters(raw).includes("已切换引擎为 codex · gpt-5.4"));
+      input.write("/dispatch\n");
+      await waitFor(() => stripVTControlCharacters(raw).includes("Usage: /dispatch"));
+      input.write("/dispatch missing-repo do work\n");
+      await waitFor(() => stripVTControlCharacters(raw).includes("Project or directory not found: missing-repo"));
+      input.write("/dispatch my_repo inspect\n");
+      await waitFor(() => stripVTControlCharacters(raw).includes("Error: Worker git"));
+      input.write("/exit\n");
+      await done;
+      expect(seenProviders).toEqual([{ provider: "deterministic", model: "m2" }]);
+      const plain = stripVTControlCharacters(raw);
+      expect(plain).toContain("[notice] 已切换引擎为 deterministic · m2");
+      expect(plain).toContain("[worker] Fix bug · done · my_repo · t99 — All green");
+    });
+    } finally {
+      rmSync(nonGitRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("cancels an active turn on TTY Ctrl+C without exiting the TUI", async () => {
+    const started = Promise.withResolvers<void>();
+    const provider: ModelProvider = {
+      id: "gateway",
+      async *stream(_req, signal) {
+        yield { kind: "delta", text: "partial" };
+        started.resolve();
+        await new Promise<void>((resolveWait) => {
+          if (signal?.aborted) { resolveWait(); return; }
+          signal?.addEventListener("abort", () => resolveWait(), { once: true });
+        });
+      },
+    };
+    await withLiveServer(provider, async () => {
+      let raw = "";
+      const input = new PassThrough();
+      const output = new Writable({ write(data, _, done) { raw += data.toString(); done(); } });
+      const done = runBotTui({ env, cwd: root, repoSlug: "repo", input, output, terminal: true, provider: "gateway" });
+      await waitFor(() => raw.includes("bot> "));
+      input.write("long task\n");
+      await started.promise;
+      await waitFor(() => stripVTControlCharacters(raw).includes("partial"));
+      input.write("\x03");
+      await waitFor(() => stripVTControlCharacters(raw).includes("[interrupted]"));
+      input.write("/help\n");
+      await waitFor(() => stripVTControlCharacters(raw).includes("/dispatch"));
+      input.write("/exit\n");
+      const res = await done;
+      expect(res.turnsExecuted).toBe(1);
+      expect(res.commandsExecuted).toBe(2);
+    });
+  });
+
+  it("coalesces styled Markdown runs and strips injected terminal escapes", () => {
+    let out = "";
+    const sink = new Writable({ write(data, _, done) { out += data.toString(); done(); } });
+    const md = createMarkdownStreamer(sink, { color: true });
+    md.write("## Hello \x1b]52;c;evil\x07World\x1b[31m\n");
+    md.flush();
+    expect(out).toBe("\x1b[1;36m## Hello World\x1b[0m\n");
   });
 });

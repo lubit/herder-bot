@@ -1,13 +1,14 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
+import { ModelNameSchema } from "../core/config.ts";
 import { redactJson, redactText, type JsonValue } from "../core/redact.ts";
 
 export const ChannelIdSchema = z.string().min(1).max(64);
 export type ChannelId = z.infer<typeof ChannelIdSchema>;
 export const TurnStatusSchema = z.enum(["queued", "running", "needs_you", "succeeded", "failed", "interrupted"]);
 export type TurnStatus = z.infer<typeof TurnStatusSchema>;
-export const ChatEventKindSchema = z.enum(["user_msg", "delta", "worker_card", "proposal_card", "turn_done", "board_item_updated"]);
+export const ChatEventKindSchema = z.enum(["user_msg", "turn_status", "thinking_delta", "tool_event", "delta", "worker_card", "proposal_card", "system_notice", "turn_done", "board_item_updated"]);
 export type ChatEventKind = z.infer<typeof ChatEventKindSchema>;
 
 export const ContextRefSchema = z.object({
@@ -19,6 +20,11 @@ export const ContextRefSchema = z.object({
 });
 export type ContextRef = z.infer<typeof ContextRefSchema>;
 
+const requestedModelFields = {
+  provider: z.string().min(1).max(64).optional(),
+  model: ModelNameSchema.optional(),
+};
+
 export const SendChatRequestSchema = z.object({
   chat_id: z.string().min(1).max(128).default("default"),
   client_msg_id: z.string().min(1).max(128),
@@ -28,9 +34,15 @@ export const SendChatRequestSchema = z.object({
   scope_space_id: z.string().max(256).optional(),
   scope_repo: z.string().max(256).optional(),
   context_refs: z.array(ContextRefSchema).max(32).optional(),
+  ...requestedModelFields,
 });
 export type SendChatRequest = z.infer<typeof SendChatRequestSchema>;
 export type SendChatInput = z.input<typeof SendChatRequestSchema>;
+
+export const ChatCancelRequestSchema = z.object({
+  chat_id: z.string().min(1).max(128),
+  turn_id: z.string().min(1).max(128).optional(),
+});
 
 export const EventsQuerySchema = z.object({
   chat_id: z.string().min(1).max(128).optional(),
@@ -78,7 +90,12 @@ export const WsClientMessageSchema = z.discriminatedUnion("type", [
     client_msg_id: z.string().min(1).max(128), text: z.string().min(1).max(64_000),
     scope_space_id: z.string().max(256).optional(), scope_repo: z.string().max(256).optional(),
     context_refs: z.array(ContextRefSchema).max(32).optional(),
+    ...requestedModelFields,
   }),
+  z.object({
+    type: z.literal("subscribe"), chat_id: WsAuthFrameSchema.shape.chat_id, after_seq: WsAuthFrameSchema.shape.after_seq,
+  }),
+  ChatCancelRequestSchema.partial({ chat_id: true }).extend({ type: z.literal("chat_cancel") }),
   z.object({
     type: z.literal("worker_keep"), terminal_id: z.string().min(1).max(256),
     work_id: z.string().min(1).max(256).optional(), reason: z.string().max(500).optional(),
@@ -156,9 +173,20 @@ export interface ModelStreamRequest {
   readonly prefixHash: string; readonly frozenMemoryEpoch: number; readonly dynamicContext: string;
   readonly history: readonly ConversationMessage[]; readonly userText: string;
   readonly contextRefs: readonly ContextRef[]; readonly recalledMemories: readonly MemorySnippet[];
+  readonly model?: string;
+}
+export interface ToolEventPayload {
+  readonly id?: string;
+  readonly tool: string;
+  readonly summary?: string;
+  readonly state: "running" | "done" | "error";
+  readonly detail?: string;
 }
 export type ModelStreamChunk =
   | { readonly kind: "delta"; readonly text: string }
+  | { readonly kind: "thinking_delta"; readonly text: string }
+  | { readonly kind: "meta"; readonly provider: string; readonly model: string }
+  | { readonly kind: "tool_event"; readonly payload: ToolEventPayload }
   | { readonly kind: "worker_card"; readonly payload: Readonly<Record<string, unknown>> }
   | { readonly kind: "proposal_card"; readonly payload: Readonly<Record<string, unknown>> };
 export interface ModelProvider {

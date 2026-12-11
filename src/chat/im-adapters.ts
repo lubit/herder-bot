@@ -145,14 +145,15 @@ export interface EgressFormatOptions {
 
 /**
  * Formats an outbound event according to L1 (zero-body metadata) or L2 (DLP-redacted body).
- * Returns null for intermediate token deltas or echoed user messages.
+ * Only terminal turns and actionable cards are delivered to IM.
  */
 export function formatEgressPayload(
   envelope: OutboundEnvelope,
   options: EgressFormatOptions,
 ): string | null {
   const { event } = envelope;
-  if (event.kind === "delta" || event.kind === "user_msg") {
+  if (event.kind === "delta" || event.kind === "thinking_delta" || event.kind === "user_msg"
+    || event.kind === "turn_status" || event.kind === "board_item_updated") {
     return null;
   }
 

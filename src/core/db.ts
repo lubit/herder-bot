@@ -4,6 +4,36 @@ import { z } from "zod";
 import { redactJson, redactText } from "./redact.ts";
 import type { JsonValue } from "./redact.ts";
 
+const workerStorageSchema = `
+CREATE TABLE IF NOT EXISTS bot_worker_attempts (
+  work_id TEXT PRIMARY KEY REFERENCES bot_work(work_id) ON DELETE CASCADE,
+  chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
+  repo_path TEXT NOT NULL, worktree_path TEXT NOT NULL,
+  attempt_path TEXT NOT NULL UNIQUE, attempt_identity TEXT,
+  fingerprint_json TEXT CHECK(json_valid(fingerprint_json)),
+  last_activity_at INTEGER NOT NULL,
+  reap_phase TEXT CHECK(reap_phase IN ('killed', 'removed')),
+  close_status TEXT, stale_reason TEXT, reply_identity TEXT
+);
+`;
+
+const threadSessionColumns = `(
+  chat_id TEXT PRIMARY KEY REFERENCES chats(chat_id) ON DELETE CASCADE,
+  bot_id TEXT NOT NULL DEFAULT 'main',
+  provider TEXT NOT NULL CHECK(provider IN ('auto', 'gateway', 'claude', 'claude-carbon', 'codex', 'agy')),
+  model TEXT NOT NULL DEFAULT '',
+  native_session_id TEXT NOT NULL,
+  terminal_id TEXT,
+  terminal_name TEXT,
+  instance_id TEXT,
+  host_id TEXT,
+  core_session_id TEXT,
+  status TEXT NOT NULL DEFAULT 'stopped' CHECK(status IN ('starting', 'running', 'stopped', 'failed')),
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+)`;
+
 const schema = `
 CREATE TABLE IF NOT EXISTS chats (
   chat_id TEXT PRIMARY KEY,
@@ -11,11 +41,13 @@ CREATE TABLE IF NOT EXISTS chats (
   external_thread_id TEXT,
   scope_space_id TEXT,
   scope_repo TEXT,
+  title TEXT,
   frozen_memory_epoch INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   UNIQUE(channel, external_thread_id)
 );
+CREATE TABLE IF NOT EXISTS bot_thread_sessions ${threadSessionColumns};
 CREATE TABLE IF NOT EXISTS chat_turns (
   turn_id TEXT PRIMARY KEY,
   chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
@@ -106,6 +138,7 @@ CREATE TABLE IF NOT EXISTS bot_work (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_work_active
   ON bot_work(source, external_id) WHERE closed_at IS NULL AND current = 1;
+${workerStorageSchema}
 CREATE TABLE IF NOT EXISTS skills_registry (
   skill_slug TEXT NOT NULL,
   version INTEGER NOT NULL,
@@ -171,13 +204,33 @@ export function openDatabase(path: string, options: { readonly recoverRunning?: 
   const db = new Database(path, { create: true, strict: true });
   try {
     db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
-    db.transaction(() => { db.exec(schema); }).immediate();
+    db.transaction(() => {
+      db.exec(schema);
+      const threadSchema = db.query<{ sql: string }>(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bot_thread_sessions'",
+      ).get()?.sql;
+      if (threadSchema && (!threadSchema.includes("'claude-carbon'") || !threadSchema.includes("'auto'"))) {
+        db.exec(`
+          CREATE TABLE bot_thread_sessions_new ${threadSessionColumns};
+          INSERT INTO bot_thread_sessions_new SELECT * FROM bot_thread_sessions;
+          DROP TABLE bot_thread_sessions;
+          ALTER TABLE bot_thread_sessions_new RENAME TO bot_thread_sessions;
+        `);
+      }
+      if (!db.query<{ name: string }>("PRAGMA table_info(chats)").all().some(({ name }) => name === "title")) {
+        db.exec("ALTER TABLE chats ADD COLUMN title TEXT");
+      }
+    }).immediate();
     if (options.recoverRunning ?? true) recoverInterruptedTurns(db);
     return db;
   } catch (error) {
     db.close();
     throw error;
   }
+}
+
+export function ensureWorkerStorage(db: Database): void {
+  db.exec(workerStorageSchema);
 }
 
 const id = z.string().min(1).max(512);

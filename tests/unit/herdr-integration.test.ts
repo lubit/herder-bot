@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, rmdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { syncHerdrIntegration } from "../../src/core/herdr-integration.ts";
 
 const scratch = resolve(import.meta.dir, "../../.tmp-tests");
 
-describe("Herdr native registration", () => {
+describe("Herdr legacy TUI registration cleanup", () => {
   let root: string;
   let appHome: string;
   let coreConfig: string;
@@ -31,36 +31,46 @@ describe("Herdr native registration", () => {
 
   const sync = (hcBotBin = bin) => syncHerdrIntegration({ herdrAppHome: appHome, herdrCoreConfigDir: coreConfig, hcBotBin });
 
-  it("creates the native app program and a command template with a safely quoted path", () => {
-    sync();
-    expect(JSON.parse(readFileSync(programs, "utf8"))).toEqual({ programs: {
+  it("removes the legacy TUI program and template while preserving other settings", () => {
+    mkdirSync(appHome);
+    mkdirSync(dirname(template), { recursive: true });
+    const settings = { shells: ["xonsh"], interpreters: ["bun"], custom: { color: "blue" }, programs: {
+      tool: { name: "My tool", run: ["tool", "x"], match: ["tool-alt"] },
+    } };
+    writeFileSync(programs, JSON.stringify({ ...settings, programs: { ...settings.programs,
       "herdr-bot": { name: "Herdr Bot", tile: "#2563eb", color: "#ffffff", match: ["hc-bot"], run: [bin, "tui"] },
-    } });
-    expect(readFileSync(template, "utf8")).toMatch(/^---\nname: herdr-bot\ndescription: [^\n]+\ncommand: '\/opt\/Herdr Tools\/hc-bot' tui\n---\n[\s\S]*\/help/);
+    } }));
+    chmodSync(programs, 0o640);
+    writeFileSync(template, [
+      "---", "name: herdr-bot", "description: Open the Herdr Bot terminal workspace", "command: '" + bin + "' tui", "---", "",
+      "Use /board to view work, /workers to list terminals, and /help to see the available commands.", "",
+    ].join("\n"));
+    writeFileSync(join(dirname(template), "custom.md"), "Custom template\n");
+
+    sync();
+    expect(JSON.parse(readFileSync(programs, "utf8"))).toEqual(settings);
+    expect(statSync(programs).mode & 0o777).toBe(0o640);
     expect(readdirSync(appHome)).toEqual(["programs.json"]);
-    expect(readdirSync(join(coreConfig, "templates"))).toEqual(["herdr-bot.md"]);
+    expect(readdirSync(dirname(template))).toEqual(["custom.md"]);
+    expect(readFileSync(join(dirname(template), "custom.md"), "utf8")).toBe("Custom template\n");
   });
 
-  it("preserves existing settings and custom fields, then leaves identical files untouched", () => {
+  it("leaves a custom program and template with the same identifiers untouched", () => {
     mkdirSync(appHome);
-    const before = { shells: ["xonsh"], interpreters: ["bun"], custom: { color: "blue" }, programs: {
-      tool: { name: "My tool", run: ["tool", "x"], match: ["tool-alt"] },
-      "herdr-bot": { name: "Old bot", icon: "my-icons/bot.svg", tint: true, run: ["old"] },
-    } };
-    writeFileSync(programs, JSON.stringify(before));
-    chmodSync(programs, 0o640);
-    sync();
-    const actual = JSON.parse(readFileSync(programs, "utf8"));
-    expect(actual).toEqual({ ...before, programs: { ...before.programs, "herdr-bot": {
-      name: "Herdr Bot", icon: "my-icons/bot.svg", tint: true, run: [bin, "tui"], tile: "#2563eb", color: "#ffffff", match: ["hc-bot"],
-    } } });
-    expect(statSync(programs).mode & 0o777).toBe(0o640);
+    mkdirSync(dirname(template), { recursive: true });
+    const customProgram = JSON.stringify({ programs: {
+      "herdr-bot": { name: "My bot", icon: "my-icons/bot.svg", tint: true, match: ["hc-bot"], run: [bin, "chat"] },
+    } });
+    const customTemplate = "---\nname: herdr-bot\ncommand: hc-bot chat\n---\n";
+    writeFileSync(programs, customProgram);
+    writeFileSync(template, customTemplate);
     const inodes = [statSync(programs).ino, statSync(template).ino];
+
     sync();
-    expect([statSync(programs).ino, statSync(template).ino]).toEqual(inodes);
     sync("/usr/local/bin/hc-bot");
-    expect(JSON.parse(readFileSync(programs, "utf8")).programs["herdr-bot"].run).toEqual(["/usr/local/bin/hc-bot", "tui"]);
-    expect(readFileSync(template, "utf8")).toContain("/usr/local/bin/hc-bot");
+    expect(readFileSync(programs, "utf8")).toBe(customProgram);
+    expect(readFileSync(template, "utf8")).toBe(customTemplate);
+    expect([statSync(programs).ino, statSync(template).ino]).toEqual(inodes);
   });
 
   it("refuses invalid JSON and incompatible shapes without writing any destination", () => {

@@ -1,12 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { redactJson, redactText, type JsonValue } from "../core/redact.ts";
 import { adoptCandidate, type AutonomyGrantRow } from "../evolution/autonomy.ts";
 import type { SkillRegistryRow } from "../evolution/proposer.ts";
 import { computeEvolutionStats, type EvolutionStatsReport } from "../evolution/stats.ts";
+import type { ModelCatalog } from "./brain.ts";
 import type { ChatStore } from "./contracts.ts";
 import type { HerdrLocalChannelAdapter } from "./channel.ts";
 
@@ -46,6 +47,22 @@ export interface BoardRoutesContext {
 interface BotDescriptor {
   readonly id: string;
   readonly name: string;
+}
+
+interface ThreadRuntime {
+  readonly terminal_id: string | null;
+  readonly provider: string | null;
+  readonly model: string | null;
+  readonly term_status: "running" | "starting" | "stopped" | "failed" | null;
+}
+
+function threadRuntime(row?: ThreadRuntime): ThreadRuntime {
+  return {
+    terminal_id: row?.term_status === "running" ? row.terminal_id : null,
+    provider: row?.provider ?? null,
+    model: row?.model ?? null,
+    term_status: row?.term_status ?? null,
+  };
 }
 
 function safeJsonObject(raw: string): Record<string, unknown> {
@@ -144,7 +161,7 @@ function emptyStats(): EvolutionStatsReport {
 
 export function buildOrcaBoardPayload(
   ctx: BoardRoutesContext,
-  options?: { readonly repoScope?: string; readonly closedLimit?: number },
+  options?: { readonly repoScope?: string; readonly closedLimit?: number; readonly modelConfig?: ModelCatalog },
 ): Record<string, unknown> {
   const { botDir, memoryDir } = resolveDocDirs(ctx);
   const secrets = ctx.secrets ?? [];
@@ -160,10 +177,14 @@ export function buildOrcaBoardPayload(
   if (!ctx.db) {
     return {
       ok: true,
+      model_config: options?.modelConfig,
       bots: discovered.map((b) => ({
         id: b.id, name: b.name, status: "idle", needs_you_count: 0, working_count: 0, badge_count: 0,
         summary_line: "0 记忆 · 0 技能",
-        home_chat: { chat_id: b.id === "main" ? "default" : `${b.id}:home`, title: "Home Chat", updated_at: Date.now(), workers: [] },
+        home_chat: {
+          chat_id: b.id === "main" ? "default" : `${b.id}:home`, title: "Home Chat", updated_at: Date.now(), workers: [],
+          ...threadRuntime(),
+        },
         threads: [],
       })),
       board: { needs_you: [], in_progress: [], planned: [], closed: [], remaining_closed: 0 },
@@ -221,22 +242,29 @@ export function buildOrcaBoardPayload(
 
   const rawWorkers = db
     .query<{
-      work_id: string; external_id: string; run_id: string; terminal_id: string | null;
-      human_kept: number; created_at: number; closed_at: number | null;
+      work_id: string; run_id: string; terminal_id: string | null; human_kept: number; created_at: number;
+      chat_id: string | null; repo_path: string | null; close_status: string | null;
+      reply_identity: string | null; item_title: string | null; item_status: string | null;
     }>(
-      `SELECT work_id, external_id, run_id, terminal_id, human_kept, created_at, closed_at
-       FROM bot_work WHERE current = 1 AND closed_at IS NULL ORDER BY created_at DESC LIMIT 12`,
+      `SELECT w.work_id, w.run_id, w.terminal_id, w.human_kept, w.created_at,
+              COALESCE(a.chat_id, i.chat_id) AS chat_id, a.repo_path, a.close_status, a.reply_identity,
+              i.title AS item_title, i.status AS item_status
+       FROM bot_work w LEFT JOIN bot_worker_attempts a USING(work_id)
+       LEFT JOIN bot_items i ON i.item_id = w.work_id
+       WHERE w.current = 1 AND w.closed_at IS NULL ORDER BY w.created_at DESC LIMIT 12`,
     )
     .all();
 
   const workers = rawWorkers.map((w) => ({
     work_id: w.work_id,
-    chat_id: w.external_id,
+    chat_id: w.chat_id,
     terminal_id: w.terminal_id,
-    title: w.terminal_id ? `worker-${w.terminal_id}` : w.work_id,
-    repo: null as string | null,
+    title: w.item_title ? redactText(w.item_title, secrets) : w.terminal_id ? `worker-${w.terminal_id}` : w.work_id,
+    repo: w.repo_path === null ? null : redactText(basename(w.repo_path), secrets),
+    repo_path: w.repo_path === null ? null : redactText(w.repo_path, secrets),
     branch: w.run_id ? `bot/${w.run_id}` : null,
-    status: "working",
+    status: w.close_status ?? (w.reply_identity ? w.item_status ?? "done" : "working"),
+    close_status: w.close_status,
     human_kept: w.human_kept,
     created_at: w.created_at,
   }));
@@ -244,14 +272,18 @@ export function buildOrcaBoardPayload(
   const rawChats = db
     .query<{
       chat_id: string; channel: string; scope_repo: string | null; updated_at: number;
-      last_user_text: string | null; last_turn_status: string | null;
-    }>(
-      `SELECT c.chat_id, c.channel, c.scope_repo, c.updated_at,
-              (SELECT t.user_text FROM chat_turns t WHERE t.chat_id = c.chat_id ORDER BY t.rowid DESC LIMIT 1) AS last_user_text,
-              (SELECT t.status FROM chat_turns t WHERE t.chat_id = c.chat_id ORDER BY t.rowid DESC LIMIT 1) AS last_turn_status
-       FROM chats c ORDER BY c.updated_at DESC LIMIT 25`,
+      title: string | null; bot_id: string | null; last_user_text: string | null; last_turn_status: string | null;
+    } & ThreadRuntime>(
+      `SELECT c.chat_id, c.channel, c.scope_repo, c.title, c.updated_at,
+              s.bot_id, s.terminal_id, s.provider, s.model, s.status AS term_status,
+              t.user_text AS last_user_text, t.status AS last_turn_status
+       FROM chats c LEFT JOIN bot_thread_sessions s USING(chat_id)
+       LEFT JOIN chat_turns t ON t.rowid = (SELECT rowid FROM chat_turns WHERE chat_id = c.chat_id ORDER BY rowid DESC LIMIT 1)
+       ORDER BY c.updated_at DESC, c.chat_id`,
     )
     .all();
+  const owners = new Map(rawChats.map((row) => [row.chat_id, row.bot_id ?? resolveBotIdForChat(row.chat_id, botIdSet)]));
+  const owner = (chatId: string | null) => (chatId && owners.get(chatId)) || resolveBotIdForChat(chatId, botIdSet);
 
   const skillRows = db.query<SkillRegistryRow>("SELECT * FROM skills_registry ORDER BY created_at DESC LIMIT 30").all();
   const grantRows = db.query<AutonomyGrantRow>("SELECT * FROM autonomy_grants ORDER BY updated_at DESC").all();
@@ -302,27 +334,28 @@ export function buildOrcaBoardPayload(
   const bots = discovered.map((bot) => {
     const isMain = bot.id === "main";
     const defaultHomeId = isMain ? "default" : `${bot.id}:home`;
-    const botChats = rawChats.filter((c) => resolveBotIdForChat(c.chat_id, botIdSet) === bot.id);
-    const homeRow = botChats.find((c) => c.chat_id === defaultHomeId || (isMain && c.chat_id === "main"));
+    const botChats = rawChats.filter((c) => owner(c.chat_id) === bot.id);
+    const homeRow = botChats.find((c) => c.chat_id === defaultHomeId) ?? (isMain ? botChats.find((c) => c.chat_id === "main") : undefined);
     const threads = botChats
       .filter((c) => c.chat_id !== defaultHomeId && !(isMain && c.chat_id === "main"))
       .slice(0, 8)
       .map((c) => {
         const cleanText = redactText((c.last_user_text ?? "").replace(/\s+/g, " ").trim(), secrets);
-        const title = cleanText.length > 0
+        const title = c.title ?? (cleanText.length > 0
           ? (cleanText.length > 36 ? `${cleanText.slice(0, 36)}...` : cleanText)
-          : c.scope_repo ? `#${c.scope_repo}` : c.chat_id;
+          : c.scope_repo ? `#${c.scope_repo}` : c.chat_id);
         return {
           chat_id: c.chat_id, title: redactText(title, secrets), channel: c.channel,
           scope_repo: c.scope_repo, updated_at: c.updated_at, last_turn_status: c.last_turn_status,
+          ...threadRuntime(c),
         };
       });
 
-    const botWorkers = workers.filter((w) => resolveBotIdForChat(w.chat_id, botIdSet) === bot.id);
-    const botNeedsYou = needsYou.filter((i) => resolveBotIdForChat(i.chat_id, botIdSet) === bot.id);
-    const botInProgress = inProgress.filter((i) => resolveBotIdForChat(i.chat_id, botIdSet) === bot.id);
+    const botWorkers = workers.filter((w) => owner(w.chat_id) === bot.id);
+    const botNeedsYou = needsYou.filter((i) => owner(i.chat_id) === bot.id);
+    const botInProgress = inProgress.filter((i) => owner(i.chat_id) === bot.id);
     const wipTerms = new Set(botInProgress.map((i) => i.terminal_id).filter(Boolean));
-    const extraWorkers = botWorkers.filter((w) => !w.terminal_id || !wipTerms.has(w.terminal_id)).length;
+    const extraWorkers = botWorkers.filter((w) => w.status === "working" && (!w.terminal_id || !wipTerms.has(w.terminal_id))).length;
     const workingCount = botInProgress.length + extraWorkers;
     const status = botNeedsYou.length > 0 ? "needs_you" : workingCount > 0 ? "working" : "idle";
     const summaryLine = botNeedsYou.length > 0
@@ -337,9 +370,10 @@ export function buildOrcaBoardPayload(
       badge_count: botNeedsYou.length + botInProgress.length, summary_line: summaryLine,
       home_chat: {
         chat_id: homeRow?.chat_id ?? defaultHomeId,
-        title: "Home Chat",
+        title: homeRow?.title ? redactText(homeRow.title, secrets) : "Home Chat",
         updated_at: homeRow?.updated_at ?? Date.now(),
-        workers: botWorkers.map(({ chat_id: _cid, ...rest }) => rest),
+        workers: botWorkers,
+        ...threadRuntime(homeRow),
       },
       threads,
     };
@@ -347,6 +381,7 @@ export function buildOrcaBoardPayload(
 
   return {
     ok: true,
+    model_config: options?.modelConfig,
     bots,
     board: { needs_you: needsYou, in_progress: inProgress, planned, closed, remaining_closed: remainingClosed },
     skills,
@@ -366,14 +401,18 @@ const ProposalPayloadSchema = z.object({
 export function performOrcaItemAction(
   ctx: BoardRoutesContext,
   input: OrcaItemActionRequest,
-): { readonly statusCode: number; readonly body: Record<string, unknown> } {
+): {
+  readonly statusCode: number;
+  readonly body: Record<string, unknown>;
+  readonly notification?: { readonly chatId: string; readonly message: string };
+} {
   if (!ctx.db) return { statusCode: 404, body: { ok: false, error: "database_unavailable" } };
   const db = ctx.db;
   const row = db
     .query<{
-      item_id: string; chat_id: string | null; kind: string; status: string;
+      rowid: number; item_id: string; chat_id: string | null; kind: string; status: string;
       title: string; payload_json: string; version: number;
-    }>("SELECT item_id, chat_id, kind, status, title, payload_json, version FROM bot_items WHERE item_id = ?")
+    }>("SELECT rowid, item_id, chat_id, kind, status, title, payload_json, version FROM bot_items WHERE item_id = ?")
     .get(input.item_id);
 
   if (!row) return { statusCode: 404, body: { ok: false, error: "item_not_found", item_id: input.item_id } };
@@ -445,8 +484,14 @@ export function performOrcaItemAction(
   });
   void ctx.localAdapter.deliver({ channel: ctx.localAdapter.id, chat_id: chatId, event: ev });
 
+  const message = [
+    `[Herdr board] Item #${row.rowid} ${input.action} → ${nextStatus}: ${row.title}`,
+    input.choice ? "Choice: " + input.choice : "",
+    input.note ? "Note: " + input.note : "",
+  ].filter(Boolean).join(" ");
   return {
     statusCode: 200,
     body: { ok: true, item_id: row.item_id, action: input.action, status: nextStatus, version: nextVersion, updated: true },
+    ...(row.chat_id && input.action !== "start" ? { notification: { chatId: row.chat_id, message: redactText(message, ctx.secrets) } } : {}),
   };
 }

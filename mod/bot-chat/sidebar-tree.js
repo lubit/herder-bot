@@ -1,16 +1,69 @@
 import { div, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { connectionDotColor, formatRelativeTime } from "./cards.js";
+import { keys, layout, run, terminals, window } from "herdr";
+import { connectionDotColor, formatPaletteShortcut, formatRelativeTime, threadDotColor } from "./cards.js";
+import {
+  findLayoutNode, indexBoardChats, isLiveTerminal, readThreadMetaMap, resolveThreadRuntime,
+} from "./workspace-state.js";
+import { isInspectorOpen, openWorkerTerminal, toggleInspector } from "./bot-tabs.js";
 
-function isBotRelatedTerminal(term) {
-  if (!term) return false;
-  if (term.labels?.["herdr.bot"]) return true;
-  if (term.program?.name === "herdr-bot") return true;
-  const argv = Array.isArray(term.argv) ? term.argv.map((x) => String(x)) : [];
-  return argv.some((a) => a.includes("hc-bot"));
+export function renderSidebarView(view, ws, botMode, t, handlers) {
+  const win = window();
+  const mac = win?.platform === "macos";
+  const sidebarWidth = findLayoutNode(layout(), "sidebar")?.size?.px ?? view.size?.width ?? 276;
+  if ((view.size?.width > 0 && view.size.width < 160) || sidebarWidth < 160) {
+    return renderSidebarNarrowRail(
+      { connectionState: view.connectionState, boardData: view.boardData, inspectorOpen: isInspectorOpen() },
+      t,
+      {
+        onExpandSidebar: () => run("layout.resize", { id: "sidebar", px: 276 }),
+        onNewThreadTab: (cx) => handlers.onNewThreadTab(cx),
+      },
+    );
+  }
+  const paletteKeys = keys().find((k) => k.section === "global" && k.action === "app.palette")?.keys;
+  return renderSidebarTree(
+    {
+      connectionState: view.connectionState,
+      boardData: view.boardData,
+      boardChats: indexBoardChats(view.boardData),
+      threadMeta: readThreadMetaMap(),
+      expandedBots: view.expandedBots,
+      activeChatId: ws.activeChatId,
+      workMode: botMode ? "bot" : "space",
+      terminals: terminals(),
+      inspectorOpen: isInspectorOpen(),
+      showTopSearch: mac && !win?.fullscreen,
+      sidebarWidth,
+      searchHint: formatPaletteShortcut(paletteKeys, mac),
+    },
+    t,
+    {
+      onOpenPalette: handlers.onOpenPalette,
+      onToggleInspector: () => toggleInspector(),
+      onToggleBotExpand: (botId, eCx) => {
+        view.expandedBots = { ...view.expandedBots, [botId]: view.expandedBots[botId] === false };
+        eCx.notify();
+      },
+      onNewThreadTab: (eCx) => handlers.onNewThreadTab(eCx),
+      onOpenThread: (entry, eCx) => handlers.onOpenThread(entry, eCx),
+      onOpenWorker: (term) => openWorkerTerminal(term),
+    },
+  );
 }
 
-function mergeWorkers(botWorkers, liveTerms, includeLive) {
+function isLiveWorkerTerminal(term, botId) {
+  if (!isLiveTerminal(term)) return false;
+  if (term.labels?.["herdr.bot_chat"]) return false;
+  const ownerBot = term.labels?.["herdr.bot"];
+  if (ownerBot) return ownerBot === botId;
+  if (botId !== "main") return false;
+  if (term.labels?.["bot_attempt"] || term.labels?.["herdr.bot_attempt"]) return true;
+  const argv = Array.isArray(term.argv) ? term.argv.map((x) => String(x)) : [];
+  return argv.some((a) => a.includes("hc-bot-wrap"));
+}
+
+function mergeWorkers(botWorkers, liveTerms, botId) {
   const out = [];
   const seen = new Set();
   for (const w of botWorkers ?? []) {
@@ -25,21 +78,19 @@ function mergeWorkers(botWorkers, liveTerms, includeLive) {
       status: String(w.status ?? "working"),
     });
   }
-  if (includeLive) {
-    for (const term of liveTerms ?? []) {
-      if (!isBotRelatedTerminal(term)) continue;
-      const addr = String(term.address ?? "");
-      if (!addr || seen.has(addr)) continue;
-      seen.add(addr);
-      out.push({
-        id: `live-${addr}`,
-        terminal: addr,
-        branch: term.branch ? String(term.branch) : "",
-        title: String(term.name || term.title || `bot-${addr}`),
-        ts: term.since ?? null,
-        status: String(term.status ?? "idle"),
-      });
-    }
+  for (const term of liveTerms ?? []) {
+    if (!isLiveWorkerTerminal(term, botId)) continue;
+    const addr = String(term.address ?? "");
+    if (!addr || seen.has(addr)) continue;
+    seen.add(addr);
+    out.push({
+      id: `live-${addr}`,
+      terminal: addr,
+      branch: term.branch ? String(term.branch) : "",
+      title: String(term.name || `worker · ${addr}`),
+      ts: term.since ?? null,
+      status: typeof term.status === "string" ? term.status : String(term.status?.state ?? "idle"),
+    });
   }
   return out.slice(0, 6);
 }
@@ -98,7 +149,7 @@ export function renderSidebarNarrowRail(state, t, handlers) {
       h_flex()
         .id("bots-rail-new").size(26).flex_none().items_center().justify_center().rounded(7)
         .text_size(14).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .cursor_pointer().tooltip("New Bot Thread tab")
+        .cursor_pointer().tooltip("New Bot Thread")
         .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
         .on_click((_ev, cx) => handlers.onNewThreadTab(cx))
         .child("+"),
@@ -110,9 +161,14 @@ function renderBotBranch(bot, state, t, handlers) {
   const dot = botDotColor(bot, state.connectionState, t);
   const expanded = state.expandedBots?.[botId] !== false;
   const homeChatId = String(bot.home_chat?.chat_id || "default");
-  const isHomeActive = state.activeChatId === homeChatId;
-  const workers = mergeWorkers(bot.home_chat?.workers, state.terminals, botId === "main");
-  const threads = Array.isArray(bot.threads) ? bot.threads.slice(0, 6) : [];
+  const inBotMode = state.workMode === "bot";
+  const isHomeActive = inBotMode && state.activeChatId === homeChatId;
+  const homeRt = resolveThreadRuntime(homeChatId, state.terminals, state.threadMeta, state.boardChats);
+  const homeDot = homeRt.isLive || homeRt.status === "starting" || homeRt.status === "failed"
+    ? threadDotColor(homeRt.status, homeRt.isLive, t)
+    : connectionDotColor(state.connectionState, t);
+  const workers = mergeWorkers(bot.home_chat?.workers, state.terminals, botId);
+  const threads = Array.isArray(bot.threads) ? bot.threads.slice(0, 8) : [];
   const homeTime = formatRelativeTime(bot.home_chat?.updated_at);
 
   const statusText = bot.needs_you_count > 0
@@ -120,11 +176,7 @@ function renderBotBranch(bot, state, t, handlers) {
     : bot.working_count > 0
       ? `${bot.working_count} working`
       : String(bot.summary_line ?? "");
-  const statusTextColor = bot.needs_you_count > 0
-    ? t.blocked
-    : bot.working_count > 0
-      ? t.working
-      : t.dim;
+  const statusTextColor = bot.needs_you_count > 0 ? t.blocked : bot.working_count > 0 ? t.working : t.dim;
 
   return v_flex()
     .w_full().gap(2)
@@ -163,27 +215,20 @@ function renderBotBranch(bot, state, t, handlers) {
               .id(`bot-tree-home-${botId}`).h(28).flex_none().px(6).gap(6).items_center().justify_between().rounded(7)
               .bg(isHomeActive ? t.selected : t.chrome)
               .text_color(t.foreground).hover((s) => s.bg(isHomeActive ? t.selected : t.hover)).cursor_pointer()
-              .tooltip(`Open ${bot.name} · Home Chat`)
+              .tooltip(homeRt.terminalId ? `${bot.name} · Home Chat (${homeRt.terminalId})` : `Open ${bot.name} · Home Chat`)
               .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-              .on_click((_ev, cx) => handlers.onOpenThread(homeChatId, "Home Chat", cx))
+              .on_click((_ev, cx) => handlers.onOpenThread({ chatId: homeChatId, title: "Home Chat", botId, scopeRepo: null }, cx))
               .child(
                 h_flex().items_center().gap(6).min_w(0)
-                  .child(div().w(6).h(6).rounded_full().flex_none().bg(connectionDotColor(state.connectionState, t)))
+                  .child(div().w(6).h(6).rounded_full().flex_none().bg(homeDot))
                   .child(div().min_w(0).truncate().text_size(12.5).child("Home Chat")),
               )
               .child(
                 h_flex().items_center().gap(4).flex_none()
-                  .when(homeTime.length > 0, (tEl) => tEl.child(div().text_size(10).text_color(t.dim).child(homeTime)))
-                  .child(
-                    h_flex()
-                      .id(`bot-tree-cli-${botId}`).h(20).px(5).items_center().justify_center().rounded(5)
-                      .bg(t.hover).text_size(10).text_color(t.muted)
-                      .hover((s) => s.bg(t.selected).text_color(t.accent))
-                      .cursor_pointer().tooltip(`Open Terminal (hc-bot tui --chat ${homeChatId})`)
-                      .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-                      .on_click((_ev, cx) => { cx.stop_propagation(); handlers.onOpenTerminal(homeChatId, cx); })
-                      .child(">_"),
-                  ),
+                  .when(Boolean(homeRt.provider), (pEl) =>
+                    pEl.child(div().px(4).py(1).rounded(4).bg(t.hover).text_size(9.5).text_color(t.dim).child(String(homeRt.provider))),
+                  )
+                  .when(homeTime.length > 0, (tEl) => tEl.child(div().text_size(10).text_color(t.dim).child(homeTime))),
               ),
           )
           .when(workers.length > 0, (wEl) =>
@@ -197,7 +242,7 @@ function renderBotBranch(bot, state, t, handlers) {
                     return h_flex()
                       .id(`bot-worker-${botId}-${w.id}`).h(24).flex_none().px(6).gap(5).items_center().justify_between().rounded(6)
                       .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
-                      .cursor_pointer().tooltip(w.terminal ? `Focus/Peek live terminal ${w.terminal}` : label)
+                      .cursor_pointer().tooltip(w.terminal ? `Focus/Peek live worker ${w.terminal}` : label)
                       .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
                       .on_click((_ev, cx) => handlers.onOpenWorker(w.terminal, cx))
                       .child(
@@ -214,16 +259,23 @@ function renderBotBranch(bot, state, t, handlers) {
             threads.map((th) => {
               const rel = formatRelativeTime(th.updated_at);
               const label = th.scope_repo ? `#${th.scope_repo} · ${th.title}` : th.title;
-              const isActive = state.activeChatId === th.chat_id;
+              const isActive = inBotMode && state.activeChatId === th.chat_id;
+              const rt = resolveThreadRuntime(th.chat_id, state.terminals, state.threadMeta, state.boardChats);
+              const showDot = rt.isLive || rt.status === "starting" || rt.status === "failed" || th.last_turn_status === "running";
+              const dotCol = showDot ? threadDotColor(rt.status === "stopped" ? "working" : rt.status, rt.isLive, t) : t.dim;
               return h_flex()
                 .id(`bot-thread-${botId}-${th.chat_id}`).h(26).flex_none().px(6).gap(6).items_center().justify_between().rounded(7)
                 .bg(isActive ? t.selected : t.chrome)
                 .text_color(isActive ? t.foreground : t.muted)
                 .hover((s) => s.bg(isActive ? t.selected : t.hover).text_color(t.foreground))
-                .cursor_pointer().tooltip(`Open thread: ${label}`)
+                .cursor_pointer().tooltip(rt.terminalId ? `${label} (${rt.terminalId})` : `Open thread: ${label}`)
                 .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-                .on_click((_ev, cx) => handlers.onOpenThread(th.chat_id, th.title, cx))
-                .child(div().min_w(0).truncate().text_size(12).child(label))
+                .on_click((_ev, cx) => handlers.onOpenThread({ chatId: th.chat_id, title: th.title, botId, scopeRepo: th.scope_repo ?? null }, cx))
+                .child(
+                  h_flex().items_center().gap(5).min_w(0)
+                    .child(div().w(5).h(5).rounded_full().flex_none().bg(dotCol))
+                    .child(div().min_w(0).truncate().text_size(12).child(label)),
+                )
                 .when(rel.length > 0, (rEl) => rEl.child(div().flex_none().text_size(10).text_color(t.dim).child(rel)));
             }),
           ),
@@ -266,7 +318,7 @@ export function renderSidebarTree(state, t, handlers) {
         .child(
           h_flex().items_center().gap(2).flex_none()
             .child(headerActionBtn(t, "bots-toggle-board", "◫", "Toggle Bot Inspector board", state.inspectorOpen, handlers.onToggleInspector))
-            .child(headerActionBtn(t, "bots-new-thread", "+", "New Bot Thread tab", false, handlers.onNewThreadTab)),
+            .child(headerActionBtn(t, "bots-new-thread", "+", "New Bot Thread", false, handlers.onNewThreadTab)),
         ),
     )
     .child(
