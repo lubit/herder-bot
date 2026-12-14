@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS chats (
   scope_repo TEXT,
   title TEXT,
   frozen_memory_epoch INTEGER NOT NULL DEFAULT 1,
+  archived_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   UNIQUE(channel, external_thread_id)
@@ -217,8 +218,12 @@ export function openDatabase(path: string, options: { readonly recoverRunning?: 
           ALTER TABLE bot_thread_sessions_new RENAME TO bot_thread_sessions;
         `);
       }
-      if (!db.query<{ name: string }>("PRAGMA table_info(chats)").all().some(({ name }) => name === "title")) {
+      const chatColumns = new Set(db.query<{ name: string }>("PRAGMA table_info(chats)").all().map(({ name }) => name));
+      if (!chatColumns.has("title")) {
         db.exec("ALTER TABLE chats ADD COLUMN title TEXT");
+      }
+      if (!chatColumns.has("archived_at")) {
+        db.exec("ALTER TABLE chats ADD COLUMN archived_at INTEGER");
       }
     }).immediate();
     if (options.recoverRunning ?? true) recoverInterruptedTurns(db);
@@ -340,7 +345,7 @@ export class ChatLedger {
       this.db.run("INSERT INTO chat_turns(turn_id, chat_id, client_msg_id, user_text, status) VALUES (?, ?, ?, ?, 'queued')",
         turnId, chatId, clientMsgId, text);
       this.db.run("INSERT INTO chat_turn_fingerprints VALUES (?, ?)", turnId, fingerprint);
-      this.db.run("UPDATE chats SET updated_at = ? WHERE chat_id = ?", now, chatId);
+      this.db.run("UPDATE chats SET archived_at = NULL, updated_at = ? WHERE chat_id = ?", now, chatId);
       addEvent(this.db, { chatId, turnId, kind: "user_msg", payload: { text, client_msg_id: clientMsgId } }, now);
       return turnId;
     }).immediate();

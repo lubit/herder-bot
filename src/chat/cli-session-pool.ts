@@ -177,6 +177,7 @@ class JsonLineProcess {
   }
 
   nextFrame(signal?: AbortSignal): Promise<JsonObject | null> {
+    if (this.stopping) return Promise.resolve(null);
     if (this.queue.length > 0) return Promise.resolve(this.queue.shift()!);
     if (this.closed || this.ioError) return Promise.resolve(null);
     if (signal?.aborted) return Promise.reject(signal.reason);
@@ -238,6 +239,7 @@ class JsonLineProcess {
 
 interface PoolEntry {
   readonly chatId: string;
+  readonly generation: number;
   readonly spec: PersistentSessionSpec;
   readonly proc: JsonLineProcess;
   busy: boolean;
@@ -291,6 +293,7 @@ function extractAgentMessageText(item: JsonObject): string {
 
 export class PersistentCliPool {
   private readonly entries = new Map<string, PoolEntry>();
+  private nextGeneration = 0;
   private readonly idleTtlMs: number;
   private readonly maxSessions: number;
   private readonly interruptGraceMs: number;
@@ -315,11 +318,11 @@ export class PersistentCliPool {
     if (existing) this.evict(chatId);
     const entry = this.spawnEntry(chatId, spec);
     if (spec.kind === "codex-app-server") {
-      entry.codexReady = this.initCodex(entry).catch((error) => {
-        if (this.entries.get(chatId) === entry) this.evict(chatId);
-        throw error;
+      entry.codexReady = this.initCodex(entry);
+      void entry.codexReady.catch(() => {
+        // Once a turn has claimed the entry, its stream owns failure and retry.
+        if (!entry.busy) this.evictIfCurrent(entry);
       });
-      void entry.codexReady.catch(() => undefined);
     }
     this.touchIdle(entry);
   }
@@ -359,10 +362,12 @@ export class PersistentCliPool {
           ? this.runCodexTurn(entry, spec, request, signal)
           : this.runNdjsonTurn(entry, spec, request, signal);
         for await (const chunk of gen) {
+          this.assertCurrent(entry);
           if (chunk.kind === "meta" && chunk.model) entry.lastModel = chunk.model;
           else emitted = true;
           yield chunk;
         }
+        this.assertCurrent(entry);
         completed = true;
         entry.turnsCompleted += 1;
         entry.expectedHistoryLen = request.history.length + 2;
@@ -370,8 +375,9 @@ export class PersistentCliPool {
         entry.lastUsedAt = Date.now();
         return;
       } catch (error) {
-        this.evictIfCurrent(chatId, entry);
         signal?.throwIfAborted();
+        // A close or replacement invalidates this stream even if it never produced output.
+        if (!this.isCurrent(entry)) throw new Error(spec.provider + ": CLI session is closed");
         // If a previously warm process died before producing output, respawn once with full history.
         if (canReuse && !emitted && attempt === 0) continue;
         throw error instanceof Error && error.message.startsWith(spec.provider + ": ")
@@ -379,10 +385,10 @@ export class PersistentCliPool {
           : entry.proc.formatError(spec.provider, error, spec.secrets);
       } finally {
         entry.busy = false;
-        if (completed && entry.proc.alive && this.entries.get(chatId) === entry) {
+        if (completed && entry.proc.alive && this.isCurrent(entry)) {
           this.touchIdle(entry);
-        } else if (!completed) {
-          this.evictIfCurrent(chatId, entry);
+        } else {
+          this.evictIfCurrent(entry);
         }
       }
     }
@@ -393,12 +399,12 @@ export class PersistentCliPool {
     const args = spec.kind === "codex-app-server" ? ["app-server"] : spec.args;
     const proc = new JsonLineProcess(spec.binary, args, { cwd: spec.cwd, env: spec.env });
     const entry: PoolEntry = {
-      chatId, spec, proc, busy: false, turnsCompleted: 0, expectedHistoryLen: 0,
+      chatId, generation: ++this.nextGeneration, spec, proc, busy: false, turnsCompleted: 0, expectedHistoryLen: 0,
       lastUsedAt: Date.now(), lastModel: "", idleTimer: null, nextRpcId: 1,
     };
     this.entries.set(chatId, entry);
     proc.onClose(() => {
-      if (!entry.busy) this.evictIfCurrent(chatId, entry);
+      if (!entry.busy) this.evictIfCurrent(entry);
     });
     return entry;
   }
@@ -425,22 +431,27 @@ export class PersistentCliPool {
   private touchIdle(entry: PoolEntry): void {
     this.clearIdle(entry);
     entry.idleTimer = setTimeout(() => {
-      if (!entry.busy) this.evictIfCurrent(entry.chatId, entry);
+      if (!entry.busy) this.evictIfCurrent(entry);
     }, this.idleTtlMs);
     entry.idleTimer.unref?.();
   }
 
-  private evictIfCurrent(chatId: string, entry: PoolEntry): void {
-    if (this.entries.get(chatId) === entry) this.evict(chatId);
-    else {
-      this.clearIdle(entry);
-      entry.proc.dispose();
-    }
+  private isCurrent(entry: PoolEntry): boolean {
+    return this.entries.get(entry.chatId)?.generation === entry.generation;
+  }
+
+  private assertCurrent(entry: PoolEntry): void {
+    if (!this.isCurrent(entry)) throw new Error("CLI session is closed");
+  }
+
+  private evictIfCurrent(entry: PoolEntry): void {
+    if (this.isCurrent(entry)) this.evict(entry.chatId);
   }
 
   private evict(chatId: string): void {
     const entry = this.entries.get(chatId);
     if (!entry) return;
+    // Invalidate the generation before disposing wakes a pending handshake or turn.
     this.entries.delete(chatId);
     this.clearIdle(entry);
     entry.proc.dispose();
@@ -535,6 +546,7 @@ export class PersistentCliPool {
   private async initCodex(entry: PoolEntry, signal?: AbortSignal): Promise<string> {
     const spec = entry.spec as CodexAppServerSpec;
     await this.rpcCall(entry, "initialize", { clientInfo: { name: "herdr-bot", version: "0.1.0" } }, signal);
+    this.assertCurrent(entry);
     entry.proc.writeLine(JSON.stringify({ jsonrpc: "2.0", method: "initialized", params: {} }));
     const started = await this.rpcCall(entry, "thread/start", {
       cwd: spec.cwd ?? process.cwd(),
@@ -544,6 +556,7 @@ export class PersistentCliPool {
       baseInstructions: spec.frozenPrefix,
       ephemeral: true,
     }, signal);
+    this.assertCurrent(entry);
     const threadId = asText(asObject(started.thread)?.id);
     if (!threadId) throw new Error("codex app-server returned no thread id");
     entry.codexThreadId = threadId;
@@ -569,6 +582,7 @@ export class PersistentCliPool {
             }),
           ])
         : entry.codexReady);
+      this.assertCurrent(entry);
       entry.codexThreadId = threadId;
     }
     const threadId = entry.codexThreadId;

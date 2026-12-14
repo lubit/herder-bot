@@ -79,6 +79,7 @@ describe("GPUI Mod bot-chat & TUI-First Layout E2E static check", () => {
     expect(manifest.overlay).toEqual({ width: 420, height: 620 });
     expect(Array.isArray(manifest.palette)).toBe(true);
     expect((manifest.palette as unknown[]).length).toBeGreaterThanOrEqual(1);
+    expect((manifest.palette as Array<{ command?: string }>).some((item) => item.command === "bot-chat.close_thread")).toBe(true);
 
     const jsFiles = readdirSync(MOD_DIR).filter((file) => file.endsWith(".js")).sort();
     expect(jsFiles).toEqual(
@@ -105,6 +106,18 @@ describe("GPUI Mod bot-chat & TUI-First Layout E2E static check", () => {
     expect(sidebar).toContain('"sheet-search"');
     expect(searchPosition).toBeGreaterThanOrEqual(0);
     expect(sidebar.indexOf('.child("Bots")')).toBeGreaterThan(searchPosition);
+    expect(sidebar).toContain("bot-thread-close-");
+    expect(sidebar).toContain(".on_hover(");
+    expect(sidebar).toContain('.on_mouse_down("right"');
+    expect(sidebar).toContain("readClosedChatsMap");
+    expect(sidebar).toContain("mods/pane/close.svg");
+
+    const tabsSrc = readFileSync(join(MOD_DIR, "bot-tabs.js"), "utf8");
+    expect(tabsSrc).toContain("bot-tab-close-");
+    expect(tabsSrc).toContain('.on_mouse_down("middle"');
+    expect(tabsSrc).toContain('.on_mouse_down("right"');
+    expect(tabsSrc).toContain("mods/pane/close.svg");
+    expect(tabsSrc).not.toContain('openChats.length > 1 || chat.chatId !== "default"');
 
     const mainSrc = readFileSync(join(MOD_DIR, "main.js"), "utf8");
     expect(mainSrc).toContain('"app.palette"');
@@ -113,15 +126,31 @@ describe("GPUI Mod bot-chat & TUI-First Layout E2E static check", () => {
     expect(mainSrc).not.toContain("selectedModel");
     expect(mainSrc).toContain("readSharedModelConfig");
     expect(mainSrc).toContain("writeSharedModelConfig");
+    expect(mainSrc).toContain('"close_thread"');
+    expect(mainSrc).toContain('"menu_action"');
+    expect(mainSrc).toContain('cmd === "refresh_board"');
+    expect(mainSrc).not.toContain('cmd === "refresh_board" && this.role !== "tabs"');
+    expect(mainSrc).toContain("renderThreadContextMenu");
+    expect(mainSrc).toContain("dispatchThreadMenuAction");
+    expect(mainSrc).toContain("readThreadOpSeq");
 
     const wsSrc = readFileSync(join(MOD_DIR, "workspace-state.js"), "utf8");
     expect(wsSrc).toContain("/v1/threads/open");
     expect(wsSrc).toContain("/v1/threads/stop");
+    expect(wsSrc).toContain("/v1/threads/close");
     expect(wsSrc).toContain("/v1/projects/sync");
     expect(wsSrc).toContain("bot.model_config");
     expect(wsSrc).toContain("bot.provider_models");
+    expect(wsSrc).toContain("bot.closed_chats");
+    expect(wsSrc).toContain("bot.menu_action");
+    expect(wsSrc).toContain("opSeq");
     expect(wsSrc).toContain("existing.content?.terminal !== addr");
     expect(wsSrc).toContain('run("pane.focus", { terminal: addr })');
+
+    const cardsSrc = readFileSync(join(MOD_DIR, "cards.js"), "utf8");
+    expect(cardsSrc).toContain("isHomeChatId");
+    expect(cardsSrc).toContain("buildThreadMenuItems");
+    expect(cardsSrc).toContain("renderThreadContextMenu");
 
     const launcherSrc = readFileSync(join(MOD_DIR, "launcher-view.js"), "utf8");
     expect(launcherSrc).toContain("pickDefaultModelForProvider");
@@ -181,11 +210,12 @@ describe("GPUI Mod bot-chat & TUI-First Layout E2E static check", () => {
     });
   }
 
-  it("passes herdr-app check for bot-chat across all 4 roles (launcher, sidebar, tabs, inspector)", () => {
+  it("passes herdr-app check for bot-chat across all 5 roles (launcher, sidebar, tabs, inspector, menu)", () => {
     checkMod(MOD_DIR);
     checkMod(MOD_DIR, "sidebar");
     checkMod(MOD_DIR, "tabs");
     checkMod(MOD_DIR, "inspector");
+    checkMod(MOD_DIR, "menu");
   }, CHECK_TIMEOUT_MS * 2);
 
   if (existsSync(SHEET_SIDE_DIR)) {

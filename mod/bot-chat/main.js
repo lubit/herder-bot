@@ -1,37 +1,50 @@
 import { View } from "gpui-kit";
 import { v_flex, ScrollHandle } from "gpui-base";
 import {
-  checking, closeOverlay, layout, nextCommand, panes, props, run, setShared, shared, spaces, terminals, theme, window,
+  checking, closeOverlay, nextCommand, panes, props, run, setShared, shared, spaces, terminals, theme, window,
 } from "herdr";
-import { renderBotTabsView, isInspectorOpen, toggleInspector } from "./bot-tabs.js";
+import {
+  renderBotTabsView, isInspectorOpen, performThreadClose, reconcileBotTabsMount,
+  restartThreadView, stopThreadView, toggleInspector,
+} from "./bot-tabs.js";
+import { renderThreadContextMenu } from "./cards.js";
 import { renderInspectorBoard } from "./inspector-board.js";
 import { renderLauncherPanel } from "./launcher-view.js";
 import { renderSidebarView } from "./sidebar-tree.js";
 import {
-  CONNECTION_STATE_KEY, beginModelSelectMutation, clearThreadMetaModelCache,
-  closeChatInWorkspace, collectSpaceProjects, createNewChatEntry, fetchModels,
-  fetchOrcaBoard, findLayoutNode, indexBoardChats, isBotModeActive, mountBotTerminal,
-  openThreadTerminal, patchThreadMeta, postOrcaItemAction, postSelectModel,
-  postWorkerKeep, readModelSelectSeq, readProviderModelsMap, readSharedModelConfig,
-  readThreadMetaMap, readWorkspaceState, resolveThreadRuntime, showBotLauncher,
-  stopThreadTerminal, switchToSpaceMode, syncProjectsToDaemon,
-  syncWorkspaceTitlesFromBoard, upsertChatInWorkspace, writeSharedModelConfig,
+  CONNECTION_STATE_KEY, MENU_ACTION_KEY, beginModelSelectMutation, bumpThreadOpSeq,
+  clearChatTombstone, closeThreadOnDaemon, collectSpaceProjects, createNewChatEntry,
+  dispatchThreadMenuAction, fetchModels, fetchOrcaBoard, indexBoardChats, isBotModeActive,
+  isChatTombstoned, isHomeChatId, mountBotTerminal, openThreadMenuOverlay,
+  openThreadTerminal, patchThreadMeta, postOrcaItemAction, postSelectModel, postWorkerKeep,
+  readModelSelectSeq, readProviderModelsMap, readSharedModelConfig, readThreadMetaMap,
+  readThreadOpSeq, readWorkspaceState, resolveThreadRuntime, showBotLauncher,
+  switchToSpaceMode, syncProjectsToDaemon, syncWorkspaceTitlesFromBoard,
+  upsertChatInWorkspace, writeSharedModelConfig,
 } from "./workspace-state.js";
 
 export default class BotChatView extends View {
   init(_props, cx) {
     const opts = props() ?? {};
-    this.role = opts.role === "sidebar" || opts.sidebar === true ? "sidebar"
+    this.role = opts.role === "menu" ? "menu"
+      : opts.role === "sidebar" || opts.sidebar === true ? "sidebar"
       : opts.role === "inspector" || opts.role === "detail" ? "inspector"
       : opts.role === "tabs" ? "tabs" : "launcher";
     this.overlayId = typeof opts.overlay === "string" && opts.overlay ? opts.overlay : null;
-    this.size = this.role === "sidebar" ? { width: 276, height: 260 } : { width: 420, height: 640 };
+    if (this.role === "menu") {
+      Object.assign(this, { menuProps: opts, menuAt: 0, focusHandle: cx.focus_handle() });
+      this.focusHandle.focus();
+      return;
+    }
 
+    this.size = this.role === "sidebar" ? { width: 276, height: 260 } : { width: 420, height: 640 };
+    const prevMenuSeq = shared(MENU_ACTION_KEY)?.seq;
     Object.assign(this, {
       connectionState: "disconnected", endpoint: null, boardData: null, pendingSelect: null,
-      expandedBots: {}, inspectorTab: "home", closedLimit: 5, actionNote: "",
+      expandedBots: {}, hoveredChatId: null, inspectorTab: "home", closedLimit: 5, actionNote: "",
       lastSyncedProjectsJson: "", lastObservedSpaceId: null, lastObservedBotMode: false,
-      lastTabsBotMode: false, focusHandle: cx.focus_handle(),
+      lastTabsBotMode: false, lastMenuSeq: typeof prevMenuSeq === "number" ? prevMenuSeq : 0,
+      focusHandle: cx.focus_handle(),
     });
 
     if (this.role === "tabs") this.tabScroll = ScrollHandle.new();
@@ -45,7 +58,11 @@ export default class BotChatView extends View {
           this.activateThread(this.activeChatEntry(readWorkspaceState()), { autoLaunch: true, resume: true }, taskCx);
         } else if (cmd === "new_thread" && this.role === "sidebar") {
           this.handleCreateNewThread(taskCx);
-        } else if (cmd === "refresh_board" && this.role !== "tabs") {
+        } else if (cmd === "close_thread" && this.role === "sidebar") {
+          if (isBotModeActive()) this.handleCloseTab(readWorkspaceState().activeChatId, taskCx);
+        } else if (cmd === "menu_action" && this.role === "sidebar") {
+          this.handleMenuAction(taskCx);
+        } else if (cmd === "refresh_board") {
           this.refreshBoard(taskCx);
         }
         taskCx.notify();
@@ -63,8 +80,8 @@ export default class BotChatView extends View {
         this.maybeSyncProjects(tCx);
       });
     } else if (this.role === "tabs") {
-      cx.timer.after(100, (tCx) => this.reconcileActiveTerminalMount(tCx));
-      cx.timer.every(1200, (tCx) => this.reconcileActiveTerminalMount(tCx));
+      cx.timer.after(100, (tCx) => reconcileBotTabsMount(this, tCx));
+      cx.timer.every(1200, (tCx) => reconcileBotTabsMount(this, tCx));
       cx.timer.every(6000, (tCx) => { if (window()?.visible !== false && isBotModeActive()) this.refreshBoard(tCx); });
     } else {
       cx.timer.every(5000, (tCx) => { if (window()?.visible !== false) this.refreshBoard(tCx); });
@@ -78,9 +95,7 @@ export default class BotChatView extends View {
 
   setConnectionState(next) {
     this.connectionState = next;
-    if (this.role === "sidebar" && shared(CONNECTION_STATE_KEY) !== next) {
-      setShared(CONNECTION_STATE_KEY, next);
-    }
+    if (this.role === "sidebar" && shared(CONNECTION_STATE_KEY) !== next) setShared(CONNECTION_STATE_KEY, next);
   }
 
   handleSizeChange(next, sizeCx) {
@@ -104,39 +119,8 @@ export default class BotChatView extends View {
     mountBotTerminal(termId, { focus });
     if (!focus) return;
     cx.timer.after(80, () => {
-      const curWs = readWorkspaceState();
-      if (isBotModeActive() && curWs.activeChatId === chatId) {
-        run("pane.focus", { terminal: termId });
-      }
+      if (isBotModeActive() && readWorkspaceState().activeChatId === chatId) run("pane.focus", { terminal: termId });
     });
-  }
-
-  reconcileActiveTerminalMount(cx) {
-    if (window()?.visible === false) return;
-    const botMode = isBotModeActive();
-    if (!botMode) {
-      this.lastTabsBotMode = false;
-      return;
-    }
-    if (!this.lastTabsBotMode) {
-      this.lastTabsBotMode = true;
-      this.refreshBoard(cx);
-      this.refreshModels(cx);
-    }
-    const ws = readWorkspaceState();
-    const rt = resolveThreadRuntime(ws.activeChatId, terminals(), readThreadMetaMap(), indexBoardChats(this.boardData), readSharedModelConfig());
-    const curLayout = layout();
-    const mainStack = findLayoutNode(curLayout, "main-stack");
-    const botTerm = findLayoutNode(curLayout, "bot-term");
-    if (rt.isLive && rt.terminalId) {
-      if (mainStack?.active !== "bot-term" || botTerm?.content?.terminal !== rt.terminalId) {
-        this.mountAndFocus(ws.activeChatId, rt.terminalId, cx, mainStack?.active !== "bot-term");
-        cx.notify();
-      }
-    } else if (mainStack?.active === "bot-term") {
-      showBotLauncher();
-      cx.notify();
-    }
   }
 
   maybeSyncProjects(cx) {
@@ -182,8 +166,7 @@ export default class BotChatView extends View {
 
   selectProviderModel(provider, model, cx) {
     const selectSeq = beginModelSelectMutation();
-    const cur = readSharedModelConfig().config;
-    writeSharedModelConfig({ ...cur, active: { provider, model } }, { source: "select", selectSeq });
+    writeSharedModelConfig({ ...readSharedModelConfig().config, active: { provider, model } }, { source: "select", selectSeq });
     cx.notify();
     const task = (async () => {
       const res = await postSelectModel(this.endpoint, provider, model);
@@ -198,8 +181,7 @@ export default class BotChatView extends View {
     this.pendingSelect = task;
     cx.spawn(async (taskCx) => {
       try {
-        const ok = await task;
-        if (!ok && selectSeq === readModelSelectSeq()) this.refreshModels(taskCx);
+        if (!(await task) && selectSeq === readModelSelectSeq()) this.refreshModels(taskCx);
       } finally {
         if (this.pendingSelect === task) this.pendingSelect = null;
         taskCx.notify();
@@ -211,8 +193,27 @@ export default class BotChatView extends View {
     return ws.openChats.find((c) => c.chatId === ws.activeChatId) ?? { chatId: ws.activeChatId, title: "Home Chat", botId: "main" };
   }
 
+  handleMenuAction(cx) {
+    const act = shared(MENU_ACTION_KEY);
+    if (!act || typeof act.seq !== "number" || act.seq <= this.lastMenuSeq) return;
+    this.lastMenuSeq = act.seq;
+    const chatId = act.chatId || "default";
+    const entry = {
+      chatId,
+      title: act.title || (isHomeChatId(chatId, act.botId) ? "Home Chat" : chatId),
+      botId: act.botId || "main",
+      ...(act.scopeRepo ? { scopeRepo: act.scopeRepo } : {}),
+    };
+    if (act.action === "open") this.activateThread(entry, { autoLaunch: true, resume: true }, cx);
+    else if (act.action === "stop") this.handleStopChat(chatId, cx);
+    else if (act.action === "restart") this.handleRestartChat(chatId, cx, entry);
+    else if (act.action === "close_tab") this.handleCloseTab(chatId, cx);
+    else if (act.action === "archive") this.handleArchiveThread(chatId, cx);
+  }
+
   activateThread(entry, opts, cx) {
     const chatId = entry?.chatId || "default";
+    clearChatTombstone(chatId);
     const ws = upsertChatInWorkspace(entry);
     if (this.overlayId) closeOverlay(this.overlayId);
     const metaMap = readThreadMetaMap();
@@ -235,11 +236,16 @@ export default class BotChatView extends View {
     const scopeRepo = entry?.scopeRepo || chatEntry?.scopeRepo || activeSpace?.name || undefined;
 
     this.maybeSyncProjects(cx);
-    patchThreadMeta(chatId, { starting: true, stopped: false, error: null });
+    const myOpSeq = bumpThreadOpSeq(chatId, { starting: true, stopped: false, error: null });
     cx.notify();
+
+    const stillValid = () => readThreadOpSeq(chatId) === myOpSeq
+      && !isChatTombstoned(chatId)
+      && readWorkspaceState().openChats.some((c) => c.chatId === chatId);
 
     cx.spawn(async (taskCx) => {
       if (this.pendingSelect) await this.pendingSelect.catch(() => undefined);
+      if (!stillValid()) return;
       const sm = readSharedModelConfig();
       const explicitPayload = opts?.explicitModel && sm.loaded
         ? { provider: sm.config.active.provider, ...(sm.config.active.model ? { model: sm.config.active.model } : {}) }
@@ -250,6 +256,17 @@ export default class BotChatView extends View {
         ...(scopeRepo ? { scope_repo: scopeRepo } : {}), resume: opts?.resume !== false,
       });
       if (res.ep) this.endpoint = res.ep;
+      if (!stillValid()) {
+        const inOpen = readWorkspaceState().openChats.some((c) => c.chatId === chatId);
+        const tomb = isChatTombstoned(chatId);
+        if ((tomb || !inOpen || readThreadMetaMap()[chatId]?.stopped) && res.ok && res.data?.terminal_id) {
+          const policy = isHomeChatId(chatId) ? "never" : (tomb ? "always" : (inOpen ? "never" : "if_empty"));
+          await closeThreadOnDaemon(res.ep ?? this.endpoint, chatId, policy);
+          run("bot-chat.refresh_board");
+        }
+        taskCx.notify();
+        return;
+      }
       if (res.ok && res.data?.terminal_id) {
         const termId = String(res.data.terminal_id);
         patchThreadMeta(chatId, {
@@ -277,42 +294,10 @@ export default class BotChatView extends View {
     this.activateThread(this.activeChatEntry(ws), { autoLaunch: true, resume: false }, cx);
   }
 
-  handleCloseTab(chatId, cx) {
-    const prev = readWorkspaceState();
-    const next = closeChatInWorkspace(chatId);
-    if (prev.activeChatId === chatId && isBotModeActive()) {
-      this.activateThread(this.activeChatEntry(next), { autoLaunch: false }, cx);
-    } else cx.notify();
-  }
-
-  handleStopActive(cx) {
-    const chatId = readWorkspaceState().activeChatId;
-    patchThreadMeta(chatId, { starting: false, stopped: true, terminalId: null, status: "stopped", error: null });
-    showBotLauncher();
-    cx.notify();
-    cx.spawn(async (taskCx) => {
-      const res = await stopThreadTerminal(this.endpoint, chatId);
-      if (res.ep) this.endpoint = res.ep;
-      run("bot-chat.refresh_board");
-      taskCx.notify();
-    });
-  }
-
-  handleRestartActive(cx) {
-    const ws = readWorkspaceState();
-    const chatId = ws.activeChatId;
-    const cur = this.activeChatEntry(ws);
-    clearThreadMetaModelCache();
-    patchThreadMeta(chatId, { starting: true, stopped: false, terminalId: null, error: null });
-    showBotLauncher();
-    cx.notify();
-    cx.spawn(async (taskCx) => {
-      const stopRes = await stopThreadTerminal(this.endpoint, chatId);
-      if (stopRes.ep) this.endpoint = stopRes.ep;
-      patchThreadMeta(chatId, { starting: false, terminalId: null });
-      this.activateThread(cur, { autoLaunch: true, forceOpen: true, resume: true }, taskCx);
-    });
-  }
+  handleCloseTab(chatId, cx) { performThreadClose(this, chatId, "tab", cx); }
+  handleArchiveThread(chatId, cx) { performThreadClose(this, chatId, "archive", cx); }
+  handleStopChat(chatId, cx) { stopThreadView(this, chatId, cx); }
+  handleRestartChat(chatId, cx, fallbackEntry) { restartThreadView(this, chatId, cx, fallbackEntry); }
 
   handleBoardItemAction(itemId, action, cx, choice) {
     cx.spawn(async (taskCx) => {
@@ -338,6 +323,13 @@ export default class BotChatView extends View {
 
   render() {
     const t = theme();
+    if (this.role === "menu") {
+      return renderThreadContextMenu(this, t, {
+        onCancel: () => { if (this.overlayId) closeOverlay(this.overlayId); },
+        onMove: (idx, mCx) => { this.menuAt = idx; mCx.notify(); },
+        onPick: (action) => { dispatchThreadMenuAction(action, this.menuProps); if (this.overlayId) closeOverlay(this.overlayId); },
+      });
+    }
     const root = v_flex().id("bot-chat-root").size_full().min_h(0).track_focus(this.focusHandle)
       .on_size_change((next, sizeCx) => this.handleSizeChange(next, sizeCx));
     const ws = readWorkspaceState();
@@ -345,67 +337,62 @@ export default class BotChatView extends View {
     const activeSpace = (spaces() ?? []).find((s) => s.active) ?? null;
 
     if (this.role === "tabs") {
-      return root.bg(t.chrome).child(
-        renderBotTabsView(this, ws, activeSpace, t, {
-          onSelectChat: (chat, eCx) => this.activateThread(chat, { autoLaunch: true, resume: true }, eCx),
-          onCloseChat: (chatId, eCx) => this.handleCloseTab(chatId, eCx),
-          onNewChat: (eCx) => this.handleCreateNewThread(eCx),
-          onStartActive: (eCx) => this.activateThread(this.activeChatEntry(ws), { autoLaunch: true, forceOpen: true, resume: true }, eCx),
-          onStopActive: (eCx) => this.handleStopActive(eCx),
-          onRestartActive: (eCx) => this.handleRestartActive(eCx),
-          onBackToSpace: () => switchToSpaceMode(),
-          onToggleInspector: () => toggleInspector(),
-        }),
-      );
+      return root.bg(t.chrome).child(renderBotTabsView(this, ws, activeSpace, t, {
+        onSelectChat: (chat, eCx) => this.activateThread(chat, { autoLaunch: true, resume: true }, eCx),
+        onCloseChat: (chatId, eCx) => this.handleCloseTab(chatId, eCx),
+        onOpenTabMenu: (menuProps) => openThreadMenuOverlay(menuProps),
+        onNewChat: (eCx) => this.handleCreateNewThread(eCx),
+        onStartActive: (eCx) => this.activateThread(this.activeChatEntry(ws), { autoLaunch: true, forceOpen: true, resume: true }, eCx),
+        onStopActive: (eCx) => this.handleStopChat(ws.activeChatId, eCx),
+        onRestartActive: (eCx) => this.handleRestartChat(ws.activeChatId, eCx),
+        onBackToSpace: () => switchToSpaceMode(),
+        onToggleInspector: () => toggleInspector(),
+      }));
     }
 
     if (this.role === "sidebar") {
-      return root.bg(t.chrome).child(
-        renderSidebarView(this, ws, botMode, t, {
-          onOpenPalette: () => run("app.palette"),
-          onNewThreadTab: (eCx) => this.handleCreateNewThread(eCx),
-          onOpenThread: (entry, eCx) => this.activateThread(entry, { autoLaunch: true, resume: true }, eCx),
-        }),
-      );
+      return root.bg(t.chrome).child(renderSidebarView(this, ws, botMode, t, {
+        onOpenPalette: () => run("app.palette"),
+        onNewThreadTab: (eCx) => this.handleCreateNewThread(eCx),
+        onOpenThread: (entry, eCx) => this.activateThread(entry, { autoLaunch: true, resume: true }, eCx),
+        onArchiveThread: (chatId, eCx) => this.handleArchiveThread(chatId, eCx),
+        onOpenMenu: (menuProps) => openThreadMenuOverlay(menuProps),
+      }));
     }
 
     if (this.role === "inspector") {
-      return root.bg(t.background).child(
-        renderInspectorBoard(
-          { connectionState: this.connectionState, boardData: this.boardData, inspectorTab: this.inspectorTab, actionNote: this.actionNote },
-          t,
-          {
-            onSelectTab: (tab, eCx) => { this.inspectorTab = tab; this.actionNote = ""; eCx.notify(); },
-            onClose: () => run("layout.hide", { id: "panel" }),
-            onRefresh: (eCx) => { this.actionNote = ""; this.refreshBoard(eCx); },
-            onItemAction: (itemId, action, eCx, choice) => this.handleBoardItemAction(itemId, action, eCx, choice),
-            onWorkerKeep: (card, eCx) => this.handleWorkerKeep(card, eCx),
-            onShowMoreClosed: (eCx) => { this.closedLimit += 25; this.refreshBoard(eCx); },
-          },
-        ),
-      );
+      return root.bg(t.background).child(renderInspectorBoard(
+        { connectionState: this.connectionState, boardData: this.boardData, inspectorTab: this.inspectorTab, actionNote: this.actionNote },
+        t,
+        {
+          onSelectTab: (tab, eCx) => { this.inspectorTab = tab; this.actionNote = ""; eCx.notify(); },
+          onClose: () => run("layout.hide", { id: "panel" }),
+          onRefresh: (eCx) => { this.actionNote = ""; this.refreshBoard(eCx); },
+          onItemAction: (itemId, action, eCx, choice) => this.handleBoardItemAction(itemId, action, eCx, choice),
+          onWorkerKeep: (card, eCx) => this.handleWorkerKeep(card, eCx),
+          onShowMoreClosed: (eCx) => { this.closedLimit += 25; this.refreshBoard(eCx); },
+        },
+      ));
     }
 
     const activeChat = this.activeChatEntry(ws);
     const sharedModel = readSharedModelConfig();
     const runtime = resolveThreadRuntime(ws.activeChatId, terminals(), readThreadMetaMap(), indexBoardChats(this.boardData), sharedModel);
     const conn = typeof shared(CONNECTION_STATE_KEY) === "string" ? shared(CONNECTION_STATE_KEY) : this.connectionState;
-    return root.bg(t.surface).child(
-      renderLauncherPanel(
-        {
-          connectionState: conn, threadTitle: activeChat.title, activeSpace, inspectorOpen: isInspectorOpen(),
-          boardData: this.boardData, modelConfigState: sharedModel, providerModels: readProviderModelsMap(), runtime,
-        },
-        t,
-        {
-          onToggleBoard: () => toggleInspector(),
-          onNewThread: (eCx) => this.handleCreateNewThread(eCx),
-          onRefresh: (eCx) => { this.refreshBoard(eCx); this.refreshModels(eCx); },
-          onSelectProviderModel: (prov, mod, eCx) => this.selectProviderModel(prov, mod, eCx),
-          onLaunch: ({ resume, explicitModel }, eCx) =>
-            this.activateThread(activeChat, { autoLaunch: true, forceOpen: true, resume, explicitModel }, eCx),
-        },
-      ),
-    );
+    return root.bg(t.surface).child(renderLauncherPanel(
+      {
+        connectionState: conn, threadTitle: activeChat.title, activeSpace, inspectorOpen: isInspectorOpen(),
+        boardData: this.boardData, modelConfigState: sharedModel, providerModels: readProviderModelsMap(), runtime,
+      },
+      t,
+      {
+        onToggleBoard: () => toggleInspector(),
+        onNewThread: (eCx) => this.handleCreateNewThread(eCx),
+        onRefresh: (eCx) => { this.refreshBoard(eCx); this.refreshModels(eCx); },
+        onSelectProviderModel: (prov, mod, eCx) => this.selectProviderModel(prov, mod, eCx),
+        onLaunch: ({ resume, explicitModel }, eCx) =>
+          this.activateThread(activeChat, { autoLaunch: true, forceOpen: true, resume, explicitModel }, eCx),
+      },
+    ));
   }
 }

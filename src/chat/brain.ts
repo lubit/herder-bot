@@ -333,6 +333,18 @@ export class BrainEngine {
     return id;
   }
 
+  async abortChat(chatId: string): Promise<void> {
+    for (const task of this.pending.values()) {
+      if (task.chat.chat_id === chatId) this.cancelTurn(chatId, task.turn.turn_id);
+    }
+    await this.chatQueues.get(chatId);
+
+    // The turn loop records its own completion. Only interrupt unfinished rows it did not handle.
+    const chat = this.store.getChat(chatId);
+    if (!chat) return;
+    for (const event of this.store.interruptChatTurns(chatId)) this.deliverEvent(chat.channel, event);
+  }
+
   private emitEvent(
     task: PendingTurn,
     kind: ChatEventRecord["kind"],
@@ -340,6 +352,11 @@ export class BrainEngine {
   ): void {
     const { channel, chat_id } = task.chat;
     const event = this.store.appendEvent({ chat_id, turn_id: task.turn.turn_id, kind, payload });
+    this.deliverEvent(channel, event);
+  }
+
+  private deliverEvent(channel: string, event: ChatEventRecord): void {
+    const { chat_id } = event;
     // The hub already falls back to Herdr for channels without their own adapter.
     if (channel !== "herdr_local" && this.hub.getAdapter(channel)) {
       void this.hub.deliver({ channel: "herdr_local", chat_id, event }).catch(() => undefined);

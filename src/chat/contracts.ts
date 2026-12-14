@@ -125,6 +125,7 @@ export interface ChatRecord {
   readonly chat_id: string; readonly channel: string; readonly external_thread_id: string | null;
   readonly scope_space_id: string | null; readonly scope_repo: string | null;
   readonly frozen_memory_epoch: number; readonly created_at: number; readonly updated_at: number;
+  readonly archived_at?: number | null;
 }
 export interface ChatTurnRecord {
   readonly turn_id: string; readonly chat_id: string; readonly client_msg_id: string;
@@ -220,6 +221,7 @@ export interface ChatStore {
   updateTurnStatus(turnId: string, status: TurnStatus, patch?: TurnStatusPatch): ChatTurnRecord;
   getTurn(turnId: string): ChatTurnRecord | null;
   listTurns(chatId: string, limit?: number): readonly ChatTurnRecord[];
+  interruptChatTurns(chatId: string): readonly ChatEventRecord[];
   appendEvent(input: AppendEventInput): ChatEventRecord;
   listEventsAfter(chatId: string | undefined, afterSeq: number, limit?: number): readonly ChatEventRecord[];
   recoverInterruptedTurns(): number;
@@ -303,6 +305,17 @@ export class InMemoryChatStore implements ChatStore {
     return Array.from(this.turns.values()).filter((t) => t.chat_id === chatId).slice(-limit);
   }
 
+  interruptChatTurns(chatId: string): readonly ChatEventRecord[] {
+    const completedAt = Date.now();
+    const events: ChatEventRecord[] = [];
+    for (const turn of this.turns.values()) {
+      if (turn.chat_id !== chatId || (turn.status !== "queued" && turn.status !== "running" && turn.status !== "needs_you")) continue;
+      this.updateTurnStatus(turn.turn_id, "interrupted", { completed_at: completedAt });
+      events.push(this.appendEvent({ chat_id: chatId, turn_id: turn.turn_id, kind: "turn_done", payload: { status: "interrupted" } }));
+    }
+    return events;
+  }
+
   appendEvent(input: AppendEventInput): ChatEventRecord {
     this.ensureChat({ chat_id: input.chat_id });
     this.seqCounter += 1;
@@ -376,7 +389,7 @@ export class SqliteChatStore implements ChatStore {
       CREATE TABLE IF NOT EXISTS chats (
         chat_id TEXT PRIMARY KEY, channel TEXT NOT NULL, external_thread_id TEXT,
         scope_space_id TEXT, scope_repo TEXT, frozen_memory_epoch INTEGER NOT NULL DEFAULT 1,
-        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(channel, external_thread_id)
+        archived_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(channel, external_thread_id)
       );
       CREATE TABLE IF NOT EXISTS chat_turns (
         turn_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
@@ -398,6 +411,12 @@ export class SqliteChatStore implements ChatStore {
         quoted_text TEXT NOT NULL, note TEXT, repo_slug TEXT, created_at INTEGER NOT NULL
       );
     `);
+    this.db.transaction(() => {
+      const columns = this.db.query<{ name: string }>("PRAGMA table_info(chats)").all();
+      if (!columns.some(({ name }) => name === "archived_at")) {
+        this.db.exec("ALTER TABLE chats ADD COLUMN archived_at INTEGER");
+      }
+    }).immediate();
   }
 
   private clean(text: string): string {
@@ -430,23 +449,26 @@ export class SqliteChatStore implements ChatStore {
   }
 
   submitTurn(input: SubmitTurnInput): SubmitTurnResult {
-    this.ensureChat({ chat_id: input.chat_id });
     const fingerprint = createHash("sha256").update(input.user_text, "utf16le").digest("hex");
     const redactedText = this.clean(input.user_text);
-    const existing = this.db.query<ChatTurnRecord & { readonly fingerprint: string | null }>(
-      "SELECT t.*, f.fingerprint FROM chat_turns t LEFT JOIN chat_turn_fingerprints f USING(turn_id) WHERE t.chat_id = ? AND t.client_msg_id = ?",
-    ).get(input.chat_id, input.client_msg_id);
-    if (existing) {
-      const mismatch = existing.fingerprint !== null ? existing.fingerprint !== fingerprint : existing.user_text !== redactedText;
-      if (mismatch) throw new IdempotencyConflictError(input.chat_id, input.client_msg_id);
-      const { fingerprint: _fp, ...turn } = existing;
-      return { turn, duplicate: true };
-    }
-    const turnId = `turn_${randomUUID()}`;
-    this.db.query("INSERT INTO chat_turns (turn_id, chat_id, client_msg_id, user_text, status) VALUES (?, ?, ?, ?, 'queued')")
-      .run(turnId, input.chat_id, input.client_msg_id, redactedText);
-    this.db.query("INSERT INTO chat_turn_fingerprints (turn_id, fingerprint) VALUES (?, ?)").run(turnId, fingerprint);
-    return { turn: this.getTurn(turnId)!, duplicate: false };
+    return this.db.transaction(() => {
+      this.ensureChat({ chat_id: input.chat_id });
+      const existing = this.db.query<ChatTurnRecord & { readonly fingerprint: string | null }>(
+        "SELECT t.*, f.fingerprint FROM chat_turns t LEFT JOIN chat_turn_fingerprints f USING(turn_id) WHERE t.chat_id = ? AND t.client_msg_id = ?",
+      ).get(input.chat_id, input.client_msg_id);
+      if (existing) {
+        const mismatch = existing.fingerprint !== null ? existing.fingerprint !== fingerprint : existing.user_text !== redactedText;
+        if (mismatch) throw new IdempotencyConflictError(input.chat_id, input.client_msg_id);
+        const { fingerprint: _fp, ...turn } = existing;
+        return { turn, duplicate: true };
+      }
+      const turnId = `turn_${randomUUID()}`;
+      this.db.query("INSERT INTO chat_turns (turn_id, chat_id, client_msg_id, user_text, status) VALUES (?, ?, ?, ?, 'queued')")
+        .run(turnId, input.chat_id, input.client_msg_id, redactedText);
+      this.db.query("INSERT INTO chat_turn_fingerprints (turn_id, fingerprint) VALUES (?, ?)").run(turnId, fingerprint);
+      this.db.run("UPDATE chats SET archived_at = NULL WHERE chat_id = ? AND archived_at IS NOT NULL", input.chat_id);
+      return { turn: this.getTurn(turnId)!, duplicate: false };
+    }).immediate();
   }
 
   updateTurnStatus(turnId: string, status: TurnStatus, patch?: TurnStatusPatch): ChatTurnRecord {
@@ -465,6 +487,16 @@ export class SqliteChatStore implements ChatStore {
   getTurn(turnId: string): ChatTurnRecord | null { return this.db.query<ChatTurnRecord>("SELECT * FROM chat_turns WHERE turn_id = ?").get(turnId); }
   listTurns(chatId: string, limit = 50): readonly ChatTurnRecord[] {
     return [...this.db.query<ChatTurnRecord>("SELECT * FROM chat_turns WHERE chat_id = ? ORDER BY rowid DESC LIMIT ?").all(chatId, limit)].reverse();
+  }
+
+  interruptChatTurns(chatId: string): readonly ChatEventRecord[] {
+    return this.db.transaction(() => {
+      const turns = this.db.query<{ turn_id: string }>(
+        "UPDATE chat_turns SET status = 'interrupted', completed_at = ? "
+        + "WHERE chat_id = ? AND status IN ('queued', 'running', 'needs_you') RETURNING turn_id",
+      ).all(Date.now(), chatId);
+      return turns.map(({ turn_id }) => this.appendEvent({ chat_id: chatId, turn_id, kind: "turn_done", payload: { status: "interrupted" } }));
+    }).immediate();
   }
 
   appendEvent(input: AppendEventInput): ChatEventRecord {

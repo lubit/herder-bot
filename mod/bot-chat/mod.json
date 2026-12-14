@@ -22,6 +22,11 @@
       "title": "Bot Chat: New Thread",
       "command": "bot-chat.new_thread",
       "words": "bot chat reset new thread"
+    },
+    {
+      "title": "Bot Chat: Close Active Thread",
+      "command": "bot-chat.close_thread",
+      "words": "bot chat close archive tab thread"
     }
   ]
 }

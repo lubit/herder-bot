@@ -14,6 +14,9 @@ const botId = z.string().regex(/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,127}$/u);
 const providerSchema = z.enum(["auto", "gateway", "claude", "claude-carbon", "codex", "agy"]);
 const modelName = ModelNameSchema.regex(/^(?!-)[^\x00-\x1f\x7f]*$/u);
 export const ThreadStopSchema = z.object({ chat_id: threadId });
+export const ThreadCloseSchema = ThreadStopSchema.extend({
+  archive: z.union([z.boolean(), z.enum(["always", "if_empty", "never"])]).default("always"),
+});
 export const ThreadOpenSchema = ThreadStopSchema.extend({
   bot_id: botId.optional(),
   provider: providerSchema.optional(),
@@ -30,6 +33,7 @@ export const ProjectsSyncSchema = z.object({ projects: z.array(z.object({
 })).max(1000) });
 
 type Provider = z.infer<typeof providerSchema>;
+type ArchiveMode = Exclude<z.output<typeof ThreadCloseSchema>["archive"], boolean>;
 type ThreadStatus = "starting" | "running" | "stopped" | "failed";
 interface ThreadSession {
   readonly chat_id: string;
@@ -53,7 +57,19 @@ export interface ThreadManagerOptions {
   readonly onSelectModel?: (selection: { readonly provider: Provider; readonly model: string }, chatId: string) => void;
   readonly publishNotice?: (chatId: string, message: string, meta?: { readonly provider: string; readonly model: string }) => void;
   readonly onOpenSession?: (info: { readonly chatId: string; readonly provider: Provider; readonly model: string; readonly reset: boolean }) => void;
+  readonly onBeforeStopSession?: (chatId: string) => Promise<void> | void;
   readonly onStopSession?: (chatId: string) => void;
+}
+
+export function isHomeChatId(chatId: string): boolean {
+  return chatId === "default" || chatId === "main" || /^[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,127}:home$/u.test(chatId);
+}
+
+export class CannotArchiveHomeChatError extends Error {
+  constructor() {
+    super("Home Chat cannot be archived");
+    this.name = "CannotArchiveHomeChatError";
+  }
 }
 
 const botLabel = "herdr.bot";
@@ -93,6 +109,7 @@ function ownsTerminal(row: ThreadSession, terminal: HcTerminal): boolean {
 
 export class ThreadManager {
   private readonly pending = new Map<string, Promise<unknown>>();
+  private readonly stopping = new Set<string>();
   private readonly secrets: readonly string[];
 
   constructor(private readonly db: Database,
@@ -130,6 +147,7 @@ export class ThreadManager {
     try {
       this.db.transaction(() => {
         this.store.ensureChat({ chat_id: chatId, scope_repo: request.scope_repo });
+        this.db.run("UPDATE chats SET archived_at = NULL WHERE chat_id = ? AND archived_at IS NOT NULL", chatId);
         const title = request.title?.replace(/[\s\x00-\x1f\x7f-\x9f]+/gu, " ").trim();
         if (title) this.db.run("UPDATE chats SET title = ? WHERE chat_id = ?", redactText(title, this.secrets), chatId);
       }).immediate();
@@ -190,23 +208,53 @@ export class ThreadManager {
   stopThread(input: z.input<typeof ThreadStopSchema>) {
     const { chat_id: chatId } = ThreadStopSchema.parse(input);
     return this.serial(chatId, async () => {
-      const row = this.session(chatId);
-      if (row) {
-        try {
-          const terminal = await this.findTerminal(row);
-          if (terminal?.state === "live") await this.kill(terminal);
-          const current = this.session(chatId) ?? row;
-          const bound = terminal ? this.bind(current, terminal) : current;
-          this.save({ ...bound, status: "stopped", terminal_id: null, terminal_name: null, instance_id: null });
-          this.options.onStopSession?.(chatId);
-        } catch (error) {
-          const message = this.errorMessage(error);
-          this.save(this.session(chatId) ?? row, message);
-          throw new Error(message, { cause: error });
-        }
-      }
+      await this.stop(chatId, "never");
       return { ok: true, chat_id: chatId, stopped: true };
     });
+  }
+
+  async closeThread(input: z.input<typeof ThreadCloseSchema>) {
+    const { chat_id: chatId, archive } = ThreadCloseSchema.parse(input);
+    const mode = archive === true ? "always" : archive === false ? "never" : archive;
+    if (mode === "always" && isHomeChatId(chatId)) throw new CannotArchiveHomeChatError();
+    return this.serial(chatId, async () => {
+      const archived = await this.stop(chatId, mode);
+      return { ok: true, chat_id: chatId, stopped: true, archived };
+    });
+  }
+
+  isStopping(chatId: string): boolean {
+    return this.stopping.has(chatId);
+  }
+
+  private async stop(chatId: string, archive: ArchiveMode): Promise<boolean> {
+    this.stopping.add(chatId);
+    try {
+      await this.options.onBeforeStopSession?.(chatId);
+      const row = this.session(chatId);
+      if (row) {
+        const terminal = await this.findTerminal(row);
+        if (terminal?.state === "live") await this.kill(terminal);
+      }
+      this.options.onStopSession?.(chatId);
+
+      return this.db.transaction(() => {
+        const current = this.session(chatId);
+        if (current) this.save({ ...current, status: "stopped", terminal_id: null, terminal_name: null, instance_id: null });
+
+        const shouldArchive = archive === "always" || (archive === "if_empty" && !isHomeChatId(chatId)
+          && !this.db.query("SELECT 1 FROM chat_turns WHERE chat_id = ? LIMIT 1").get(chatId));
+        if (shouldArchive) this.db.run("UPDATE chats SET archived_at = COALESCE(archived_at, ?) WHERE chat_id = ?", Date.now(), chatId);
+        return shouldArchive;
+      }).immediate();
+    } catch (error) {
+      const message = this.errorMessage(error);
+      const row = this.session(chatId);
+      if (row) this.save(row, message);
+      throw new Error(message, { cause: error });
+    } finally {
+      this.stopping.delete(chatId);
+    }
   }
 
   notify(chatId: string, message: string): Promise<boolean> {

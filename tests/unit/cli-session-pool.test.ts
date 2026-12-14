@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, expect, it } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrainEngine, ProviderRegistry, type ProviderRegistryOptions } from "../../src/chat/brain.ts";
 import { InboundHub } from "../../src/chat/channel.ts";
+import { PersistentCliPool, type CodexAppServerSpec } from "../../src/chat/cli-session-pool.ts";
 import { InMemoryChatStore } from "../../src/chat/contracts.ts";
 import { gatewayConfigSchema, modelConfigSchema, resolveGatewayConfig } from "../../src/core/config.ts";
 
@@ -291,6 +292,65 @@ it("keeps codex app-server warm across turns, rejects server requests, emits del
   expect((await queued.done).status).toBe("interrupted");
   await waitExited(pid);
   expect(readLog(logPath).some((e) => e.method === "turn/interrupt")).toBe(true);
+});
+
+it("discards an in-flight Codex prewarm on close without respawning it or evicting a reopened session", async () => {
+  const { binary, logPath } = makeMockBinary("codex", `
+    for await (const msg of readLines()) {
+      log({ event: "rpc", method: msg.method });
+      if (msg.method === "initialize") {
+        emit({ id: msg.id, result: {} });
+      } else if (msg.method === "thread/start" && msg.params.model === "ready") {
+        emit({ id: msg.id, result: { thread: { id: "reopened" } } });
+      } else if (msg.method === "turn/start") {
+        emit({ method: "item/agentMessage/delta", params: { threadId: "reopened", delta: "pid:" + process.pid } });
+        emit({ method: "turn/completed", params: { threadId: "reopened", turn: { status: "completed" } } });
+      }
+    }
+  `);
+  const pool = new PersistentCliPool();
+  const chatId = "prewarm-close";
+  const spec: CodexAppServerSpec = {
+    kind: "codex-app-server", provider: "codex", key: "slow", binary, model: "slow", frozenPrefix: "prefix",
+    formatInput: (request) => request.userText,
+  };
+  const request = {
+    chatId, turnId: "first", frozenPrefix: "prefix", prefixHash: "hash", frozenMemoryEpoch: 1,
+    dynamicContext: "", history: [], userText: "hello", contextRefs: [], recalledMemories: [],
+  };
+  try {
+    pool.warm(chatId, spec);
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline) {
+      if (existsSync(logPath) && readLog(logPath).some((entry) => entry.method === "thread/start")) break;
+      await Bun.sleep(10);
+    }
+    const oldHandshake = readLog(logPath).find((entry) => entry.method === "thread/start");
+    expect(oldHandshake).toBeDefined();
+    const oldPid = Number(oldHandshake!.pid);
+    expect(isAlive(oldPid)).toBe(true);
+
+    // A turn waiting on the warm handshake must not retry after the chat is closed.
+    const stream = pool.stream(chatId, spec, request)[Symbol.asyncIterator]();
+    const pending = stream.next();
+    void pending.catch(() => undefined);
+    await Bun.sleep(0);
+    pool.closeChat(chatId);
+    expect(pool.size).toBe(0);
+    const reopened = { ...spec, key: "ready", model: "ready" };
+    pool.warm(chatId, reopened);
+    await expect(pending).rejects.toThrow("codex: CLI session is closed");
+    await waitExited(oldPid);
+    expect(pool.size).toBe(1);
+
+    const output: string[] = [];
+    for await (const chunk of pool.stream(chatId, reopened, { ...request, turnId: "second" })) {
+      if (chunk.kind === "delta") output.push(chunk.text);
+    }
+    const spawned = readLog(logPath).filter((entry) => entry.event === "spawn");
+    expect(spawned).toHaveLength(2);
+    expect(output).toEqual(["pid:" + spawned[1]?.pid]);
+  } finally { pool.closeAll(); }
 });
 
 it("prewarms a chat session, evicts LRU idle sessions over maxSessions, and reaps after idle TTL", async () => {

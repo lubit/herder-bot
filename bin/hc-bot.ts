@@ -96,6 +96,8 @@ async function runDaemonForeground(): Promise<void> {
     }),
     memoryRecall: new FtsMemoryRecallProvider(db),
   });
+  const pendingWarmups = new Map<string, symbol>();
+  let stopping = false;
   const threads = new ThreadManager(db, store, hc, {
     botDir: config.botDir, stateDir: config.stateDir, secrets,
     defaultModel: () => brain.providers.forTurn({}),
@@ -111,12 +113,24 @@ async function runDaemonForeground(): Promise<void> {
       void hub.deliver({ channel: localAdapter.id, chat_id: chatId, event }).catch(() => undefined);
     },
     onOpenSession: ({ chatId, reset }) => {
+      if (stopping) return;
       if (reset) brain.providers.closeChat(chatId);
+      const warmup = Symbol();
+      pendingWarmups.set(chatId, warmup);
       void brain.getFrozenPrefix(chatId)
-        .then((prefix) => brain.providers.warm({ chatId, frozenPrefix: prefix.content, prefixHash: prefix.hash }))
-        .catch(() => undefined);
+        .then((prefix) => {
+          if (pendingWarmups.get(chatId) === warmup) brain.providers.warm({ chatId, frozenPrefix: prefix.content, prefixHash: prefix.hash });
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (pendingWarmups.get(chatId) === warmup) pendingWarmups.delete(chatId);
+        });
     },
-    onStopSession: (chatId) => brain.providers.closeChat(chatId),
+    onBeforeStopSession: (chatId) => brain.abortChat(chatId),
+    onStopSession: (chatId) => {
+      pendingWarmups.delete(chatId);
+      brain.providers.closeChat(chatId);
+    },
   });
   const server = new ChatServer({
     store, hub, localAdapter, brain, db, threads,
@@ -149,7 +163,6 @@ async function runDaemonForeground(): Promise<void> {
   const pidPath = join(config.stateDir, "botd.pid");
   atomicWritePrivate(pidPath, `${process.pid}\n`);
 
-  let stopping = false;
   let replyPoll: Promise<void> | undefined;
   const poll = () => {
     if (stopping || replyPoll) return;
@@ -162,6 +175,7 @@ async function runDaemonForeground(): Promise<void> {
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
+    pendingWarmups.clear();
     clearInterval(replyTimer);
     await hookListener.close().catch(() => undefined);
     await server.stop().catch(() => undefined);

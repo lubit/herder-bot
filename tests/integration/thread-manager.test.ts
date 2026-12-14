@@ -5,12 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrainEngine, DeterministicStreamModelProvider } from "../../src/chat/brain.ts";
 import { HerdrLocalChannelAdapter, InboundHub } from "../../src/chat/channel.ts";
-import { SqliteChatStore } from "../../src/chat/contracts.ts";
+import { SqliteChatStore, type ModelProvider } from "../../src/chat/contracts.ts";
 import { ChatServer } from "../../src/chat/server.ts";
 import { loadConfig } from "../../src/core/config.ts";
-import { openDatabase } from "../../src/core/db.ts";
+import { ChatLedger, openDatabase } from "../../src/core/db.ts";
 import { HcClient, type HcTerminal } from "../../src/core/hc-client.ts";
-import { ThreadManager, type ThreadManagerOptions } from "../../src/worker/thread-manager.ts";
+import { CannotArchiveHomeChatError, ThreadManager, type ThreadManagerOptions } from "../../src/worker/thread-manager.ts";
 
 function labelArgs(args: readonly string[]): Record<string, string> {
   const labels = args.flatMap((arg, index) => arg === "--label" ? [args[index + 1]!] : []);
@@ -29,11 +29,15 @@ function threadFixture(root: string, options?: Partial<ThreadManagerOptions>) {
   const kills: string[] = [];
   const sent: { target: string; message: string }[] = [];
   let loseRunResponse = false;
+  let failKill = false;
+  let coreUnavailable = false;
   let launchGate: Promise<void> | undefined;
   const hc = new HcClient(async (_, args) => {
     const json = (body: unknown) => ({ exitCode: 0, stdout: JSON.stringify(body), stderr: "" });
     switch (args[0]) {
-      case "server": return json({ core: { id: "test-host" }, pid: 123 });
+      case "server": return coreUnavailable
+        ? { exitCode: 1, stdout: "", stderr: "Core unavailable" }
+        : json({ core: { id: "test-host" }, pid: 123 });
       case "run": {
         launches.push(args);
         const terminal = {
@@ -52,6 +56,7 @@ function threadFixture(root: string, options?: Partial<ThreadManagerOptions>) {
         : { exitCode: 1, stdout: "", stderr: '{"error":{"kind":"not_found"}}' };
       case "ls": return json({ terminals: [...terminals.values()] });
       case "kill": {
+        if (failKill) return { exitCode: 1, stdout: "", stderr: "Could not stop terminal" };
         const target = args.at(-1)!;
         const terminal = [...terminals.values()].find(({ name }) => name === target);
         if (!terminal) throw new Error("Tried to kill an unbound terminal");
@@ -72,6 +77,8 @@ function threadFixture(root: string, options?: Partial<ThreadManagerOptions>) {
   });
   return { config, db, store, threads, terminals, launches, kills, sent,
     waitForLaunch(gate: Promise<void>) { launchGate = gate; },
+    setKillFailure(fail: boolean) { failKill = fail; },
+    setCoreUnavailable(unavailable: boolean) { coreUnavailable = unavailable; },
     loseNextRunResponse() { loseRunResponse = true; } };
 }
 
@@ -267,6 +274,209 @@ test("publishes redacted notices only for the bound live TUI", async () => {
   }, { publishNotice: (chat, notice) => notices.push([chat, notice]) });
 });
 
+test("stops threads and archives them according to the requested mode", async () => {
+  await withThreads(async ({ db, store, threads, terminals, kills }) => {
+    const cases = [
+      ["default-mode", undefined, true, true],
+      ["always", "always", true, true],
+      ["empty", "if_empty", false, true],
+      ["has-turn", "if_empty", true, false],
+      ["never", "never", false, false],
+      ["legacy-true", true, false, true],
+      ["legacy-false", false, false, false],
+    ] as const;
+    for (const [chatId, archive, hasTurn, archived] of cases) {
+      const opened = await threads.openThread({ chat_id: chatId });
+      if (hasTurn) {
+        const { turn } = store.submitTurn({ chat_id: chatId, client_msg_id: "first", user_text: "hello" });
+        store.updateTurnStatus(turn.turn_id, "succeeded", { reply_md: "hi", completed_at: Date.now() });
+      }
+
+      const expected = { ok: true, chat_id: chatId, stopped: true, archived };
+      expect(await threads.closeThread({ chat_id: chatId, archive })).toEqual(expected);
+      const archivedAt = store.getChat(chatId)?.archived_at;
+      if (archived) expect(typeof archivedAt).toBe("number");
+      else expect(archivedAt).toBeNull();
+      expect(terminals.get(opened.terminal_id!)?.state).toBe("finished");
+      expect(kills.at(-1)).toBe(opened.terminal_name!);
+      expect(db.query("SELECT status, terminal_id, terminal_name, instance_id, native_session_id FROM bot_thread_sessions WHERE chat_id = ?").get(chatId))
+        .toEqual({ status: "stopped", terminal_id: null, terminal_name: null, instance_id: null, native_session_id: opened.session_id });
+      expect(await threads.closeThread({ chat_id: chatId, archive })).toEqual(expected);
+      expect(store.getChat(chatId)?.archived_at).toBe(archivedAt);
+    }
+    expect(kills).toHaveLength(cases.length);
+    expect(await threads.closeThread({ chat_id: "missing" })).toEqual({ ok: true, chat_id: "missing", stopped: true, archived: true });
+    expect(store.getChat("missing")).toBeNull();
+  });
+});
+
+test("protects Home Chats from explicit and automatic archiving", async () => {
+  await withThreads(async ({ store, threads, terminals }) => {
+    for (const chatId of ["default", "main", "评审-1.备用:home"]) {
+      const opened = await threads.openThread({ chat_id: chatId });
+      const result = await threads.closeThread({ chat_id: chatId, archive: "always" }).catch((error: unknown) => error);
+      expect(result instanceof CannotArchiveHomeChatError).toBe(true);
+      expect(terminals.get(opened.terminal_id!)?.state).toBe("live");
+      expect(store.getChat(chatId)?.archived_at).toBeNull();
+      expect(await threads.closeThread({ chat_id: chatId, archive: "if_empty" }))
+        .toEqual({ ok: true, chat_id: chatId, stopped: true, archived: false });
+      expect(terminals.get(opened.terminal_id!)?.state).toBe("finished");
+      expect(store.getChat(chatId)?.archived_at).toBeNull();
+    }
+  });
+});
+
+test("preserves the terminal binding and archive state on Core or kill failure, then allows retry", async () => {
+  await withThreads(async ({ db, store, threads, terminals, kills, setKillFailure, setCoreUnavailable }) => {
+    const chatId = "retry-close";
+    const opened = await threads.openThread({ chat_id: chatId });
+    const session = () => db.query("SELECT status, terminal_id, last_error FROM bot_thread_sessions WHERE chat_id = ?").get(chatId);
+    const binding = { status: "running", terminal_id: opened.terminal_id };
+
+    setCoreUnavailable(true);
+    await expect(threads.closeThread({ chat_id: chatId })).rejects.toThrow("hc server exited with status 1");
+    expect(session()).toEqual({ ...binding, last_error: "hc server exited with status 1" });
+    expect(store.getChat(chatId)?.archived_at).toBeNull();
+
+    setCoreUnavailable(false);
+    setKillFailure(true);
+    const killError = "Could not stop Bot terminal " + opened.terminal_id;
+    await expect(threads.closeThread({ chat_id: chatId })).rejects.toThrow(killError);
+    expect(session()).toEqual({ ...binding, last_error: killError });
+    expect(store.getChat(chatId)?.archived_at).toBeNull();
+    expect(terminals.get(opened.terminal_id!)?.state).toBe("live");
+
+    setKillFailure(false);
+    expect(await threads.closeThread({ chat_id: chatId })).toEqual({ ok: true, chat_id: chatId, stopped: true, archived: true });
+    expect(kills).toEqual([opened.terminal_name!]);
+    expect(session()).toEqual({ status: "stopped", terminal_id: null, last_error: null });
+    expect(typeof store.getChat(chatId)?.archived_at).toBe("number");
+  });
+});
+
+test("interrupts active, pending, and persisted unfinished turns once before closing the terminal", async () => {
+  const entered = Promise.withResolvers<AbortSignal | undefined>();
+  const release = Promise.withResolvers<void>();
+  const modelProvider: ModelProvider = {
+    id: "deterministic",
+    async *stream(_request, signal) {
+      entered.resolve(signal);
+      await release.promise;
+      yield { kind: "delta", text: "late model output" };
+    },
+  };
+  let brain: BrainEngine;
+  await withThreads(async ({ store, threads, kills }) => {
+    const hub = new InboundHub();
+    const adapter = new HerdrLocalChannelAdapter();
+    hub.register(adapter);
+    brain = new BrainEngine({ hub, store, modelProvider });
+    const chatId = "active-close";
+    const opened = await threads.openThread({ chat_id: chatId });
+    const delivered: (string | null)[] = [];
+    const unsubscribe = adapter.subscribe(({ event }) => {
+      if (event.kind === "turn_done") delivered.push(event.turn_id);
+    });
+    try {
+      const active = brain.enqueueTurn({ chat_id: chatId, client_msg_id: "active", text: "active message" });
+      const queued = brain.enqueueTurn({ chat_id: chatId, client_msg_id: "pending", text: "queued message" });
+      const persisted = (["queued", "running", "needs_you"] as const).map((status) => {
+        const { turn } = store.submitTurn({ chat_id: chatId, client_msg_id: status, user_text: status });
+        return store.updateTurnStatus(turn.turn_id, status);
+      });
+      const unrelated = store.submitTurn({ chat_id: "other", client_msg_id: "other", user_text: "other" }).turn;
+      const signal = await entered.promise;
+      expect(store.getTurn(active.turn.turn_id)?.status).toBe("running");
+      expect(store.getTurn(queued.turn.turn_id)?.status).toBe("queued");
+      expect(await threads.closeThread({ chat_id: chatId })).toEqual({ ok: true, chat_id: chatId, stopped: true, archived: true });
+      expect(signal?.aborted).toBe(true);
+      expect(kills).toEqual([opened.terminal_name!]);
+      expect((await active.done).status).toBe("interrupted");
+      expect((await queued.done).status).toBe("interrupted");
+      expect(store.getTurn(unrelated.turn_id)?.status).toBe("queued");
+
+      release.resolve();
+      await Bun.sleep(0);
+      const turnIds = [active.turn, queued.turn, ...persisted].map(({ turn_id }) => turn_id).sort();
+      const events = store.listEventsAfter(chatId, 0);
+      const done = events.filter(({ kind }) => kind === "turn_done");
+      expect(done.map(({ turn_id }) => turn_id).sort()).toEqual(turnIds);
+      expect(done.every(({ payload }) => payload.status === "interrupted")).toBe(true);
+      expect(delivered.sort()).toEqual(turnIds);
+      expect(events.some(({ kind }) => kind === "delta")).toBe(false);
+      for (const id of turnIds) {
+        const interrupted = store.getTurn(id);
+        expect(interrupted?.status).toBe("interrupted");
+        expect(typeof interrupted?.completed_at).toBe("number");
+      }
+      expect(typeof store.getChat(chatId)?.archived_at).toBe("number");
+    } finally {
+      release.resolve();
+      unsubscribe();
+    }
+  }, { onBeforeStopSession: (chatId) => brain.abortChat(chatId) });
+});
+
+test("unarchives for new messages in both stores and preserves the archive on replay and background events", async () => {
+  await withThreads(async ({ db, store, threads }) => {
+    const chatId = "resume-message";
+    const input = { chat_id: chatId, client_msg_id: "old", user_text: "first message" };
+    const ledger = new ChatLedger(db);
+    const original = store.submitTurn(input);
+    await threads.closeThread({ chat_id: chatId });
+    const archivedAt = store.getChat(chatId)?.archived_at;
+    expect(typeof archivedAt).toBe("number");
+
+    store.ensureChat({ chat_id: chatId, scope_repo: "refreshed" });
+    store.appendEvent({ chat_id: chatId, kind: "system_notice", payload: { text: "background event" } });
+    ledger.appendEvent({ chatId, kind: "worker_card", payload: { text: "worker finished" } });
+    const replay = store.submitTurn(input);
+    expect(replay.duplicate).toBe(true);
+    expect(replay.turn.turn_id).toBe(original.turn.turn_id);
+    expect(ledger.submitTurn({ chatId, clientMsgId: input.client_msg_id, userText: input.user_text })).toBe(original.turn.turn_id);
+    expect(store.getChat(chatId)?.archived_at).toBe(archivedAt);
+
+    expect(store.submitTurn({ ...input, client_msg_id: "new-from-store" }).duplicate).toBe(false);
+    expect(store.getChat(chatId)?.archived_at).toBeNull();
+    await threads.closeThread({ chat_id: chatId });
+    expect(typeof store.getChat(chatId)?.archived_at).toBe("number");
+    ledger.submitTurn({ chatId, clientMsgId: "new-from-ledger", userText: "new message" });
+    expect(store.getChat(chatId)?.archived_at).toBeNull();
+  });
+});
+
+test("serializes close behind a starting terminal and reopens the archived thread with its original session and history", async () => {
+  await withThreads(async ({ store, threads, launches, kills, terminals, waitForLaunch }) => {
+    const chatId = "open-close-open";
+    const { turn } = store.submitTurn({ chat_id: chatId, client_msg_id: "old", user_text: "first message" });
+    store.updateTurnStatus(turn.turn_id, "succeeded", { reply_md: "saved reply" });
+    const gate = Promise.withResolvers<void>();
+    waitForLaunch(gate.promise);
+    const opening = threads.openThread({ chat_id: chatId });
+    const closing = threads.closeThread({ chat_id: chatId });
+    const reopening = threads.openThread({ chat_id: chatId });
+    try {
+      const deadline = Date.now() + 1_000;
+      while (launches.length === 0 && Date.now() < deadline) await Bun.sleep(5);
+      expect(launches).toHaveLength(1);
+      expect(kills).toHaveLength(0);
+      expect(store.getChat(chatId)?.archived_at).toBeNull();
+    } finally { gate.resolve(); }
+
+    const [opened, closed, reopened] = await Promise.all([opening, closing, reopening]);
+    expect(closed).toEqual({ ok: true, chat_id: chatId, stopped: true, archived: true });
+    expect(kills).toEqual([opened.terminal_name!]);
+    expect(launches).toHaveLength(2);
+    const { session_id, status, reused } = reopened;
+    expect({ session_id, status, reused }).toEqual({ session_id: opened.session_id, status: "running", reused: false });
+    expect(reopened.terminal_id).not.toBe(opened.terminal_id);
+    expect(terminals.get(reopened.terminal_id!)?.state).toBe("live");
+    expect(store.getChat(chatId)?.archived_at).toBeNull();
+    expect(store.listTurns(chatId).map(({ turn_id, reply_md }) => ({ turn_id, reply_md })))
+      .toEqual([{ turn_id: turn.turn_id, reply_md: "saved reply" }]);
+  });
+});
+
 test("migrates legacy thread rows with their bindings and cascading foreign key", () => {
   const root = mkdtempSync(join(tmpdir(), "herdr-thread-migration-"));
   const path = join(root, "old.sqlite");
@@ -296,12 +506,17 @@ test("migrates legacy thread rows with their bindings and cascading foreign key"
     for (let attempt = 0; attempt < 2; attempt++) {
       const db = openDatabase(path);
       try {
+        expect(db.query("SELECT archived_at FROM chats WHERE chat_id = 'old'").get())
+          .toEqual({ archived_at: attempt === 0 ? null : 100 });
         expect(db.query("SELECT * FROM bot_thread_sessions").get()).toEqual({
           chat_id: "old", bot_id: "qa", provider: "codex", model: "existing", native_session_id: "legacy-id",
           terminal_id: "t1", terminal_name: "old-terminal", instance_id: "instance", host_id: "host", core_session_id: "core",
           status: "failed", last_error: "error", created_at: 3, updated_at: 4,
         });
-        if (attempt === 0) continue;
+        if (attempt === 0) {
+          db.run("UPDATE chats SET archived_at = 100 WHERE chat_id = 'old'");
+          continue;
+        }
         for (const provider of ["auto", "gateway", "claude-carbon"]) {
           expect(db.run("UPDATE bot_thread_sessions SET provider = ?", provider).changes).toBe(1);
         }
@@ -311,6 +526,22 @@ test("migrates legacy thread rows with their bindings and cascading foreign key"
       } finally { db.close(); }
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("migrates a legacy chat table when SqliteChatStore owns schema initialization", () => {
+  const db = new Database(":memory:");
+  try {
+    db.exec("CREATE TABLE chats (chat_id TEXT PRIMARY KEY, channel TEXT NOT NULL, external_thread_id TEXT, "
+      + "scope_space_id TEXT, scope_repo TEXT, frozen_memory_epoch INTEGER NOT NULL DEFAULT 1, "
+      + "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(channel, external_thread_id)); "
+      + "INSERT INTO chats (chat_id, channel, created_at, updated_at) VALUES ('old', 'herdr_local', 1, 2)");
+    const store = new SqliteChatStore(db);
+    const { archived_at, frozen_memory_epoch, created_at, updated_at } = store.getChat("old")!;
+    expect({ archived_at, frozen_memory_epoch, created_at, updated_at })
+      .toEqual({ archived_at: null, frozen_memory_epoch: 1, created_at: 1, updated_at: 2 });
+    db.run("UPDATE chats SET archived_at = 100 WHERE chat_id = 'old'");
+    expect(new SqliteChatStore(db).getChat("old")?.archived_at).toBe(100);
+  } finally { db.close(); }
 });
 
 test("fetches terminal metadata when Core returns a compact launch response", async () => {

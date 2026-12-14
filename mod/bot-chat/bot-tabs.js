@@ -3,8 +3,11 @@ import { Button, h_flex } from "gpui-base";
 import { layout, panes, run, settings, shared, terminals, window } from "herdr";
 import { connectionDotColor, threadDotColor } from "./cards.js";
 import {
-  CONNECTION_STATE_KEY, findLayoutNode, indexBoardChats, readSharedModelConfig,
-  readThreadMetaMap, resolveThreadRuntime, switchToSpaceMode,
+  CONNECTION_STATE_KEY, bumpThreadOpSeq, clearChatTombstone, clearThreadMetaModelCache,
+  closeChatInWorkspace, closeThreadOnDaemon, findLayoutNode, indexBoardChats, isBotModeActive,
+  isChatTombstoned, isHomeChatId, markChatTombstone, patchThreadMeta, readSharedModelConfig,
+  readThreadMetaMap, readThreadOpSeq, readWorkspaceState, resolveThreadRuntime,
+  showBotLauncher, switchToSpaceMode,
 } from "./workspace-state.js";
 
 const TAB_HEIGHT = 35;
@@ -35,6 +38,97 @@ export function renderBotTabsView(view, ws, activeSpace, t, handlers) {
     t,
     handlers,
   );
+}
+
+export function reconcileBotTabsMount(view, cx) {
+  if (window()?.visible === false) return;
+  if (!isBotModeActive()) {
+    view.lastTabsBotMode = false;
+    return;
+  }
+  if (!view.lastTabsBotMode) {
+    view.lastTabsBotMode = true;
+    view.refreshBoard(cx);
+    view.refreshModels(cx);
+  }
+  const ws = readWorkspaceState();
+  const rt = resolveThreadRuntime(ws.activeChatId, terminals(), readThreadMetaMap(), indexBoardChats(view.boardData), readSharedModelConfig());
+  const curLayout = layout();
+  const mainStack = findLayoutNode(curLayout, "main-stack");
+  const botTerm = findLayoutNode(curLayout, "bot-term");
+  if (rt.isLive && rt.terminalId) {
+    if (mainStack?.active !== "bot-term" || botTerm?.content?.terminal !== rt.terminalId) {
+      view.mountAndFocus(ws.activeChatId, rt.terminalId, cx, mainStack?.active !== "bot-term");
+      cx.notify();
+    }
+  } else if (mainStack?.active === "bot-term") {
+    showBotLauncher();
+    cx.notify();
+  }
+}
+
+export function performThreadClose(view, chatId, mode, cx) {
+  if (!chatId || (mode === "archive" && isHomeChatId(chatId))) return;
+  const archivePolicy = isHomeChatId(chatId) ? "never" : (mode === "archive" ? "always" : "if_empty");
+  const myOpSeq = bumpThreadOpSeq(chatId, { starting: false, stopped: true, terminalId: null, status: "stopped", error: null });
+  if (archivePolicy === "always") markChatTombstone(chatId);
+  if (view.hoveredChatId === chatId) view.hoveredChatId = null;
+  const prev = readWorkspaceState();
+  if (prev.openChats.some((c) => c.chatId === chatId)) {
+    const next = closeChatInWorkspace(chatId);
+    if (next.emptied) {
+      if (isBotModeActive()) switchToSpaceMode();
+    } else if (prev.activeChatId === chatId && isBotModeActive()) {
+      view.activateThread(view.activeChatEntry(next), { autoLaunch: false }, cx);
+    }
+  }
+  cx.notify();
+  cx.spawn(async (taskCx) => {
+    const res = await closeThreadOnDaemon(view.endpoint, chatId, archivePolicy);
+    if (res.ep) view.endpoint = res.ep;
+    if (res.ok) {
+      if (res.data?.archived && readThreadOpSeq(chatId) === myOpSeq) markChatTombstone(chatId);
+    } else if (readThreadOpSeq(chatId) === myOpSeq) {
+      if (archivePolicy === "always") clearChatTombstone(chatId);
+      patchThreadMeta(chatId, { stopped: false, status: "failed", error: res.error || "关闭对话失败" });
+    }
+    run("bot-chat.refresh_board");
+    taskCx.notify();
+  });
+}
+
+export function stopThreadView(view, chatId, cx) {
+  const target = chatId || readWorkspaceState().activeChatId;
+  const stopSeq = bumpThreadOpSeq(target, { starting: false, stopped: true, terminalId: null, status: "stopped", error: null });
+  if (isBotModeActive() && readWorkspaceState().activeChatId === target) showBotLauncher();
+  cx.notify();
+  cx.spawn(async (taskCx) => {
+    const res = await closeThreadOnDaemon(view.endpoint, target, "never");
+    if (res.ep) view.endpoint = res.ep;
+    if (!res.ok && readThreadOpSeq(target) === stopSeq) {
+      patchThreadMeta(target, { stopped: false, error: res.error || "停止终端失败" });
+    }
+    run("bot-chat.refresh_board");
+    taskCx.notify();
+  });
+}
+
+export function restartThreadView(view, chatId, cx, fallbackEntry) {
+  const ws = readWorkspaceState();
+  const target = chatId || ws.activeChatId;
+  const entry = ws.openChats.find((c) => c.chatId === target) ?? fallbackEntry
+    ?? { chatId: target, title: isHomeChatId(target) ? "Home Chat" : target, botId: "main" };
+  clearThreadMetaModelCache();
+  const restartSeq = bumpThreadOpSeq(target, { starting: true, stopped: false, terminalId: null, error: null });
+  if (isBotModeActive() && ws.activeChatId === target) showBotLauncher();
+  cx.notify();
+  cx.spawn(async (taskCx) => {
+    const stopRes = await closeThreadOnDaemon(view.endpoint, target, "never");
+    if (stopRes.ep) view.endpoint = stopRes.ep;
+    if (readThreadOpSeq(target) !== restartSeq || isChatTombstoned(target)) return;
+    patchThreadMeta(target, { starting: false, terminalId: null });
+    view.activateThread(entry, { autoLaunch: true, forceOpen: true, resume: true }, taskCx);
+  });
 }
 
 export function isInspectorOpen() {
@@ -114,7 +208,6 @@ export function renderBotTabsBar(state, scrollHandle, t, handlers) {
         ? connectionDotColor(state.connectionState, t)
         : t.dim;
     const label = chat.title || (chat.chatId === "default" ? "Home Chat" : chat.chatId);
-    const canClose = openChats.length > 1 || chat.chatId !== "default";
     const provBadge = rt.provider ? String(rt.provider) : "";
 
     return h_flex()
@@ -131,27 +224,41 @@ export function renderBotTabsBar(state, scrollHandle, t, handlers) {
           .when(!active, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
           .cursor_pointer().tooltip(rt.terminalId ? `${label} (${rt.terminalId} · ${rt.status})` : label)
           .on_mouse_down("left", stop)
+          .on_mouse_down("middle", (_ev, cx) => {
+            cx.stop_propagation();
+            handlers.onCloseChat(chat.chatId, cx);
+          })
+          .on_mouse_down("right", (_ev, cx) => {
+            cx.stop_propagation();
+            handlers.onOpenTabMenu({
+              source: "tab",
+              chatId: chat.chatId,
+              title: label,
+              botId: chat.botId || "main",
+              scopeRepo: chat.scopeRepo ?? null,
+              isHome: isHomeChatId(chat.chatId, chat.botId),
+              isLive: rt.isLive,
+            });
+          })
           .on_click((_ev, cx) => handlers.onSelectChat(chat, cx))
           .child(div().w(6).h(6).rounded_full().flex_none().bg(dotColor))
           .child(div().min_w(0).max_w(168).truncate().child(label))
           .when(Boolean(provBadge && active), (el) =>
             el.child(div().px(4).py(1).rounded(4).bg(t.raised).text_size(9.5).text_color(t.dim).child(provBadge)),
           )
-          .when(canClose, (el) =>
-            el.child(
-              h_flex()
-                .id(`bot-tab-close-${chat.chatId}`)
-                .size(16).flex_none().items_center().justify_center().rounded(4)
-                .text_size(11).text_color(t.dim)
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .tooltip("Close thread tab")
-                .on_mouse_down("left", stop)
-                .on_click((_ev, cx) => {
-                  cx.stop_propagation();
-                  handlers.onCloseChat(chat.chatId, cx);
-                })
-                .child("×"),
-            ),
+          .child(
+            h_flex()
+              .id(`bot-tab-close-${chat.chatId}`)
+              .size(18).flex_none().items_center().justify_center().rounded(4)
+              .text_color(t.dim)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .cursor_pointer().tooltip("关闭标签页")
+              .on_mouse_down("left", stop)
+              .on_click((_ev, cx) => {
+                cx.stop_propagation();
+                handlers.onCloseChat(chat.chatId, cx);
+              })
+              .child(svg("mods/pane/close.svg").size(11)),
           ),
       );
   };

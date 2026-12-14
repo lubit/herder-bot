@@ -1,10 +1,10 @@
-import { div, image } from "gpui-kit";
+import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { keys, layout, run, terminals, window } from "herdr";
 import { connectionDotColor, formatPaletteShortcut, formatRelativeTime, threadDotColor } from "./cards.js";
 import {
-  findLayoutNode, indexBoardChats, isLiveTerminal, readSharedModelConfig,
-  readThreadMetaMap, resolveThreadRuntime,
+  findLayoutNode, indexBoardChats, isHomeChatId, isLiveTerminal, readClosedChatsMap,
+  readSharedModelConfig, readThreadMetaMap, resolveThreadRuntime,
 } from "./workspace-state.js";
 import { isInspectorOpen, openWorkerTerminal, toggleInspector } from "./bot-tabs.js";
 
@@ -29,8 +29,10 @@ export function renderSidebarView(view, ws, botMode, t, handlers) {
       boardData: view.boardData,
       boardChats: indexBoardChats(view.boardData),
       threadMeta: readThreadMetaMap(),
+      closedChats: readClosedChatsMap(),
       sharedModel: readSharedModelConfig(),
       expandedBots: view.expandedBots,
+      hoveredChatId: view.hoveredChatId,
       activeChatId: ws.activeChatId,
       workMode: botMode ? "bot" : "space",
       terminals: terminals(),
@@ -47,8 +49,14 @@ export function renderSidebarView(view, ws, botMode, t, handlers) {
         view.expandedBots = { ...view.expandedBots, [botId]: view.expandedBots[botId] === false };
         eCx.notify();
       },
+      onHoverThread: (over, chatId, eCx) => {
+        const next = over ? chatId : (view.hoveredChatId === chatId ? null : view.hoveredChatId);
+        if (view.hoveredChatId !== next) { view.hoveredChatId = next; eCx.notify(); }
+      },
       onNewThreadTab: (eCx) => handlers.onNewThreadTab(eCx),
       onOpenThread: (entry, eCx) => handlers.onOpenThread(entry, eCx),
+      onArchiveThread: (chatId, eCx) => handlers.onArchiveThread(chatId, eCx),
+      onOpenMenu: (menuProps) => handlers.onOpenMenu(menuProps),
       onOpenWorker: (term) => openWorkerTerminal(term),
     },
   );
@@ -170,7 +178,10 @@ function renderBotBranch(bot, state, t, handlers) {
     ? threadDotColor(homeRt.status, homeRt.isLive, t)
     : connectionDotColor(state.connectionState, t);
   const workers = mergeWorkers(bot.home_chat?.workers, state.terminals, botId);
-  const threads = Array.isArray(bot.threads) ? bot.threads.slice(0, 8) : [];
+  const closedChats = state.closedChats ?? {};
+  const threads = (Array.isArray(bot.threads) ? bot.threads : [])
+    .filter((th) => th?.chat_id && !closedChats[th.chat_id])
+    .slice(0, 8);
   const homeTime = formatRelativeTime(bot.home_chat?.updated_at);
 
   const statusText = bot.needs_you_count > 0
@@ -219,6 +230,10 @@ function renderBotBranch(bot, state, t, handlers) {
               .text_color(t.foreground).hover((s) => s.bg(isHomeActive ? t.selected : t.hover)).cursor_pointer()
               .tooltip(homeRt.terminalId ? `${bot.name} · Home Chat (${homeRt.terminalId})` : `Open ${bot.name} · Home Chat`)
               .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+              .on_mouse_down("right", (_ev, cx) => {
+                cx.stop_propagation();
+                handlers.onOpenMenu({ source: "sidebar", chatId: homeChatId, title: "Home Chat", botId, scopeRepo: null, isHome: true, isLive: homeRt.isLive });
+              })
               .on_click((_ev, cx) => handlers.onOpenThread({ chatId: homeChatId, title: "Home Chat", botId, scopeRepo: null }, cx))
               .child(
                 h_flex().items_center().gap(6).min_w(0)
@@ -263,22 +278,42 @@ function renderBotBranch(bot, state, t, handlers) {
               const label = th.scope_repo ? `#${th.scope_repo} · ${th.title}` : th.title;
               const isActive = inBotMode && state.activeChatId === th.chat_id;
               const rt = resolveThreadRuntime(th.chat_id, state.terminals, state.threadMeta, state.boardChats, state.sharedModel);
-              const showDot = rt.isLive || rt.status === "starting" || rt.status === "failed" || th.last_turn_status === "running";
+              const showDot = rt.isLive || rt.status === "starting" || rt.status === "failed"
+                || (th.last_turn_status === "running" && !state.threadMeta?.[th.chat_id]?.stopped);
               const dotCol = showDot ? threadDotColor(rt.status === "stopped" ? "working" : rt.status, rt.isLive, t) : t.dim;
+              const isHome = isHomeChatId(th.chat_id, botId);
+              const isHovered = !isHome && state.hoveredChatId === th.chat_id;
               return h_flex()
                 .id(`bot-thread-${botId}-${th.chat_id}`).h(26).flex_none().px(6).gap(6).items_center().justify_between().rounded(7)
                 .bg(isActive ? t.selected : t.chrome)
                 .text_color(isActive ? t.foreground : t.muted)
                 .hover((s) => s.bg(isActive ? t.selected : t.hover).text_color(t.foreground))
                 .cursor_pointer().tooltip(rt.terminalId ? `${label} (${rt.terminalId})` : `Open thread: ${label}`)
+                .on_hover((over, cx) => handlers.onHoverThread(over, th.chat_id, cx))
                 .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+                .on_mouse_down("right", (_ev, cx) => {
+                  cx.stop_propagation();
+                  handlers.onOpenMenu({ source: "sidebar", chatId: th.chat_id, title: th.title, botId, scopeRepo: th.scope_repo ?? null, isHome, isLive: rt.isLive });
+                })
                 .on_click((_ev, cx) => handlers.onOpenThread({ chatId: th.chat_id, title: th.title, botId, scopeRepo: th.scope_repo ?? null }, cx))
                 .child(
                   h_flex().items_center().gap(5).min_w(0)
                     .child(div().w(5).h(5).rounded_full().flex_none().bg(dotCol))
                     .child(div().min_w(0).truncate().text_size(12).child(label)),
                 )
-                .when(rel.length > 0, (rEl) => rEl.child(div().flex_none().text_size(10).text_color(t.dim).child(rel)));
+                .when(isHovered, (rEl) =>
+                  rEl.child(
+                    h_flex()
+                      .id(`bot-thread-close-${botId}-${th.chat_id}`)
+                      .size(18).flex_none().items_center().justify_center().rounded(4)
+                      .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+                      .cursor_pointer().tooltip("关闭对话")
+                      .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+                      .on_click((_ev, cx) => { cx.stop_propagation(); handlers.onArchiveThread(th.chat_id, cx); })
+                      .child(svg("mods/pane/close.svg").size(11)),
+                  ),
+                )
+                .when(!isHovered && rel.length > 0, (rEl) => rEl.child(div().flex_none().text_size(10).text_color(t.dim).child(rel)));
             }),
           ),
       ),

@@ -7,7 +7,7 @@ import { z } from "zod";
 import { ModelSelectionSchema, writeModelSelection, type ModelSelection } from "../core/config.ts";
 import { adoptCandidate } from "../evolution/autonomy.ts";
 import { buildBotSummary, computeEvolutionStats } from "../evolution/stats.ts";
-import { ProjectsSyncSchema, ThreadOpenSchema, ThreadStopSchema, type ThreadManager } from "../worker/thread-manager.ts";
+import { CannotArchiveHomeChatError, ProjectsSyncSchema, ThreadCloseSchema, ThreadOpenSchema, ThreadStopSchema, type ThreadManager } from "../worker/thread-manager.ts";
 import { buildOrcaBoardPayload, OrcaItemActionSchema, performOrcaItemAction } from "./board-routes.ts";
 import type { BrainEngine } from "./brain.ts";
 import type { HerdrLocalChannelAdapter, InboundHub } from "./channel.ts";
@@ -52,7 +52,8 @@ export interface ChatServerOptions {
   readonly memoryDir?: string;
   readonly secrets?: readonly string[];
   readonly workerActions?: WorkerActionHandler;
-  readonly threads?: Pick<ThreadManager, "openThread" | "stopThread" | "syncProjects" | "notify">;
+  readonly threads?: Pick<ThreadManager, "openThread" | "stopThread" | "syncProjects" | "notify">
+    & Partial<Pick<ThreadManager, "closeThread" | "isStopping">>;
   readonly endpointPath?: string;
   readonly host?: string;
   readonly port?: number;
@@ -218,7 +219,8 @@ export class ChatServer {
     if (pathname === "/v1/health" && req.method === "GET") {
       return jsonResponse({ ok: true, pid: process.pid, generation: this.generation, channel: this.localAdapter.id });
     }
-    const threadMutation = pathname === "/v1/threads/open" || pathname === "/v1/threads/stop" || pathname === "/v1/projects/sync";
+    const threadMutation = pathname === "/v1/threads/open" || pathname === "/v1/threads/stop"
+      || pathname === "/v1/threads/close" || pathname === "/v1/projects/sync";
     const bearerOnly = threadMutation || pathname === "/v1/models" || pathname === "/v1/models/select" || pathname === "/v1/chat/cancel";
     if (!this.isAuthorizedHttp(req, bearerOnly)) {
       return jsonResponse({ ok: false, error: "unauthorized" }, 401);
@@ -307,6 +309,7 @@ export class ChatServer {
     if (pathname === "/v1/chat/send" && req.method === "POST") {
       const parsed = SendChatRequestSchema.safeParse(body);
       if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
+      if (this.threads?.isStopping?.(parsed.data.chat_id)) return jsonResponse({ ok: false, error: "thread_stopping" }, 409);
       try {
         const enqueued = this.brain.enqueueTurn(parsed.data);
         return jsonResponse(
@@ -395,9 +398,14 @@ export class ChatServer {
     try {
       if (pathname === "/v1/threads/open") return jsonResponse(await this.threads.openThread(ThreadOpenSchema.parse(body)));
       if (pathname === "/v1/threads/stop") return jsonResponse(await this.threads.stopThread(ThreadStopSchema.parse(body)));
+      if (pathname === "/v1/threads/close") {
+        if (!this.threads.closeThread) return jsonResponse({ ok: false, error: "threads_unavailable" }, 503);
+        return jsonResponse(await this.threads.closeThread(ThreadCloseSchema.parse(body)));
+      }
       return jsonResponse(this.threads.syncProjects(ProjectsSyncSchema.parse(body)));
     } catch (error) {
       if (error instanceof z.ZodError) return jsonResponse({ ok: false, error: "invalid_payload", issues: error.issues }, 400);
+      if (error instanceof CannotArchiveHomeChatError) return jsonResponse({ ok: false, error: "cannot_archive_home_chat", message: error.message }, 400);
       const message = error instanceof Error ? error.message : String(error);
       return jsonResponse({ ok: false, error: "thread_operation_failed", message }, 500);
     }
@@ -548,6 +556,10 @@ export class ChatServer {
       case "chat_send": {
         const { type: _type, ...input } = msg.data;
         const chatId = input.chat_id ?? ws.data.chatId ?? "default";
+        if (this.threads?.isStopping?.(chatId)) {
+          ws.send(JSON.stringify({ type: "error", code: "thread_stopping" }));
+          break;
+        }
         try {
           const enqueued = this.brain.enqueueTurn({
             ...input,

@@ -4,10 +4,13 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { loadConfig } from "../../src/core/config.ts";
 import { openDatabase, saveEpisode } from "../../src/core/db.ts";
+import { HcClient, type HcTerminal } from "../../src/core/hc-client.ts";
+import { buildOrcaBoardSnapshot } from "../../src/core/orca-board.ts";
 import { BrainEngine, DeterministicStreamModelProvider, FileSystemPromptFilesProvider, FtsMemoryRecallProvider } from "../../src/chat/brain.ts";
 import { HerdrLocalChannelAdapter, InboundHub } from "../../src/chat/channel.ts";
 import { SqliteChatStore } from "../../src/chat/contracts.ts";
 import { ChatServer } from "../../src/chat/server.ts";
+import { ThreadManager } from "../../src/worker/thread-manager.ts";
 
 describe("Stage 6 Track E: Orca Board API (/v1/orca/board & /v1/orca/items/action)", () => {
   const cleanups: Array<() => Promise<void> | void> = [];
@@ -130,8 +133,38 @@ describe("Stage 6 Track E: Orca Board API (/v1/orca/board & /v1/orca/items/actio
       }),
       memoryRecall: new FtsMemoryRecallProvider(db),
     });
+    const terminals = new Map<string, HcTerminal>();
+    const hc = new HcClient(async (_, args) => {
+      const json = (body: unknown) => ({ exitCode: 0, stdout: JSON.stringify(body), stderr: "" });
+      switch (args[0]) {
+        case "server": return json({ core: { id: "board-test" }, pid: 123 });
+        case "run": {
+          const terminal = {
+            address: "t" + (terminals.size + 1), name: args[args.indexOf("--name") + 1], state: "live",
+            created_ms: now + terminals.size,
+            labels: Object.fromEntries(args.flatMap((arg, i) => arg === "--label" ? [args[i + 1]!.split("=", 2)] : [])),
+          };
+          terminals.set(terminal.address, terminal);
+          return json(terminal);
+        }
+        case "get": return json(terminals.get(args[1]!));
+        case "kill": {
+          const terminal = [...terminals.values()].find(({ name }) => name === args.at(-1));
+          if (!terminal) throw new Error("Tried to stop an unknown terminal");
+          terminals.set(terminal.address, { ...terminal, state: "finished" });
+          return json({});
+        }
+        default: throw new Error("Unexpected hc command: " + args[0]);
+      }
+    });
+    const threads = new ThreadManager(db, store, hc, {
+      botDir: config.botDir, stateDir,
+      defaultModel: () => brain.providers.forTurn({}),
+      onBeforeStopSession: (chatId) => brain.abortChat(chatId),
+      onStopSession: (chatId) => brain.providers.closeChat(chatId),
+    });
     const server = new ChatServer({
-      store, hub, localAdapter: adapter, brain, db,
+      store, hub, localAdapter: adapter, brain, db, threads,
       botDir: config.botDir, memoryDir: config.memoryDir,
       endpointPath: join(stateDir, "endpoint.json"),
       host: "127.0.0.1", port: 0,
@@ -139,6 +172,7 @@ describe("Stage 6 Track E: Orca Board API (/v1/orca/board & /v1/orca/items/actio
     const started = await server.start();
     cleanups.push(async () => {
       await server.stop();
+      await threads.drain();
       db.close();
       rmSync(root, { recursive: true, force: true });
     });
@@ -270,6 +304,79 @@ describe("Stage 6 Track E: Orca Board API (/v1/orca/board & /v1/orca/items/actio
     const bodyAll = (await resAll.json()) as Record<string, any>;
     expect(bodyAll.board.closed.length).toBe(7);
     expect(bodyAll.board.remaining_closed).toBe(0);
+  });
+
+  it("authenticates thread close, hides archived threads in both board views, and retains their work", async () => {
+    const { started, config, db } = await startSeededServer();
+    const base = "http://127.0.0.1:" + started.port;
+    const headers = { Authorization: "Bearer " + started.token, "Content-Type": "application/json" };
+    const post = (path: string, body: unknown, auth: Record<string, string> = headers) =>
+      fetch(base + path, { method: "POST", headers: auth, body: JSON.stringify(body) });
+    const board = async () => {
+      const response = await fetch(base + "/v1/orca/board", { headers });
+      expect(response.status).toBe(200);
+      return await response.json() as {
+        bots: Array<{
+          id: string; needs_you_count: number;
+          threads: Array<{ chat_id: string }>;
+          home_chat: { workers: Array<{ work_id: string; chat_id: string | null }> };
+        }>;
+        board: { needs_you: Array<{ item_id: string; chat_id: string | null }> };
+      };
+    };
+    const snapshotThreads = () => buildOrcaBoardSnapshot(db, config).bots.flatMap(({ threads }) => threads);
+    const chatId = "thread-wal";
+    const itemId = "archived-thread-item";
+    const workId = "archived-thread-work";
+    const close = { chat_id: chatId };
+
+    // The non-prefixed chat belongs to the reviewer via its session row.
+    const opened = await post("/v1/threads/open", { ...close, bot_id: "reviewer" });
+    expect(opened.status).toBe(200);
+    const { session_id } = await opened.json();
+    db.run("INSERT INTO bot_items(item_id, chat_id, kind, status, title, payload_json, created_at, updated_at) "
+      + "VALUES (?, ?, 'task', 'needs_you', 'Review WAL', '{}', 1, 1)", itemId, chatId);
+    db.run("INSERT INTO bot_work(work_id, source, external_id, generation, run_id, attempt_id, host_id, terminal_id, created_at) "
+      + "VALUES (?, 'chat', ?, 1, 'thread-run', 'thread-attempt', 'local', 't100', 1)", workId, chatId);
+    db.run("INSERT INTO bot_worker_attempts(work_id, chat_id, repo_path, worktree_path, attempt_path, last_activity_at) "
+      + "VALUES (?, ?, '/repo', '/repo/worktree', '/repo/attempt', 1)", workId, chatId);
+
+    const before = await board();
+    expect(before.bots.find(({ id }) => id === "reviewer")?.threads.map(({ chat_id }) => chat_id)).toEqual([chatId]);
+    expect(snapshotThreads().some(({ chatId: id }) => id === chatId)).toBe(true);
+    expect((await post("/v1/threads/close", close, { "Content-Type": "application/json", "x-bot-token": started.token })).status).toBe(401);
+    expect(db.query("SELECT archived_at FROM chats WHERE chat_id = ?").get(chatId)).toEqual({ archived_at: null });
+    const home = await post("/v1/threads/close", { chat_id: "reviewer:home" });
+    expect(home.status).toBe(400);
+    const { ok, error, message } = await home.json();
+    expect({ ok, error }).toEqual({ ok: false, error: "cannot_archive_home_chat" });
+    expect(typeof message).toBe("string");
+
+    const closed = await post("/v1/threads/close", close);
+    expect(closed.status).toBe(200);
+    expect(await closed.json()).toEqual({ ok: true, ...close, stopped: true, archived: true });
+    const after = await board();
+    expect(after.bots.flatMap(({ threads }) => threads).some(({ chat_id }) => chat_id === chatId)).toBe(false);
+    expect(after.board.needs_you.find(({ item_id }) => item_id === itemId)?.chat_id).toBe(chatId);
+    const reviewer = after.bots.find(({ id }) => id === "reviewer");
+    expect(reviewer?.needs_you_count).toBe(1);
+    expect(reviewer?.home_chat.workers.map(({ work_id, chat_id }) => ({ work_id, chat_id })))
+      .toEqual([{ work_id: workId, chat_id: chatId }]);
+    expect(snapshotThreads().some(({ chatId: id }) => id === chatId)).toBe(false);
+
+    const action = await post("/v1/orca/items/action", { item_id: itemId, action: "defer" });
+    expect(action.status).toBe(200);
+    expect((await board()).bots.flatMap(({ threads }) => threads).some(({ chat_id }) => chat_id === chatId)).toBe(false);
+
+    const reopened = await post("/v1/threads/open", close);
+    expect(reopened.status).toBe(200);
+    const { session_id: reopenedSessionId, status } = await reopened.json();
+    expect(reopenedSessionId).toBe(session_id);
+    expect(status).toBe("running");
+    expect((await board()).bots.find(({ id }) => id === "reviewer")?.threads.map(({ chat_id }) => chat_id)).toEqual([chatId]);
+    const thread = snapshotThreads().find(({ chatId: id }) => id === chatId);
+    expect(thread?.lastTurnStatus).toBe("succeeded");
+    expect(thread?.summary).toBe("WAL fixed.");
   });
 
   it("handles POST /v1/orca/items/action (adopt, defer, approve, close) and broadcasts board update events", async () => {

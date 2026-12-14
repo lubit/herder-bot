@@ -273,8 +273,9 @@ export function buildOrcaBoardPayload(
     .query<{
       chat_id: string; channel: string; scope_repo: string | null; updated_at: number;
       title: string | null; bot_id: string | null; last_user_text: string | null; last_turn_status: string | null;
+      archived_at: number | null;
     } & ThreadRuntime>(
-      `SELECT c.chat_id, c.channel, c.scope_repo, c.title, c.updated_at,
+      `SELECT c.chat_id, c.channel, c.scope_repo, c.title, c.updated_at, c.archived_at,
               s.bot_id, s.terminal_id, s.provider, s.model, s.status AS term_status,
               t.user_text AS last_user_text, t.status AS last_turn_status
        FROM chats c LEFT JOIN bot_thread_sessions s USING(chat_id)
@@ -337,7 +338,7 @@ export function buildOrcaBoardPayload(
     const botChats = rawChats.filter((c) => owner(c.chat_id) === bot.id);
     const homeRow = botChats.find((c) => c.chat_id === defaultHomeId) ?? (isMain ? botChats.find((c) => c.chat_id === "main") : undefined);
     const threads = botChats
-      .filter((c) => c.chat_id !== defaultHomeId && !(isMain && c.chat_id === "main"))
+      .filter((c) => c.archived_at === null && c.chat_id !== defaultHomeId && !(isMain && c.chat_id === "main"))
       .slice(0, 8)
       .map((c) => {
         const cleanText = redactText((c.last_user_text ?? "").replace(/\s+/g, " ").trim(), secrets);

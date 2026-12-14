@@ -1,12 +1,14 @@
-import { home, layout, readTextFile, run, setShared, shared } from "herdr";
+import { home, layout, openOverlay, readTextFile, run, setShared, shared } from "herdr";
 import {
-  DEFAULT_MODEL_PROVIDERS, collectSpaceProjects as collectProjects,
-  findLayoutNode, formatProviderModel, normalizeModelConfig, pickDefaultModelForProvider,
+  DEFAULT_CHAT, DEFAULT_MODEL_PROVIDERS, buildThreadMenuItems, collectSpaceProjects as collectProjects,
+  findLayoutNode, findLiveBotTerminal, formatProviderModel, indexBoardChats,
+  isHomeChatId, isLiveTerminal, normalizeModelConfig, normalizeWorkspaceState, pickDefaultModelForProvider,
 } from "./cards.js";
 
 export {
-  DEFAULT_MODEL_PROVIDERS, findLayoutNode, formatProviderModel,
-  normalizeModelConfig, pickDefaultModelForProvider,
+  DEFAULT_CHAT, DEFAULT_MODEL_PROVIDERS, buildThreadMenuItems, findLayoutNode, findLiveBotTerminal,
+  formatProviderModel, indexBoardChats, isHomeChatId, isLiveTerminal,
+  normalizeModelConfig, normalizeWorkspaceState, pickDefaultModelForProvider,
 };
 export const collectSpaceProjects = (spaceList, paneList) => collectProjects(spaceList, paneList, home());
 export const WORKSPACE_KEY = "bot.workspace";
@@ -15,48 +17,10 @@ export const CONNECTION_STATE_KEY = "bot.connection_state";
 export const THREAD_META_KEY = "bot.thread_meta";
 export const MODEL_CONFIG_KEY = "bot.model_config";
 export const PROVIDER_MODELS_KEY = "bot.provider_models";
-export const DEFAULT_CHAT = { chatId: "default", title: "Home Chat", botId: "main" };
+export const CLOSED_CHATS_KEY = "bot.closed_chats";
+export const MENU_ACTION_KEY = "bot.menu_action";
+export const CLOSED_TOMBSTONE_TTL_MS = 10 * 60 * 1000;
 export const BOT_STACK_NODES = new Set(["bot-term", "bot-launcher", "bot-main"]);
-
-function normalizeChatEntry(entry) {
-  if (!entry || typeof entry !== "object") return null;
-  const chatId = typeof entry.chatId === "string" && entry.chatId.trim() ? entry.chatId.trim() : "";
-  if (!chatId) return null;
-  const title = typeof entry.title === "string" && entry.title.trim()
-    ? entry.title.trim()
-    : (chatId === "default" ? "Home Chat" : chatId);
-  return {
-    chatId,
-    title,
-    ...(typeof entry.botId === "string" && entry.botId.trim() ? { botId: entry.botId.trim() } : { botId: "main" }),
-    ...(typeof entry.scopeRepo === "string" && entry.scopeRepo.trim() ? { scopeRepo: entry.scopeRepo.trim() } : {}),
-  };
-}
-
-export function normalizeWorkspaceState(raw, fallbackActive) {
-  const mode = raw?.mode === "bot" ? "bot" : "space";
-  const seen = new Set();
-  const openChats = [];
-  for (const item of Array.isArray(raw?.openChats) ? raw.openChats : []) {
-    const norm = normalizeChatEntry(item);
-    if (norm && !seen.has(norm.chatId)) {
-      seen.add(norm.chatId);
-      openChats.push(norm);
-    }
-  }
-  if (openChats.length === 0) {
-    openChats.push({ ...DEFAULT_CHAT });
-    seen.add(DEFAULT_CHAT.chatId);
-  }
-  const activeChatId = (typeof raw?.activeChatId === "string" && raw.activeChatId.trim())
-    || (typeof fallbackActive === "string" && fallbackActive.trim())
-    || openChats[0].chatId;
-  if (!seen.has(activeChatId)) {
-    openChats.push({ chatId: activeChatId, title: activeChatId === "default" ? "Home Chat" : activeChatId, botId: "main" });
-  }
-  const focusSeq = typeof raw?.focusSeq === "number" && Number.isFinite(raw.focusSeq) ? raw.focusSeq : 0;
-  return { mode, activeChatId, openChats, focusSeq };
-}
 
 export const readWorkspaceState = () => normalizeWorkspaceState(shared(WORKSPACE_KEY), shared(ACTIVE_CHAT_KEY));
 
@@ -172,41 +136,83 @@ export function createNewChatEntry(botId = "main", scopeRepo = null) {
 export function closeChatInWorkspace(chatId) {
   const cur = readWorkspaceState();
   const idx = cur.openChats.findIndex((c) => c.chatId === chatId);
-  if (idx === -1) return cur;
+  if (idx === -1) return { ...cur, emptied: false };
   const remaining = cur.openChats.filter((c) => c.chatId !== chatId);
-  const openChats = remaining.length > 0 ? remaining : [{ ...DEFAULT_CHAT }];
-  const activeChatId = cur.activeChatId === chatId
-    ? openChats[Math.max(0, Math.min(idx - 1, openChats.length - 1))].chatId
-    : cur.activeChatId;
   const focusSeq = Math.max(Date.now(), (cur.focusSeq || 0) + 1);
-  return writeWorkspaceState({ mode: cur.mode, activeChatId, openChats, focusSeq });
-}
-
-export function isLiveTerminal(term) {
-  return Boolean(term && term.address && (!term.state || term.state === "live"));
-}
-
-export function indexBoardChats(boardData) {
-  const map = new Map();
-  for (const bot of Array.isArray(boardData?.bots) ? boardData.bots : []) {
-    const botId = String(bot?.id ?? "main");
-    if (bot?.home_chat?.chat_id) {
-      map.set(String(bot.home_chat.chat_id), { ...bot.home_chat, botId, title: bot.home_chat.title || "Home Chat" });
-    }
-    for (const th of Array.isArray(bot?.threads) ? bot.threads : []) {
-      if (th?.chat_id) map.set(String(th.chat_id), { ...th, botId });
-    }
+  if (remaining.length === 0) {
+    return { ...writeWorkspaceState({ mode: "space", activeChatId: DEFAULT_CHAT.chatId, openChats: [{ ...DEFAULT_CHAT }], focusSeq }), emptied: true };
   }
-  return map;
+  const activeChatId = cur.activeChatId === chatId
+    ? remaining[Math.max(0, Math.min(idx - 1, remaining.length - 1))].chatId
+    : cur.activeChatId;
+  return { ...writeWorkspaceState({ mode: cur.mode, activeChatId, openChats: remaining, focusSeq }), emptied: false };
 }
 
-export function findLiveBotTerminal(chatId, liveTerminals, metaEntry, boardEntry) {
-  const list = Array.isArray(liveTerminals) ? liveTerminals : [];
-  const byLabel = list.find((t) => isLiveTerminal(t) && t.labels?.["herdr.bot_chat"] === chatId);
-  if (byLabel) return byLabel;
-  const knownAddr = metaEntry?.terminalId || boardEntry?.terminal_id || null;
-  if (!knownAddr) return null;
-  return list.find((t) => isLiveTerminal(t) && t.address === knownAddr) ?? null;
+export function readClosedChatsMap() {
+  const raw = shared(CLOSED_CHATS_KEY);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const cutoff = Date.now() - CLOSED_TOMBSTONE_TTL_MS;
+  const fresh = {};
+  for (const [id, entry] of Object.entries(raw)) {
+    const ts = typeof entry?.closedAt === "number" ? entry.closedAt : 0;
+    if (ts > cutoff) fresh[id] = { closedAt: ts };
+  }
+  return fresh;
+}
+
+export const isChatTombstoned = (chatId) => Boolean(chatId && readClosedChatsMap()[chatId]);
+
+export function markChatTombstone(chatId) {
+  if (!chatId || isHomeChatId(chatId)) return;
+  const next = { ...readClosedChatsMap(), [chatId]: { closedAt: Date.now() } };
+  setShared(CLOSED_CHATS_KEY, next);
+}
+
+export function clearChatTombstone(chatId) {
+  if (!chatId) return;
+  const cur = readClosedChatsMap();
+  if (!(chatId in cur)) return;
+  const { [chatId]: _drop, ...rest } = cur;
+  setShared(CLOSED_CHATS_KEY, rest);
+}
+
+export function readThreadOpSeq(chatId) {
+  const raw = readThreadMetaMap()[chatId]?.opSeq;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : 0;
+}
+
+export function bumpThreadOpSeq(chatId, patch = {}) {
+  const opSeq = readThreadOpSeq(chatId) + 1;
+  patchThreadMeta(chatId, { ...patch, opSeq });
+  return opSeq;
+}
+
+export function pruneExpiredClosedChats() {
+  const raw = shared(CLOSED_CHATS_KEY);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  const fresh = readClosedChatsMap();
+  if (Object.keys(fresh).length !== Object.keys(raw).length) setShared(CLOSED_CHATS_KEY, fresh);
+}
+
+export function dispatchThreadMenuAction(action, menuProps) {
+  const prev = shared(MENU_ACTION_KEY);
+  const seq = Math.max(Date.now(), (typeof prev?.seq === "number" ? prev.seq : 0) + 1);
+  setShared(MENU_ACTION_KEY, {
+    seq,
+    action,
+    chatId: menuProps?.chatId || "default",
+    title: menuProps?.title || "",
+    botId: menuProps?.botId || "main",
+    scopeRepo: menuProps?.scopeRepo ?? null,
+  });
+  run("bot-chat.menu_action");
+}
+
+export function openThreadMenuOverlay(menuProps) {
+  const items = buildThreadMenuItems(menuProps);
+  const sepCount = items.filter((item) => item.separated).length;
+  const height = Math.max(44, items.length * 30 + sepCount * 9 + 12);
+  openOverlay({ mod: "bot-chat", kind: "popup", width: 204, height, props: { role: "menu", ...menuProps } });
 }
 
 export function resolveThreadRuntime(chatId, liveTerminals, metaMap, boardChatsMap, sharedModelState) {
@@ -250,6 +256,7 @@ export function resolveThreadRuntime(chatId, liveTerminals, metaMap, boardChatsM
 }
 
 export function syncWorkspaceTitlesFromBoard(boardData) {
+  pruneExpiredClosedChats();
   const byChat = indexBoardChats(boardData);
   if (byChat.size === 0) return;
   const cur = readWorkspaceState();
@@ -393,4 +400,6 @@ export const fetchModels = (ep) => requestBotJson(ep, "GET", "/v1/models");
 export const postSelectModel = (ep, provider, model) => requestBotJson(ep, "POST", "/v1/models/select", { provider, model });
 export const openThreadTerminal = (ep, payload) => requestBotJson(ep, "POST", "/v1/threads/open", payload);
 export const stopThreadTerminal = (ep, chatId) => requestBotJson(ep, "POST", "/v1/threads/stop", { chat_id: chatId });
+export const closeThreadOnDaemon = (ep, chatId, archive = "always") =>
+  requestBotJson(ep, "POST", "/v1/threads/close", { chat_id: chatId, archive });
 export const syncProjectsToDaemon = (ep, projects) => requestBotJson(ep, "POST", "/v1/projects/sync", { projects });

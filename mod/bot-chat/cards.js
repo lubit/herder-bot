@@ -1,4 +1,4 @@
-import { div } from "gpui-kit";
+import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Button } from "gpui-base";
 import { run } from "herdr";
 
@@ -82,6 +82,140 @@ export function formatProviderModel(provider, model, providers) {
   const pLabel = provider === "claude" ? "Claude" : rawLabel;
   if (mLabel) return `${pLabel} · ${mLabel}`;
   return (info?.models?.length ?? 0) > 0 ? `${pLabel} · auto` : pLabel;
+}
+
+export const DEFAULT_CHAT = { chatId: "default", title: "Home Chat", botId: "main" };
+
+export function normalizeChatEntry(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  const chatId = typeof entry.chatId === "string" && entry.chatId.trim() ? entry.chatId.trim() : "";
+  if (!chatId) return null;
+  const title = typeof entry.title === "string" && entry.title.trim()
+    ? entry.title.trim()
+    : (chatId === "default" ? "Home Chat" : chatId);
+  return {
+    chatId,
+    title,
+    ...(typeof entry.botId === "string" && entry.botId.trim() ? { botId: entry.botId.trim() } : { botId: "main" }),
+    ...(typeof entry.scopeRepo === "string" && entry.scopeRepo.trim() ? { scopeRepo: entry.scopeRepo.trim() } : {}),
+  };
+}
+
+export function normalizeWorkspaceState(raw, fallbackActive) {
+  const mode = raw?.mode === "bot" ? "bot" : "space";
+  const seen = new Set();
+  const openChats = [];
+  for (const item of Array.isArray(raw?.openChats) ? raw.openChats : []) {
+    const norm = normalizeChatEntry(item);
+    if (norm && !seen.has(norm.chatId)) {
+      seen.add(norm.chatId);
+      openChats.push(norm);
+    }
+  }
+  if (openChats.length === 0) {
+    openChats.push({ ...DEFAULT_CHAT });
+    seen.add(DEFAULT_CHAT.chatId);
+  }
+  const activeChatId = (typeof raw?.activeChatId === "string" && raw.activeChatId.trim())
+    || (typeof fallbackActive === "string" && fallbackActive.trim())
+    || openChats[0].chatId;
+  if (!seen.has(activeChatId)) {
+    openChats.push({ chatId: activeChatId, title: activeChatId === "default" ? "Home Chat" : activeChatId, botId: "main" });
+  }
+  const focusSeq = typeof raw?.focusSeq === "number" && Number.isFinite(raw.focusSeq) ? raw.focusSeq : 0;
+  return { mode, activeChatId, openChats, focusSeq };
+}
+
+export function isHomeChatId(chatId, botId) {
+  const id = typeof chatId === "string" ? chatId.trim() : "";
+  if (!id) return true;
+  if (id === "default" || id === "main" || id.endsWith(":home")) return true;
+  return Boolean(botId && botId !== "main" && id === `${botId}:home`);
+}
+
+export function isLiveTerminal(term) {
+  return Boolean(term && term.address && (!term.state || term.state === "live"));
+}
+
+export function indexBoardChats(boardData) {
+  const map = new Map();
+  for (const bot of Array.isArray(boardData?.bots) ? boardData.bots : []) {
+    const botId = String(bot?.id ?? "main");
+    if (bot?.home_chat?.chat_id) {
+      map.set(String(bot.home_chat.chat_id), { ...bot.home_chat, botId, title: bot.home_chat.title || "Home Chat" });
+    }
+    for (const th of Array.isArray(bot?.threads) ? bot.threads : []) {
+      if (th?.chat_id) map.set(String(th.chat_id), { ...th, botId });
+    }
+  }
+  return map;
+}
+
+export function findLiveBotTerminal(chatId, liveTerminals, metaEntry, boardEntry) {
+  const list = Array.isArray(liveTerminals) ? liveTerminals : [];
+  const byLabel = list.find((t) => isLiveTerminal(t) && t.labels?.["herdr.bot_chat"] === chatId);
+  if (byLabel) return byLabel;
+  const knownAddr = metaEntry?.terminalId || boardEntry?.terminal_id || null;
+  if (!knownAddr) return null;
+  return list.find((t) => isLiveTerminal(t) && t.address === knownAddr) ?? null;
+}
+
+export function buildThreadMenuItems(opts) {
+  const isHome = Boolean(opts?.isHome || isHomeChatId(opts?.chatId, opts?.botId));
+  const isLive = Boolean(opts?.isLive);
+  if (opts?.source === "tab") {
+    if (isHome) {
+      return [
+        ...(isLive ? [{ action: "restart", label: "重启终端" }, { action: "stop", label: "停止终端" }] : []),
+        { action: "close_tab", label: "关闭标签页", separated: isLive },
+      ];
+    }
+    return [
+      { action: "close_tab", label: "关闭标签页" },
+      ...(isLive ? [{ action: "restart", label: "重启终端" }, { action: "stop", label: "停止终端" }] : []),
+      { action: "archive", label: "关闭并移除对话", danger: true, separated: true },
+    ];
+  }
+  if (isHome) {
+    return [
+      { action: "open", label: "打开 Home Chat" },
+      ...(isLive ? [{ action: "restart", label: "重启终端" }, { action: "stop", label: "停止终端" }] : []),
+    ];
+  }
+  return [
+    { action: "open", label: "打开对话" },
+    ...(isLive ? [{ action: "stop", label: "停止终端" }] : []),
+    { action: "archive", label: "关闭对话", danger: true, separated: true },
+  ];
+}
+
+export function renderThreadContextMenu(state, t, handlers) {
+  const items = buildThreadMenuItems(state.menuProps);
+  const at = items.length ? Math.max(0, Math.min(state.menuAt ?? 0, items.length - 1)) : 0;
+  return v_flex()
+    .id("bot-thread-menu").track_focus(state.focusHandle).w_full().min_h(0).p(5)
+    .bg(t.popover).text_size(12.5)
+    .on_key_down((e, cx) => {
+      if (e.key === "escape") handlers.onCancel();
+      else if ((e.key === "up" || e.key === "down") && items.length) {
+        handlers.onMove((at + (e.key === "down" ? 1 : items.length - 1)) % items.length, cx);
+      } else if (e.key === "enter" && items[at]) handlers.onPick(items[at].action);
+      else return;
+      cx.stop_propagation();
+    })
+    .children(items.flatMap((item, i) => {
+      const iconPath = item.action === "archive" || item.action === "close_tab" ? "mods/pane/close.svg" : null;
+      const row = h_flex()
+        .id(`bot-menu-item-${item.action}`).h(30).px(9).gap(8).rounded(6).items_center().flex_none()
+        .text_color(item.danger ? t.blocked : t.foreground)
+        .when(i === at, (el) => el.bg(t.selected))
+        .hover((s) => s.bg(t.hover)).cursor_pointer()
+        .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+        .on_click((_ev, cx) => { cx.stop_propagation(); handlers.onPick(item.action); })
+        .when(Boolean(iconPath), (el) => el.child(svg(iconPath).size(11).flex_none().text_color(item.danger ? t.blocked : t.muted)))
+        .child(div().flex_1().truncate().child(item.label));
+      return item.separated ? [v_flex().flex_none().child(div().mx(6).my(4).h(1).bg(t.border)).child(row)] : [row];
+    }));
 }
 
 export function pct(val) {

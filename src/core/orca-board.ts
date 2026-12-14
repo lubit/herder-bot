@@ -234,7 +234,7 @@ function readThreads(db: Database, secrets: readonly string[]) {
   return db.query<ThreadRow>(
     "SELECT c.chat_id, c.channel, c.updated_at, c.scope_repo, t.reply_md, t.user_text, t.status "
       + "FROM chats c LEFT JOIN chat_turns t ON t.rowid = (SELECT rowid FROM chat_turns WHERE chat_id = c.chat_id ORDER BY rowid DESC LIMIT 1) "
-      + "ORDER BY c.updated_at DESC, c.chat_id",
+      + "WHERE c.archived_at IS NULL ORDER BY c.updated_at DESC, c.chat_id",
   ).all().map((row) => Object.freeze({
     chatId: row.chat_id, channel: row.channel, repoSlug: row.scope_repo, updatedAt: row.updated_at, lastTurnStatus: row.status,
     summary: oneLine(redactText(text(row.reply_md) ?? row.user_text ?? "", secrets)),
