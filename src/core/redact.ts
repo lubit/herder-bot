@@ -3,10 +3,8 @@ const MASK = "[REDACTED]";
 const field = "(?:[a-z][a-z0-9]*(?:_|-))*(?:api[_-]?key|aws[_-]?secret[_-]?access[_-]?key|"
   + "private[_-]?key|(?:access|refresh|session|auth|bot)?[_-]?token|(?:client|api)?[_-]?secret|password|passwd)";
 const secretField = new RegExp("^" + field + "$", "i");
-const assignment = new RegExp(
-  '(?<![\\w.$/\\\\-])((?:"' + field + '"|\'' + field + '\'|(?:--)?' + field + ')[ \\t]*[:=][ \\t]*)'
-  + '("(?:\\\\.|[^"\\\\\\r\\n])*"|\'(?:\\\\.|[^\'\\\\\\r\\n])*\'|\\[REDACTED\\]|[^\\s"\'\x60,;&<>\\]})]+)', "gi",
-);
+const assignmentKey = /(?<![\w.$/\\-])("[\w-]+"|'[\w-]+'|[\w-]+)[ \t]*[:=][ \t]*/g;
+const assignmentValue = /"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\[REDACTED\]|[^\s"'\x60,;&<>\]})]+/y;
 
 const tokenPatterns = [
   "sk-ant-[a-zA-Z0-9_-]{20,}",
@@ -27,9 +25,10 @@ function wholeToken(patterns: readonly string[]): RegExp {
 
 const knownToken = wholeToken(tokenPatterns);
 const privateKey = /-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?)-----[\s\S]*?-----END \1-----/g;
-const urlLogin = /([a-z][a-z0-9+.-]*:\/\/)[^\s/:?@#<>"']+:[^\s/?@#<>"']*@/gi;
+const urlScheme = String.raw`(?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*:\/\/`;
+const urlLogin = new RegExp("(" + urlScheme + String.raw`)[^\s/:?@#<>"']+:[^\s/?@#<>"']*@`, "gi");
 const authorization = /((?:\bauthorization[ \t]*:[ \t]*(?:basic|bearer)|(?<![\w./@-])bearer)[ \t]+)([A-Za-z0-9_~+./-]+=*)(?![\w:/@-])/gi;
-const url = /[a-z][a-z0-9+.-]*:\/\/[^\s<>"'\x60]+/gi;
+const url = new RegExp(urlScheme + String.raw`[^\s<>"'\x60]+`, "gi");
 const reference = /^(?:\$[\w{]|(?:process\.env|import\.meta\.env|env|ENV|os\.environ)[.\[]|[a-z][a-z0-9+.-]*:\/\/|(?:\.{0,2}|~)[/\\]|[a-z]:[\\/])/i;
 
 function maskValue(match: string, prefix: string, value: string): string {
@@ -38,6 +37,22 @@ function maskValue(match: string, prefix: string, value: string): string {
   const unquoted = quoted ? value.slice(1, -1) : value;
   if (!unquoted || unquoted === MASK || reference.test(unquoted)) return match;
   return prefix + (quoted ? quote + MASK + quote : MASK);
+}
+
+function maskAssignments(text: string): string {
+  let from = 0;
+  const parts: string[] = [];
+  for (const match of text.matchAll(assignmentKey)) {
+    if (match.index < from) continue;
+    const [prefix, key] = match;
+    if (!key || !secretField.test(key.replace(/^["']|["']$|^--/g, ""))) continue;
+    assignmentValue.lastIndex = match.index + prefix.length;
+    const value = assignmentValue.exec(text)?.[0];
+    if (value === undefined) continue;
+    parts.push(text.slice(from, match.index), maskValue(prefix + value, prefix, value));
+    from = match.index + prefix.length + value.length;
+  }
+  return parts.join("") + text.slice(from);
 }
 
 function maskAuthorization(match: string, prefix: string, candidate: string): string {
@@ -49,8 +64,8 @@ function maskAuthorization(match: string, prefix: string, candidate: string): st
 }
 
 export function redactText(text: string, secrets: readonly string[] = []): string {
-  const explicit = text.replace(privateKey, MASK).replace(urlLogin, "$1" + MASK + "@")
-    .replace(authorization, maskAuthorization).replace(assignment, maskValue);
+  const explicit = maskAssignments(text.replace(privateKey, MASK).replace(urlLogin, "$1" + MASK + "@")
+    .replace(authorization, maskAuthorization));
   const literals = secrets.filter(Boolean).toSorted((a, b) => b.length - a.length)
     .map((secret) => secret.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   const configured = literals.length ? wholeToken(literals) : null;

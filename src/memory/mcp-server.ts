@@ -5,15 +5,24 @@ import { hostname } from "node:os";
 import { basename, join, normalize, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
-import { loadConfig } from "../core/config.ts";
+import {
+  bindToolContext,
+  createToolAuthorizer,
+  readBotContext,
+  type BotContext,
+  type ToolAuthorizer,
+} from "../core/bot-context.ts";
+import { BotIdSchema, getBot, type BotDescriptor } from "../core/bot-registry.ts";
+import { collectRuntimeSecrets, loadConfig } from "../core/config.ts";
 import { openDatabase, type EpisodeRow } from "../core/db.ts";
 import { HcClient } from "../core/hc-client.ts";
 import { redactText } from "../core/redact.ts";
 import { BoardUpsertSchema, ControlPlane } from "../worker/control-plane.ts";
 import { WorkerDispatcher } from "../worker/dispatcher.ts";
 import { workerAgent } from "../worker/instance-guard.ts";
+import { RunStatusSchema } from "../worker/run-contracts.ts";
 import { distillEpisode } from "./distiller.ts";
-import { searchMemory } from "./search.ts";
+import { searchMemory, type MemoryHit } from "./search.ts";
 
 const PROTOCOL_VERSION = "2024-11-05";
 export const MAX_MCP_FRAME_BYTES = 4 * 1024 * 1024;
@@ -54,6 +63,7 @@ export interface MemoryMcpServiceOptions {
   readonly memoryDir: string;
   readonly secrets?: readonly string[];
   readonly hostId?: string;
+  readonly allowedRepoSlugs?: ReadonlySet<string>;
 }
 
 function sanitizeRepoFromCwd(cwd: string): string | undefined {
@@ -63,6 +73,31 @@ function sanitizeRepoFromCwd(cwd: string): string | undefined {
     .replace(/^[.]+/, "")
     .slice(0, 128);
   return SAFE_REPO_SLUG.test(base) ? base : undefined;
+}
+
+function deriveAllowedRepoSlugs(allowedRepos: readonly string[] | undefined): ReadonlySet<string> | undefined {
+  if (allowedRepos === undefined) return undefined;
+  const slugs = new Set<string>();
+  for (const repoPath of allowedRepos) {
+    const slug = sanitizeRepoFromCwd(repoPath) ?? basename(repoPath).trim();
+    if (slug) slugs.add(slug);
+  }
+  return slugs;
+}
+
+export function searchScopedMemory(
+  db: Database,
+  options: Parameters<typeof searchMemory>[1] = {},
+  allowedRepoSlugs?: ReadonlySet<string>,
+): readonly MemoryHit[] {
+  if (allowedRepoSlugs === undefined) return searchMemory(db, options);
+  if (allowedRepoSlugs.size === 0) return [];
+  const requestedLimit = options?.limit ?? 20;
+  if (options?.repoSlug && !allowedRepoSlugs.has(options.repoSlug)) return [];
+  const candidateLimit = Math.min(500, Math.max(requestedLimit * 5, 50));
+  return searchMemory(db, { ...options, limit: candidateLimit })
+    .filter((hit) => hit.repo_slug !== null && allowedRepoSlugs.has(hit.repo_slug))
+    .slice(0, requestedLimit);
 }
 
 function readOptionalFile(filePath: string, maxChars = 6000): string {
@@ -84,17 +119,30 @@ function parseCorrections(json: string | null): readonly string[] {
   }
 }
 
+function stripContextFields(args: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const { chat_id: _chatId, bot_id: _botId, turn_id: _turnId, ...rest } = args;
+  return rest;
+}
+
+function asArgsRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
 export class MemoryMcpService {
   private readonly db: Database;
   private readonly memoryDir: string;
   private readonly secrets: readonly string[];
   private readonly hostId: string;
+  private readonly allowedRepoSlugs?: ReadonlySet<string>;
 
   constructor(options: MemoryMcpServiceOptions) {
     this.db = options.db;
     this.memoryDir = resolve(options.memoryDir);
     this.secrets = options.secrets ?? [];
     this.hostId = options.hostId ?? hostname();
+    this.allowedRepoSlugs = options.allowedRepoSlugs;
   }
 
   private readUserPreferences(): string {
@@ -103,16 +151,17 @@ export class MemoryMcpService {
 
   private readRepoKnowledge(repoSlug: string | undefined): string {
     if (!repoSlug || !SAFE_REPO_SLUG.test(repoSlug)) return "";
+    if (this.allowedRepoSlugs !== undefined && !this.allowedRepoSlugs.has(repoSlug)) return "";
     return readOptionalFile(join(this.memoryDir, "knowledge", `${repoSlug}.md`), 6000);
   }
 
   memorySearch(rawArgs: unknown) {
     const args = MemorySearchArgsSchema.parse(rawArgs ?? {});
-    const hits = searchMemory(this.db, {
+    const hits = searchScopedMemory(this.db, {
       query: args.query,
       repoSlug: args.repo_slug,
       limit: args.limit,
-    });
+    }, this.allowedRepoSlugs);
     return {
       episodes: hits.map((hit) => ({
         episode_id: hit.episode_id,
@@ -134,7 +183,20 @@ export class MemoryMcpService {
     const args = RepoPitfallsArgsSchema.parse(rawArgs ?? {});
     const repoSlug = args.repo_slug ?? (args.cwd ? sanitizeRepoFromCwd(args.cwd) : undefined);
 
-    const rows = repoSlug
+    if (this.allowedRepoSlugs !== undefined) {
+      if (this.allowedRepoSlugs.size === 0 || (repoSlug && !this.allowedRepoSlugs.has(repoSlug))) {
+        return {
+          repo_slug: repoSlug ?? null,
+          pitfalls: [],
+          user_corrections: [],
+          knowledge_md: "",
+          user_preferences: this.readUserPreferences(),
+        };
+      }
+    }
+
+    const fetchLimit = this.allowedRepoSlugs !== undefined && !repoSlug ? Math.min(500, args.limit * 5) : args.limit;
+    const rawRows = repoSlug
       ? this.db
           .query<EpisodeRow>(
             `SELECT * FROM episodes
@@ -152,7 +214,11 @@ export class MemoryMcpService {
                     OR (user_corrections_json IS NOT NULL AND user_corrections_json != '[]'))
              ORDER BY created_at DESC LIMIT ?`,
           )
-          .all(args.limit);
+          .all(fetchLimit);
+
+    const rows = this.allowedRepoSlugs !== undefined
+      ? rawRows.filter((row) => row.repo_slug !== null && this.allowedRepoSlugs!.has(row.repo_slug)).slice(0, args.limit)
+      : rawRows;
 
     const correctionsSet = new Set<string>();
     const pitfalls = rows.map((row) => {
@@ -182,6 +248,9 @@ export class MemoryMcpService {
 
   recordLesson(rawArgs: unknown) {
     const args = RecordLessonArgsSchema.parse(rawArgs ?? {});
+    if (this.allowedRepoSlugs !== undefined && args.repo_slug && !this.allowedRepoSlugs.has(args.repo_slug)) {
+      throw new Error("Repository is outside allowed bot scope");
+    }
     const clean = (text: string) => redactText(text, this.secrets);
     const episodeId = args.episode_id ?? `lesson-${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const row = distillEpisode(
@@ -308,12 +377,64 @@ const TOOL_DEFINITIONS = [
       required: ["work_id"],
     },
   },
+  {
+    name: "run_dispatch",
+    description: "Dispatch one or more parallel sandboxed workers under a tracked orchestration run.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        objective: { type: "string" },
+        dispatches: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "object",
+            properties: {
+              target_kind: { type: "string", enum: ["worker"], default: "worker" },
+              target_agent: { type: "string", enum: workerAgent.options, default: "codex" },
+              repo_path: { type: "string" },
+              title: { type: "string" },
+              task_spec: { type: "string" },
+            },
+            required: ["repo_path", "title", "task_spec"],
+          },
+        },
+      },
+      required: ["objective", "dispatches"],
+    },
+  },
+  {
+    name: "run_status",
+    description: "Inspect orchestration runs, dispatches, and open worker questions for this bot.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        run_id: { type: "string" },
+        status: { type: "string", enum: RunStatusSchema.options },
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 20 },
+      },
+    },
+  },
+  {
+    name: "run_cancel",
+    description: "Cancel an orchestration run while preserving human-kept workers.",
+    inputSchema: {
+      type: "object",
+      properties: { run_id: { type: "string" } },
+      required: ["run_id"],
+    },
+  },
 ] as const;
 
 export interface McpServerOptions extends MemoryMcpServiceOptions {
   readonly controls?: ControlPlane;
   readonly input?: Readable;
   readonly output?: Writable;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly configDir?: string;
+  readonly botDescriptor?: BotDescriptor;
+  readonly botContext?: BotContext;
+  readonly toolAuthorizer?: ToolAuthorizer;
 }
 
 export interface McpServerHandle {
@@ -324,14 +445,82 @@ export interface McpServerHandle {
 
 type FramingMode = "ndjson" | "content-length";
 
+interface ResolvedTrust {
+  readonly botId: string;
+  readonly trustedChatId?: string;
+  readonly turnId?: string;
+  readonly descriptor?: BotDescriptor;
+  readonly authorizer: ToolAuthorizer;
+  readonly explicitContext?: BotContext;
+}
+
+function buildTrustScope(options: McpServerOptions): {
+  readonly trust?: ResolvedTrust;
+  readonly allowedRepoSlugs?: ReadonlySet<string>;
+} {
+  const envBotId = options.env?.HERDR_BOT_ID?.trim() || undefined;
+  const envChatId = options.env?.HERDR_BOT_CHAT_ID?.trim() || undefined;
+  const hasTrustConfig = Boolean(
+    options.botContext || options.botDescriptor || options.toolAuthorizer || envBotId || envChatId,
+  );
+  if (!hasTrustConfig) {
+    return { allowedRepoSlugs: options.allowedRepoSlugs };
+  }
+  const rawBotId = options.botContext?.botId ?? options.botDescriptor?.botId ?? envBotId ?? "main";
+  const botId = BotIdSchema.parse(rawBotId);
+  const configDir = options.configDir ?? options.env?.HERDR_BOT_CONFIG_DIR?.trim() ?? undefined;
+  const descriptor = options.botDescriptor ?? (configDir ? getBot(configDir, botId) ?? undefined : undefined);
+  const authorizer = options.toolAuthorizer ?? createToolAuthorizer(
+    options.db,
+    descriptor ?? { botId, allowedTools: undefined, allowedRepos: undefined, canDelegateTo: [] },
+  );
+  const allowedRepoSlugs = options.allowedRepoSlugs ?? deriveAllowedRepoSlugs(descriptor?.allowedRepos);
+  return {
+    trust: {
+      botId,
+      trustedChatId: options.botContext?.chatId ?? envChatId,
+      turnId: options.botContext?.turnId,
+      descriptor,
+      authorizer,
+      explicitContext: options.botContext,
+    },
+    allowedRepoSlugs,
+  };
+}
+
+function resolveCallContext(db: Database, trust: ResolvedTrust, rawArgs: Record<string, unknown>): BotContext {
+  const candidateChatId = trust.trustedChatId
+    ?? (typeof rawArgs.chat_id === "string" && rawArgs.chat_id.trim() ? rawArgs.chat_id.trim() : undefined)
+    ?? (trust.botId === "main" ? "default" : `${trust.botId}:home`);
+  const persisted = readBotContext(db, trust.botId, candidateChatId, trust.turnId);
+  if (persisted) {
+    if (trust.explicitContext?.turnKind === "run_summary" && persisted.turnKind !== "run_summary") {
+      return { ...persisted, turnKind: "run_summary" };
+    }
+    return persisted;
+  }
+  // If chat exists in DB under a different bot_id, deny immediately.
+  const owner = db.query<{ bot_id: string }>("SELECT bot_id FROM chats WHERE chat_id = ?").get(candidateChatId);
+  if (owner && owner.bot_id !== trust.botId) {
+    throw new Error(`Permission denied: chat ${candidateChatId} does not belong to bot ${trust.botId}`);
+  }
+  if (trust.explicitContext) return trust.explicitContext;
+  return { botId: trust.botId, chatId: candidateChatId, turnId: trust.turnId, turnKind: "user", principal: "bot" };
+}
+
 export function createMcpServer(options: McpServerOptions): McpServerHandle {
-  const service = new MemoryMcpService(options);
+  const { trust, allowedRepoSlugs } = buildTrustScope(options);
+  const service = new MemoryMcpService({ ...options, allowedRepoSlugs });
   const controls = options.controls ?? new ControlPlane(options.db, undefined, options.secrets);
   const inFlight = new Set<Promise<void>>();
   const input = options.input ?? process.stdin;
   const output = options.output ?? process.stdout;
   let buffer = Buffer.alloc(0);
   let active = false;
+
+  const visibleTools = trust?.descriptor?.allowedTools
+    ? TOOL_DEFINITIONS.filter((tool) => trust.descriptor!.allowedTools!.includes(tool.name))
+    : TOOL_DEFINITIONS;
 
   const writeFrame = (payload: Record<string, unknown>, mode: FramingMode) => {
     const json = JSON.stringify(payload);
@@ -359,9 +548,7 @@ export function createMcpServer(options: McpServerOptions): McpServerHandle {
     }
 
     const { id, method, params } = req.data;
-    if (id === undefined) {
-      return; // Notification (e.g., notifications/initialized) requires no response.
-    }
+    if (id === undefined) return;
 
     const reportError = (err: unknown) => {
       const message = redactText(err instanceof Error ? err.message : String(err), options.secrets);
@@ -380,8 +567,7 @@ export function createMcpServer(options: McpServerOptions): McpServerHandle {
     try {
       if (method === "initialize") {
         writeFrame({
-          jsonrpc: "2.0",
-          id,
+          jsonrpc: "2.0", id,
           result: {
             protocolVersion: PROTOCOL_VERSION,
             capabilities: { tools: {} },
@@ -390,24 +576,34 @@ export function createMcpServer(options: McpServerOptions): McpServerHandle {
         }, mode);
         return;
       }
-      if (method === "ping") {
-        writeFrame({ jsonrpc: "2.0", id, result: {} }, mode);
-        return;
-      }
-      if (method === "tools/list") {
-        writeFrame({ jsonrpc: "2.0", id, result: { tools: TOOL_DEFINITIONS } }, mode);
-        return;
-      }
+      if (method === "ping") { writeFrame({ jsonrpc: "2.0", id, result: {} }, mode); return; }
+      if (method === "tools/list") { writeFrame({ jsonrpc: "2.0", id, result: { tools: visibleTools } }, mode); return; }
       if (method === "tools/call") {
         const call = z.object({ name: z.string().min(1), arguments: z.unknown().optional() }).parse(params ?? {});
+        const rawArgs = asArgsRecord(call.arguments);
+        let ctx: BotContext | undefined;
+        let effectiveArgs: unknown = call.arguments;
+        if (trust) {
+          ctx = resolveCallContext(options.db, trust, rawArgs);
+          const bound = bindToolContext(rawArgs, ctx);
+          if (!trust.authorizer.authorize(ctx, call.name, bound)) {
+            throw new Error(`Permission denied for tool: ${call.name}`);
+          }
+          effectiveArgs = bound;
+        }
+        const cleanArgs = stripContextFields(asArgsRecord(effectiveArgs));
+
         let result: unknown;
-        if (call.name === "memory_search") result = service.memorySearch(call.arguments);
-        else if (call.name === "repo_pitfalls") result = service.repoPitfalls(call.arguments);
-        else if (call.name === "record_lesson") result = service.recordLesson(call.arguments);
-        else if (call.name === "board_upsert_item") result = controls.upsertItem(call.arguments);
-        else if (call.name === "worker_status") result = controls.workerStatus(call.arguments);
-        else if (call.name === "worker_dispatch") result = controls.dispatchWorker(call.arguments);
-        else if (call.name === "worker_stop") result = controls.stopWorker(call.arguments);
+        if (call.name === "memory_search") result = service.memorySearch(effectiveArgs);
+        else if (call.name === "repo_pitfalls") result = service.repoPitfalls(effectiveArgs);
+        else if (call.name === "record_lesson") result = service.recordLesson(effectiveArgs);
+        else if (call.name === "board_upsert_item") result = controls.upsertItem(effectiveArgs);
+        else if (call.name === "worker_status") result = controls.workerStatus(effectiveArgs);
+        else if (call.name === "worker_dispatch") result = controls.dispatchWorker(effectiveArgs, ctx);
+        else if (call.name === "worker_stop") result = controls.stopWorker(effectiveArgs);
+        else if (call.name === "run_dispatch") result = controls.dispatchRun(effectiveArgs, ctx);
+        else if (call.name === "run_status") result = controls.runStatus(cleanArgs, ctx);
+        else if (call.name === "run_cancel") result = controls.cancelRun(cleanArgs, ctx);
         else {
           writeFrame({ jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${call.name}` } }, mode);
           return;
@@ -424,7 +620,6 @@ export function createMcpServer(options: McpServerOptions): McpServerHandle {
 
   const drainBuffer = () => {
     while (buffer.length > 0) {
-      // Trim leading whitespace before inspecting header vs NDJSON
       let start = 0;
       while (start < buffer.length && (buffer[start] === 0x20 || buffer[start] === 0x09 || buffer[start] === 0x0d || buffer[start] === 0x0a)) {
         start += 1;
@@ -441,10 +636,7 @@ export function createMcpServer(options: McpServerOptions): McpServerHandle {
 
         const headerText = buffer.subarray(0, altIdx).toString("ascii");
         const match = /content-length\s*:\s*(\d+)/i.exec(headerText);
-        if (!match?.[1]) {
-          buffer = buffer.subarray(altIdx + sepLen);
-          continue;
-        }
+        if (!match?.[1]) { buffer = buffer.subarray(altIdx + sepLen); continue; }
         const contentLen = Number.parseInt(match[1], 10);
         if (!Number.isSafeInteger(contentLen) || contentLen < 0 || contentLen > MAX_MCP_FRAME_BYTES) {
           buffer = Buffer.alloc(0);
@@ -502,12 +694,20 @@ export function createMcpServer(options: McpServerOptions): McpServerHandle {
 }
 
 export async function startStdioMcpServer(env: NodeJS.ProcessEnv = process.env): Promise<void> {
-  const config = loadConfig(env);
+  const configuredBotId = env.HERDR_BOT_ID?.trim();
+  const botId = configuredBotId ? BotIdSchema.parse(configuredBotId) : "main";
+  const config = loadConfig(env, botId);
   const db = openDatabase(config.dbPath, { recoverRunning: false });
-  const secrets = config.bot.dlp.secrets;
+  const secrets = collectRuntimeSecrets(config, env);
   const dispatcher = new WorkerDispatcher(db, new HcClient(), { stateDir: config.stateDir, secrets });
+  const hasScopedEnv = Boolean(configuredBotId || env.HERDR_BOT_CHAT_ID?.trim());
+  const botDescriptor = hasScopedEnv ? getBot(config.configDir, botId) ?? undefined : undefined;
   const server = createMcpServer({
-    db, memoryDir: config.memoryDir, secrets, controls: new ControlPlane(db, dispatcher, secrets),
+    db,
+    memoryDir: config.memoryDir,
+    secrets,
+    controls: new ControlPlane(db, dispatcher, secrets),
+    ...(hasScopedEnv ? { env, configDir: config.configDir, botDescriptor } : {}),
   });
 
   let done!: () => void;

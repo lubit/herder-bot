@@ -10,7 +10,7 @@ import { ChatServer } from "../../src/chat/server.ts";
 import { loadConfig } from "../../src/core/config.ts";
 import { ChatLedger, openDatabase } from "../../src/core/db.ts";
 import { HcClient, type HcTerminal } from "../../src/core/hc-client.ts";
-import { CannotArchiveHomeChatError, ThreadManager, type ThreadManagerOptions } from "../../src/worker/thread-manager.ts";
+import { CannotArchiveHomeChatError, ThreadBotMismatchError, ThreadManager, type ThreadManagerOptions } from "../../src/worker/thread-manager.ts";
 
 function labelArgs(args: readonly string[]): Record<string, string> {
   const labels = args.flatMap((arg, index) => arg === "--label" ? [args[index + 1]!] : []);
@@ -105,9 +105,9 @@ test("serializes opens, switches models in a live TUI, and rotates memory when s
       threads.openThread({ chat_id: "qa:release" }),
       threads.openThread({ chat_id: "default" }),
     ]);
-    const { ok, chat_id, bot_id, provider, model, status, reused } = first;
-    expect({ ok, chat_id, bot_id, provider, model, status, reused }).toEqual({
-      ok: true, chat_id: "qa:release", bot_id: "qa", provider: "claude", model: "sonnet", status: "running", reused: false,
+    const { ok, chat_id, bot_id, provider, model, effort, status, reused } = first;
+    expect({ ok, chat_id, bot_id, provider, model, effort, status, reused }).toEqual({
+      ok: true, chat_id: "qa:release", bot_id: "qa", provider: "claude", model: "sonnet", effort: "", status: "running", reused: false,
     });
     expect(same).toEqual({ ...first, reused: true });
     expect(other.terminal_id).not.toBe(first.terminal_id);
@@ -127,10 +127,15 @@ test("serializes opens, switches models in a live TUI, and rotates memory when s
     }
     expect(JSON.parse(readFileSync(mcpPath, "utf8")).mcpServers["herdr-bot"]).toEqual({
       command: process.execPath, args: [join(import.meta.dir, "../../bin/hc-bot.ts"), "mcp"],
-      env: { HERDR_BOT_STATE_DIR: config.stateDir, HERDR_BOT_CONFIG_DIR: config.configDir },
+      env: {
+        HERDR_BOT_ID: "qa",
+        HERDR_BOT_DIR: botDir,
+        HERDR_BOT_STATE_DIR: config.stateDir,
+        HERDR_BOT_CONFIG_DIR: config.configDir,
+      },
     });
-    expect(db.query("SELECT title, scope_repo FROM chats WHERE chat_id = ?").get(first.chat_id))
-      .toEqual({ title: "Release notes", scope_repo: "fixture" });
+    expect(db.query("SELECT bot_id, title, scope_repo FROM chats WHERE chat_id = ?").get(first.chat_id))
+      .toEqual({ bot_id: "qa", title: "Release notes", scope_repo: "fixture" });
 
     expect(await threads.stopThread({ chat_id: first.chat_id })).toEqual({ ok: true, chat_id: first.chat_id, stopped: true });
     await threads.stopThread({ chat_id: first.chat_id });
@@ -509,7 +514,7 @@ test("migrates legacy thread rows with their bindings and cascading foreign key"
         expect(db.query("SELECT archived_at FROM chats WHERE chat_id = 'old'").get())
           .toEqual({ archived_at: attempt === 0 ? null : 100 });
         expect(db.query("SELECT * FROM bot_thread_sessions").get()).toEqual({
-          chat_id: "old", bot_id: "qa", provider: "codex", model: "existing", native_session_id: "legacy-id",
+          chat_id: "old", bot_id: "qa", provider: "codex", model: "existing", effort: "", native_session_id: "legacy-id",
           terminal_id: "t1", terminal_name: "old-terminal", instance_id: "instance", host_id: "host", core_session_id: "core",
           status: "failed", last_error: "error", created_at: 3, updated_at: 4,
         });
@@ -517,10 +522,11 @@ test("migrates legacy thread rows with their bindings and cascading foreign key"
           db.run("UPDATE chats SET archived_at = 100 WHERE chat_id = 'old'");
           continue;
         }
-        for (const provider of ["auto", "gateway", "claude-carbon"]) {
+        for (const provider of ["auto", "gateway", "claude-carbon", "gemini"]) {
           expect(db.run("UPDATE bot_thread_sessions SET provider = ?", provider).changes).toBe(1);
         }
         expect(() => db.run("UPDATE bot_thread_sessions SET provider = 'unknown'")).toThrow(/CHECK/iu);
+        expect(() => db.run("UPDATE bot_thread_sessions SET effort = 'invalid'")).toThrow(/CHECK/iu);
         db.run("DELETE FROM chats WHERE chat_id = 'old'");
         expect(db.query("SELECT * FROM bot_thread_sessions").get()).toBeNull();
       } finally { db.close(); }
@@ -632,5 +638,88 @@ test("requires Bearer authorization for each mutation and projects terminal fiel
       expect(release.term_status).toBe("running");
       expect(await (await post("/v1/threads/stop", open)).json()).toEqual({ ok: true, chat_id: "default", stopped: true });
     } finally { await server.stop(); }
+  });
+});
+
+test("enforces chats.bot_id === bot_thread_sessions.bot_id and isolates per-bot .mcp.json env", async () => {
+  const defaultsFor = new Map<string, string>();
+  await withThreads(async ({ config, db, store, threads, launches }) => {
+    const opened = await threads.openThread({ chat_id: "qa:isolated", bot_id: "qa" });
+    expect(store.getChat("qa:isolated")?.bot_id).toBe("qa");
+    expect(launches).toHaveLength(1);
+
+    // Attempting to reopen qa:isolated as another bot MUST be rejected without clobbering qa's live session.
+    const crossErr = await threads.openThread({ chat_id: "qa:isolated", bot_id: "ops" }).catch((err: unknown) => err);
+    expect(crossErr instanceof ThreadBotMismatchError).toBe(true);
+    expect(launches).toHaveLength(1);
+    expect(db.query("SELECT bot_id, status, terminal_id FROM bot_thread_sessions WHERE chat_id = ?").get("qa:isolated"))
+      .toEqual({ bot_id: "qa", status: "running", terminal_id: opened.terminal_id });
+
+    // Pre-existing chat owned by 'ops': opening with wrong bot_id fails; omitting bot_id inherits 'ops' and writes ops .mcp.json.
+    store.ensureChat({ chat_id: "ops-thread", bot_id: "ops" });
+    const wrongOwner = await threads.openThread({ chat_id: "ops-thread", bot_id: "qa" }).catch((err: unknown) => err);
+    expect(wrongOwner instanceof ThreadBotMismatchError).toBe(true);
+    const opsOpened = await threads.openThread({ chat_id: "ops-thread" });
+    const { bot_id, provider, model, effort } = opsOpened;
+    expect({ bot_id, provider, model, effort }).toEqual({ bot_id: "ops", provider: "gemini", model: "gemini-pro", effort: "high" });
+    expect(defaultsFor).toEqual(new Map([["qa:isolated", "qa"], ["ops-thread", "ops"]]));
+    expect(db.query("SELECT provider, model, effort FROM bot_thread_sessions WHERE chat_id = ?").get("ops-thread"))
+      .toEqual({ provider: "gemini", model: "gemini-pro", effort: "high" });
+    const opsDir = join(config.configDir, "bots", "ops");
+    expect(JSON.parse(readFileSync(join(opsDir, ".mcp.json"), "utf8")).mcpServers["herdr-bot"].env).toEqual({
+      HERDR_BOT_ID: "ops",
+      HERDR_BOT_DIR: opsDir,
+      HERDR_BOT_CONFIG_DIR: config.configDir,
+      HERDR_BOT_STATE_DIR: config.stateDir,
+    });
+
+    // Corrupted session row with bot_id diverging from chats.bot_id is rejected on open/reuse.
+    db.run("UPDATE bot_thread_sessions SET bot_id = 'main' WHERE chat_id = 'ops-thread'");
+    const corruptErr = await threads.openThread({ chat_id: "ops-thread" }).catch((err: unknown) => err);
+    expect(corruptErr instanceof ThreadBotMismatchError).toBe(true);
+  }, {
+    defaultModel: (chatId, botId) => {
+      defaultsFor.set(chatId, botId);
+      return botId === "ops" ? { provider: "gemini", model: "gemini-pro", effort: "high" } : { provider: "claude", model: "sonnet" };
+    },
+  });
+});
+
+test("closeThread if_empty counts only user turns and stop/close only interrupts turn_kind='user'", async () => {
+  await withThreads(async ({ db, store, threads }) => {
+    // 1. Chat with only an active run_summary turn (no user turns): if_empty archives it without killing run_summary.
+    const summaryOnlyChat = "summary-only";
+    await threads.openThread({ chat_id: summaryOnlyChat });
+    const summaryTurn = store.submitTurn({
+      chat_id: summaryOnlyChat, client_msg_id: "run_summary:r1", user_text: "[run:r1 summary]", turn_kind: "run_summary",
+    }).turn;
+    store.updateTurnStatus(summaryTurn.turn_id, "running");
+
+    const closeSummaryOnly = await threads.closeThread({ chat_id: summaryOnlyChat, archive: "if_empty" });
+    expect(closeSummaryOnly).toEqual({ ok: true, chat_id: summaryOnlyChat, stopped: true, archived: true });
+    expect(store.getTurn(summaryTurn.turn_id)?.status).toBe("running");
+
+    // 2. Chat with both an unfinished user turn and an active run_summary turn: stopThread interrupts only user turns.
+    const mixedChat = "mixed-turns";
+    await threads.openThread({ chat_id: mixedChat });
+    const userTurn = store.submitTurn({
+      chat_id: mixedChat, client_msg_id: "u-1", user_text: "hello", turn_kind: "user",
+    }).turn;
+    store.updateTurnStatus(userTurn.turn_id, "running");
+    const bgSummary = store.submitTurn({
+      chat_id: mixedChat, client_msg_id: "run_summary:r2", user_text: "[run:r2 summary]", turn_kind: "run_summary",
+    }).turn;
+
+    await threads.stopThread({ chat_id: mixedChat });
+    expect(store.getTurn(userTurn.turn_id)?.status).toBe("interrupted");
+    expect(store.getTurn(bgSummary.turn_id)?.status).toBe("queued");
+
+    // closeThread if_empty sees the user turn -> does NOT archive, and still does NOT interrupt bgSummary.
+    const closeMixed = await threads.closeThread({ chat_id: mixedChat, archive: "if_empty" });
+    expect(closeMixed).toEqual({ ok: true, chat_id: mixedChat, stopped: true, archived: false });
+    expect(store.getTurn(bgSummary.turn_id)?.status).toBe("queued");
+    expect(db.query<{ cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM chat_events WHERE chat_id = ? AND turn_id = ? AND kind = 'turn_done'",
+    ).get(mixedChat, userTurn.turn_id)?.cnt).toBe(1);
   });
 });

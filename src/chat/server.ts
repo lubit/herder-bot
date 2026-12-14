@@ -4,36 +4,36 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync,
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { ModelSelectionSchema, writeModelSelection, type ModelSelection } from "../core/config.ts";
+import { EndpointAuthorizationMatrix, type EndpointAuthorization, type EndpointPrincipal, type ScopedBotTokens } from "../core/bot-context.ts";
+import type { BotId } from "../core/bot-registry.ts";
+import type { ModelSelection, ModelSelectionPatchInput } from "../core/config.ts";
+import { UnknownBotError, type BotRuntimeManager } from "../daemon/bot-runtime-manager.ts";
 import { adoptCandidate } from "../evolution/autonomy.ts";
 import { buildBotSummary, computeEvolutionStats } from "../evolution/stats.ts";
-import { CannotArchiveHomeChatError, ProjectsSyncSchema, ThreadCloseSchema, ThreadOpenSchema, ThreadStopSchema, type ThreadManager } from "../worker/thread-manager.ts";
-import { buildOrcaBoardPayload, OrcaItemActionSchema, performOrcaItemAction } from "./board-routes.ts";
-import type { BrainEngine } from "./brain.ts";
-import type { HerdrLocalChannelAdapter, InboundHub } from "./channel.ts";
+import { SqliteRunStore } from "../worker/run-store.ts";
 import {
-  ChatCancelRequestSchema,
-  CorrectionRequestSchema,
-  EndpointFileSchema,
-  EventsQuerySchema,
-  IdempotencyConflictError,
-  ProposalActionRequestSchema,
-  SendChatRequestSchema,
-  WorkerKeepRequestSchema,
-  WsAuthFrameSchema,
-  WsClientMessageSchema,
-  type ChatEventRecord,
-  type ChatStore,
-  type CorrectionRequest,
-  type EndpointFile,
-  type ProposalActionRequest,
-  type WorkerActionHandler,
-  type WorkerKeepRequest,
+  CannotArchiveHomeChatError, ProjectsSyncSchema, ThreadBotMismatchError,
+  ThreadCloseSchema, ThreadOpenSchema, ThreadStopSchema, type ThreadManager,
+} from "../worker/thread-manager.ts";
+import { buildOrcaBoardPayload, OrcaItemActionSchema, performOrcaItemAction } from "./board-routes.ts";
+import type { BrainEngine, ProviderRegistry } from "./brain.ts";
+import type { HerdrLocalChannelAdapter, InboundHub } from "./channel.ts";
+import { registerModelRoutes, selectModelForServer, type ModelRoutesDeps } from "./routes/model-routes.ts";
+import { handleStrictWorkerKeep, registerOrcaRunRoutes } from "./routes/orca-runs.ts";
+import {
+  ChatCancelRequestSchema, CorrectionRequestSchema, EndpointFileSchema, EventsQuerySchema,
+  IdempotencyConflictError, ProposalActionRequestSchema, SendChatRequestSchema, WorkerKeepRequestSchema,
+  WsAuthFrameSchema, WsClientMessageSchema, type ChatEventRecord, type ChatStore, type CorrectionRequest,
+  type EndpointFile, type ProposalActionRequest, type WorkerActionHandler, type WorkerKeepRequest,
 } from "./contracts.ts";
 
-const SelectModelRequestSchema = ModelSelectionSchema.extend({ source_chat_id: ThreadStopSchema.shape.chat_id.optional() });
-
-class ModelConfigWriteError extends Error {}
+const EMPTY_STATS = Object.freeze({
+  totalRuns: 0, independentCompletionRate: 0, avgHumanInterventions: 0,
+  firstPassAcceptanceRate: 0, topBlockers: [], byCategory: [],
+});
+const EMPTY_SUMMARY = Object.freeze({
+  episodes_count: 0, active_skills_count: 0, pending_items: [], recent_episodes: [], recent_chats: [], stats: EMPTY_STATS,
+});
 
 interface WsConnData {
   authenticated: boolean;
@@ -42,13 +42,34 @@ interface WsConnData {
   authTimer: ReturnType<typeof setTimeout> | null;
 }
 
+export interface HttpRouteContext {
+  readonly request: Request;
+  readonly url: URL;
+  readonly principal: EndpointPrincipal;
+  readonly body: unknown;
+}
+
+export interface HttpRoute {
+  readonly method: string;
+  readonly path: string;
+  readonly auth?: EndpointAuthorization;
+  readonly handler: (context: HttpRouteContext) => Response | Promise<Response>;
+  readonly allowLegacyToken?: boolean;
+}
+
 export interface ChatServerOptions {
   readonly store: ChatStore;
   readonly hub: InboundHub;
   readonly localAdapter: HerdrLocalChannelAdapter;
-  readonly brain: BrainEngine;
+  readonly brain?: BrainEngine;
+  readonly runtimes?: BotRuntimeManager;
+  readonly runStore?: SqliteRunStore;
+  readonly deliverPendingAnswers?: () => Promise<number>;
+  readonly stopWorker?: (workId: string) => Promise<unknown>;
+  readonly botTokens?: ScopedBotTokens;
   readonly db?: Database;
   readonly botDir?: string;
+  readonly configDir?: string;
   readonly memoryDir?: string;
   readonly secrets?: readonly string[];
   readonly workerActions?: WorkerActionHandler;
@@ -95,7 +116,10 @@ export class ChatServer {
   private readonly store: ChatStore;
   private readonly hub: InboundHub;
   private readonly localAdapter: HerdrLocalChannelAdapter;
-  private readonly brain: BrainEngine;
+  private readonly brain?: BrainEngine;
+  private readonly runtimes?: BotRuntimeManager;
+  private readonly runStore?: SqliteRunStore;
+  private readonly botTokens?: ScopedBotTokens;
   private readonly db?: Database;
   private readonly botDir?: string;
   private readonly memoryDir?: string;
@@ -112,15 +136,23 @@ export class ChatServer {
   private server: Bun.Server<WsConnData> | null = null;
   private unsubscribeAdapter: (() => void) | null = null;
   private readonly wsClients = new Set<Bun.ServerWebSocket<WsConnData>>();
+  private readonly routes = new Map<string, Map<string, HttpRoute>>();
+  private readonly modelRoutes: ModelRoutesDeps;
 
   constructor(options: ChatServerOptions) {
+    if (!options.brain && !options.runtimes) {
+      throw new Error("ChatServer requires either brain or runtimes");
+    }
     this.store = options.store;
     this.hub = options.hub;
     this.localAdapter = options.localAdapter;
     this.brain = options.brain;
+    this.runtimes = options.runtimes;
+    this.runStore = options.runStore;
+    this.botTokens = options.botTokens;
     this.db = options.db;
     this.botDir = options.botDir;
-    this.memoryDir = options.memoryDir;
+    this.memoryDir = options.memoryDir ?? options.runtimes?.memoryDir;
     this.secrets = options.secrets;
     this.workerActions = options.workerActions;
     this.threads = options.threads;
@@ -130,6 +162,23 @@ export class ChatServer {
     this.token = options.token ?? randomBytes(32).toString("hex");
     this.generation = options.generation ?? 1;
     this.authTimeoutMs = options.authTimeoutMs ?? 5_000;
+    this.registerReadRoutes();
+    this.registerMutationRoutes();
+    this.registerThreadRoutes();
+    this.modelRoutes = {
+      store: this.store, localAdapter: this.localAdapter, db: this.db, botDir: this.botDir,
+      brain: this.brain, runtimes: this.runtimes, configDir: options.configDir,
+      subscribedChatIds: () => Array.from(this.wsClients).flatMap(({ data }) =>
+        data.authenticated && data.chatId !== undefined ? [data.chatId] : []),
+    };
+    registerModelRoutes(this, this.modelRoutes);
+    if (this.runStore) {
+      registerOrcaRunRoutes(this, {
+        store: this.runStore,
+        deliverPendingAnswers: options.deliverPendingAnswers,
+        stopWorker: options.stopWorker,
+      });
+    }
   }
 
   async start(): Promise<StartedServerInfo> {
@@ -195,17 +244,42 @@ export class ChatServer {
     }
   }
 
-  private isAuthorizedHttp(req: Request, bearerOnly: boolean): boolean {
+  registerRoute(route: HttpRoute): void {
+    const method = route.method.toUpperCase();
+    const methods = this.routes.get(route.path) ?? new Map<string, HttpRoute>();
+    if (methods.has(method)) throw new Error(`Route already registered: ${method} ${route.path}`);
+    methods.set(method, { ...route, method });
+    this.routes.set(route.path, methods);
+  }
+
+  private authenticateHttp(req: Request, allowLegacyToken: boolean): EndpointPrincipal | null {
     const auth = req.headers.get("authorization");
-    const token = auth && auth.toLowerCase().startsWith("bearer ")
-      ? auth.slice(7).trim()
-      : bearerOnly ? null : req.headers.get("x-bot-token")?.trim();
-    return constantTimeTokenMatch(this.token, token);
+    const bearer = auth && auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : null;
+    const token = bearer ?? (allowLegacyToken ? req.headers.get("x-bot-token")?.trim() ?? null : null);
+    if (!token) return null;
+    if (constantTimeTokenMatch(this.token, token)) return { kind: "human" };
+    if (bearer && this.botTokens) return this.botTokens.verify(bearer);
+    return null;
+  }
+
+  private brainForChat(chatId: string | undefined): BrainEngine {
+    if (this.runtimes) return chatId ? this.runtimes.forChat(chatId).brain : this.runtimes.get("main").brain;
+    return this.brain!;
+  }
+
+  private providersForChat(chatId: string | undefined): ProviderRegistry {
+    return this.brainForChat(chatId).providers;
+  }
+
+  private strictRunStore(): SqliteRunStore | undefined {
+    if (this.runStore) return this.runStore;
+    if (this.db && !this.workerActions) return new SqliteRunStore(this.db, { secrets: this.secrets });
+    return undefined;
   }
 
   private handleHttp(req: Request, server: Bun.Server<WsConnData>): Response | Promise<Response> | undefined {
     const url = new URL(req.url);
-    if (url.pathname === "/v1/ws") {
+    if (url.pathname === "/v1/ws" && req.method !== "POST") {
       if (server.upgrade(req, { data: { authenticated: false, lastSentSeq: 0, authTimer: null } })) {
         return undefined;
       }
@@ -215,228 +289,198 @@ export class ChatServer {
   }
 
   private async handleHttpRequest(req: Request, url: URL): Promise<Response> {
-    const { pathname } = url;
-    if (pathname === "/v1/health" && req.method === "GET") {
+    if (url.pathname === "/v1/health" && req.method === "GET") {
       return jsonResponse({ ok: true, pid: process.pid, generation: this.generation, channel: this.localAdapter.id });
     }
-    const threadMutation = pathname === "/v1/threads/open" || pathname === "/v1/threads/stop"
-      || pathname === "/v1/threads/close" || pathname === "/v1/projects/sync";
-    const bearerOnly = threadMutation || pathname === "/v1/models" || pathname === "/v1/models/select" || pathname === "/v1/chat/cancel";
-    if (!this.isAuthorizedHttp(req, bearerOnly)) {
-      return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+    const methods = this.routes.get(url.pathname);
+    const route = methods?.get(req.method);
+    // Preserve the legacy 401/404 behavior on paths without a matching method.
+    const allowLegacyToken = route ? route.allowLegacyToken ?? false
+      : !methods || [...methods.values()].some((candidate) => candidate.allowLegacyToken);
+    const principal = this.authenticateHttp(req, allowLegacyToken);
+    if (!principal) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+    if (url.pathname === "/v1/ws" && req.method === "POST") {
+      return jsonResponse({ ok: false, error: "websocket_upgrade_failed" }, 400);
     }
-    if (pathname === "/v1/stats" && req.method === "GET") {
-      const repoScope = url.searchParams.get("repo_scope") ?? url.searchParams.get("repo") ?? undefined;
-      const stats = this.db
-        ? computeEvolutionStats(this.db, { repoScope: repoScope || undefined })
-        : {
-            totalRuns: 0,
-            independentCompletionRate: 0,
-            avgHumanInterventions: 0,
-            firstPassAcceptanceRate: 0,
-            topBlockers: [],
-            byCategory: [],
-          };
-      return jsonResponse({ ok: true, stats }, 200);
+    if (!route) return jsonResponse({ ok: false, error: "not_found" }, 404);
+    if (!EndpointAuthorizationMatrix[route.auth ?? "human"][principal.kind]) {
+      return jsonResponse({ ok: false, error: "forbidden" }, 403);
     }
-    if (pathname === "/v1/summary" && req.method === "GET") {
-      const repoScope = url.searchParams.get("repo_scope") ?? url.searchParams.get("repo") ?? undefined;
-      const summary = this.db
-        ? buildBotSummary(this.db, { repoScope: repoScope || undefined })
-        : {
-            episodes_count: 0,
-            active_skills_count: 0,
-            pending_items: [],
-            recent_episodes: [],
-            recent_chats: [],
-            stats: {
-              totalRuns: 0,
-              independentCompletionRate: 0,
-              avgHumanInterventions: 0,
-              firstPassAcceptanceRate: 0,
-              topBlockers: [],
-              byCategory: [],
-            },
-          };
-      return jsonResponse({ ok: true, ...summary }, 200);
-    }
-    if (pathname === "/v1/orca/board" && req.method === "GET") {
-      const repoScope = url.searchParams.get("repo_scope") ?? url.searchParams.get("repo") ?? undefined;
-      const closedRaw = Number.parseInt(url.searchParams.get("closed_limit") ?? "5", 10);
-      const closedLimit = Number.isFinite(closedRaw) && closedRaw > 0 ? closedRaw : 5;
-      const payload = buildOrcaBoardPayload(
-        {
-          db: this.db, store: this.store, localAdapter: this.localAdapter,
-          botDir: this.botDir, memoryDir: this.memoryDir, secrets: this.secrets,
-        },
-        { repoScope: repoScope || undefined, closedLimit, modelConfig: this.brain.providers.catalog() },
-      );
-      return jsonResponse(payload, 200);
-    }
-    if (pathname === "/v1/models" && req.method === "GET") {
-      return jsonResponse({ ok: true, ...this.brain.providers.catalog() });
-    }
-    if (pathname === "/v1/chat/events" && req.method === "GET") {
-      const parsed = EventsQuerySchema.safeParse({
-        chat_id: url.searchParams.get("chat_id") ?? undefined,
-        after_seq: url.searchParams.get("after_seq") ?? 0,
-        limit: url.searchParams.get("limit") ?? 200,
-      });
-      if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_query", issues: parsed.error.issues }, 400);
-      const events = this.store.listEventsAfter(parsed.data.chat_id, parsed.data.after_seq, parsed.data.limit);
-      const last = events[events.length - 1];
-      return jsonResponse({ ok: true, events, last_seq: last ? last.seq : parsed.data.after_seq });
-    }
-
-    const body = await req.json().catch(() => null);
-    if (threadMutation && req.method === "POST") return this.handleThreadMutation(pathname, body);
-    if (pathname === "/v1/models/select" && req.method === "POST") {
-      const parsed = SelectModelRequestSchema.safeParse(body);
-      if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
-      const { provider, model, source_chat_id } = parsed.data;
-      try {
-        return jsonResponse({ ok: true, active: this.selectModel({ provider, model }, source_chat_id) });
-      } catch (error) {
-        return jsonResponse({ ok: false, error: error instanceof ModelConfigWriteError ? error.message : "model_sync_failed" }, 500);
-      }
-    }
-    if (pathname === "/v1/chat/cancel" && req.method === "POST") {
-      const parsed = ChatCancelRequestSchema.safeParse(body);
-      if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
-      const turnId = this.brain.cancelTurn(parsed.data.chat_id, parsed.data.turn_id);
-      return jsonResponse({ ok: true, cancelled: turnId !== null, turn_id: turnId });
-    }
-    if (pathname === "/v1/chat/send" && req.method === "POST") {
-      const parsed = SendChatRequestSchema.safeParse(body);
-      if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
-      if (this.threads?.isStopping?.(parsed.data.chat_id)) return jsonResponse({ ok: false, error: "thread_stopping" }, 409);
-      try {
-        const enqueued = this.brain.enqueueTurn(parsed.data);
-        return jsonResponse(
-          { ok: true, chat_id: enqueued.turn.chat_id, turn_id: enqueued.turn.turn_id, status: enqueued.turn.status, duplicate: enqueued.duplicate },
-          enqueued.duplicate ? 200 : 202,
-        );
-      } catch (err) {
-        if (err instanceof IdempotencyConflictError) {
-          return jsonResponse({ ok: false, error: "idempotency_conflict", message: err.message }, 409);
-        }
-        return jsonResponse({ ok: false, error: "internal_error", message: err instanceof Error ? err.message : String(err) }, 500);
-      }
-    }
-    if (pathname === "/v1/worker/keep" && req.method === "POST") {
-      const parsed = WorkerKeepRequestSchema.safeParse(body);
-      if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
-      const result = await this.performWorkerKeep(parsed.data);
-      return jsonResponse({ ok: true, ...result }, 200);
-    }
-    if (pathname === "/v1/corrections" && req.method === "POST") {
-      const parsed = CorrectionRequestSchema.safeParse(body);
-      if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
-      const correction = await this.performCorrection(parsed.data);
-      return jsonResponse({ ok: true, correction }, 201);
-    }
-    if (pathname === "/v1/proposals/action" && req.method === "POST") {
-      const parsed = ProposalActionRequestSchema.safeParse(body);
-      if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
-      const result = await this.performProposalAction(parsed.data);
-      return jsonResponse({ ok: true, result }, 200);
-    }
-    if (pathname === "/v1/orca/items/action" && req.method === "POST") {
-      const parsed = OrcaItemActionSchema.safeParse(body);
-      if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
-      const out = performOrcaItemAction(
-        {
-          db: this.db, store: this.store, localAdapter: this.localAdapter,
-          botDir: this.botDir, memoryDir: this.memoryDir, secrets: this.secrets,
-        },
-        parsed.data,
-      );
-      if (this.threads && out.notification) {
-        const { chatId, message } = out.notification;
-        void this.threads.notify(chatId, message).catch(() => undefined);
-      }
-      return jsonResponse(out.body, out.statusCode);
-    }
-    return jsonResponse({ ok: false, error: "not_found" }, 404);
+    const body = req.method === "POST" ? await req.json().catch(() => null) : undefined;
+    return route.handler({ request: req, url, principal, body });
   }
 
-  selectModel(selection: ModelSelection, sourceChatId?: string): ModelSelection {
+  private registerReadRoutes(): void {
+    this.registerRoute({ method: "GET", path: "/v1/stats", auth: "human", allowLegacyToken: true, handler: ({ url }) => this.handleStats(url) });
+    this.registerRoute({ method: "GET", path: "/v1/summary", auth: "human", allowLegacyToken: true, handler: ({ url }) => this.handleSummary(url) });
+    this.registerRoute({ method: "GET", path: "/v1/orca/board", auth: "human", allowLegacyToken: true, handler: ({ url }) => this.handleOrcaBoard(url) });
+    this.registerRoute({ method: "GET", path: "/v1/chat/events", auth: "human", allowLegacyToken: true, handler: ({ url }) => this.handleEvents(url) });
+  }
+
+  private registerMutationRoutes(): void {
+    this.registerRoute({ method: "POST", path: "/v1/chat/cancel", auth: "human", handler: ({ body }) => this.handleChatCancel(body) });
+    this.registerRoute({ method: "POST", path: "/v1/chat/send", auth: "human", allowLegacyToken: true, handler: ({ body }) => this.handleChatSend(body) });
+    this.registerRoute({ method: "POST", path: "/v1/worker/keep", auth: "human", allowLegacyToken: true, handler: ({ body }) => this.handleWorkerKeep(body) });
+    this.registerRoute({ method: "POST", path: "/v1/corrections", auth: "human", allowLegacyToken: true, handler: ({ body }) => this.handleCorrection(body) });
+    this.registerRoute({ method: "POST", path: "/v1/proposals/action", auth: "human", allowLegacyToken: true, handler: ({ body }) => this.handleProposalAction(body) });
+    this.registerRoute({ method: "POST", path: "/v1/orca/items/action", auth: "human", allowLegacyToken: true, handler: ({ body }) => this.handleOrcaItemAction(body) });
+  }
+
+  private registerThreadRoutes(): void {
+    this.registerRoute({ method: "POST", path: "/v1/threads/open", auth: "human",
+      handler: ({ body }) => this.handleThreadMutation(async (threads) => jsonResponse(await threads.openThread(ThreadOpenSchema.parse(body)))) });
+    this.registerRoute({ method: "POST", path: "/v1/threads/stop", auth: "human",
+      handler: ({ body }) => this.handleThreadMutation(async (threads) => jsonResponse(await threads.stopThread(ThreadStopSchema.parse(body)))) });
+    this.registerRoute({ method: "POST", path: "/v1/threads/close", auth: "human",
+      handler: ({ body }) => this.handleThreadMutation(async (threads) => {
+        if (!threads.closeThread) return jsonResponse({ ok: false, error: "threads_unavailable" }, 503);
+        return jsonResponse(await threads.closeThread(ThreadCloseSchema.parse(body)));
+      }) });
+    this.registerRoute({ method: "POST", path: "/v1/projects/sync", auth: "human",
+      handler: ({ body }) => this.handleThreadMutation((threads) => jsonResponse(threads.syncProjects(ProjectsSyncSchema.parse(body)))) });
+  }
+
+  private handleStats(url: URL): Response {
+    const repoScope = url.searchParams.get("repo_scope") ?? url.searchParams.get("repo") ?? undefined;
+    const stats = this.db ? computeEvolutionStats(this.db, { repoScope: repoScope || undefined }) : EMPTY_STATS;
+    return jsonResponse({ ok: true, stats }, 200);
+  }
+
+  private handleSummary(url: URL): Response {
+    const repoScope = url.searchParams.get("repo_scope") ?? url.searchParams.get("repo") ?? undefined;
+    const summary = this.db ? buildBotSummary(this.db, { repoScope: repoScope || undefined }) : EMPTY_SUMMARY;
+    return jsonResponse({ ok: true, ...summary }, 200);
+  }
+
+  private handleOrcaBoard(url: URL): Response {
+    const repoScope = url.searchParams.get("repo_scope") ?? url.searchParams.get("repo") ?? undefined;
+    const closedRaw = Number.parseInt(url.searchParams.get("closed_limit") ?? "5", 10);
+    const closedLimit = Number.isFinite(closedRaw) && closedRaw > 0 ? closedRaw : 5;
+    const payload = buildOrcaBoardPayload(
+      {
+        db: this.db, store: this.store, localAdapter: this.localAdapter,
+        botDir: this.botDir, memoryDir: this.memoryDir, secrets: this.secrets,
+      },
+      { repoScope: repoScope || undefined, closedLimit, modelConfig: this.providersForChat(undefined).catalog() },
+    );
+    return jsonResponse(payload, 200);
+  }
+
+  private handleEvents(url: URL): Response {
+    const parsed = EventsQuerySchema.safeParse({
+      chat_id: url.searchParams.get("chat_id") ?? undefined,
+      after_seq: url.searchParams.get("after_seq") ?? 0,
+      limit: url.searchParams.get("limit") ?? 200,
+    });
+    if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_query", issues: parsed.error.issues }, 400);
+    const events = this.store.listEventsAfter(parsed.data.chat_id, parsed.data.after_seq, parsed.data.limit);
+    const last = events[events.length - 1];
+    return jsonResponse({ ok: true, events, last_seq: last ? last.seq : parsed.data.after_seq });
+  }
+
+  private handleChatCancel(body: unknown): Response {
+    const parsed = ChatCancelRequestSchema.safeParse(body);
+    if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
+    const turnId = this.runtimes
+      ? this.runtimes.cancelTurn(parsed.data.chat_id, parsed.data.turn_id)
+      : this.brain!.cancelTurn(parsed.data.chat_id, parsed.data.turn_id);
+    return jsonResponse({ ok: true, cancelled: turnId !== null, turn_id: turnId });
+  }
+
+  private handleChatSend(body: unknown): Response {
+    const parsed = SendChatRequestSchema.safeParse(body);
+    if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
+    if (this.threads?.isStopping?.(parsed.data.chat_id)) return jsonResponse({ ok: false, error: "thread_stopping" }, 409);
     try {
-      if (this.botDir) writeModelSelection(this.botDir, selection);
-    } catch (error) {
-      throw new ModelConfigWriteError("model_config_write_failed", { cause: error });
-    }
-    const active = this.brain.providers.select(selection);
-    const { provider, model } = active;
-    const chatIds = new Set<string>();
-    for (const { data } of this.wsClients) {
-      if (data.authenticated && data.chatId !== undefined) chatIds.add(data.chatId);
-    }
-    const label = model ? provider + " · " + model : provider;
-    const payload = { text: "已切换引擎为 " + label, provider, model };
-    const appendNotices = () => {
-      if (this.db) {
-        if (provider !== "deterministic") {
-          this.db.run("UPDATE bot_thread_sessions SET provider = ?, model = ?, updated_at = ?", provider, model, Date.now());
-        }
-        for (const { chat_id } of this.db.query<{ chat_id: string }>(
-          "SELECT chat_id FROM bot_thread_sessions WHERE status = 'running'",
-        ).all()) chatIds.add(chat_id);
+      const enqueued = this.brainForChat(parsed.data.chat_id).enqueueTurn(parsed.data);
+      return jsonResponse(
+        { ok: true, chat_id: enqueued.turn.chat_id, turn_id: enqueued.turn.turn_id, status: enqueued.turn.status, duplicate: enqueued.duplicate },
+        enqueued.duplicate ? 200 : 202,
+      );
+    } catch (err) {
+      if (err instanceof IdempotencyConflictError) {
+        return jsonResponse({ ok: false, error: "idempotency_conflict", message: err.message }, 409);
       }
-      if (sourceChatId !== undefined) chatIds.delete(sourceChatId);
-      return [...chatIds].map((chat_id) => this.store.appendEvent({ chat_id, kind: "system_notice", payload }));
-    };
-    const events = this.db ? this.db.transaction(appendNotices).immediate() : appendNotices();
-    for (const event of events) {
-      void this.localAdapter.deliver({ channel: this.localAdapter.id, chat_id: event.chat_id, event }).catch(() => undefined);
+      if (err instanceof UnknownBotError) {
+        return jsonResponse({ ok: false, error: "bot_not_found", message: err.message }, 404);
+      }
+      return jsonResponse({ ok: false, error: "internal_error", message: err instanceof Error ? err.message : String(err) }, 500);
     }
-    return active;
   }
 
-  private async handleThreadMutation(pathname: string, body: unknown): Promise<Response> {
+  private async handleWorkerKeep(body: unknown): Promise<Response> {
+    const strict = this.strictRunStore();
+    if (strict) return handleStrictWorkerKeep(strict, body);
+    const parsed = WorkerKeepRequestSchema.safeParse(body);
+    if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
+    const result = await this.performWorkerKeep(parsed.data);
+    return jsonResponse({ ok: true, ...result }, 200);
+  }
+
+  private async handleCorrection(body: unknown): Promise<Response> {
+    const parsed = CorrectionRequestSchema.safeParse(body);
+    if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
+    const correction = await this.performCorrection(parsed.data);
+    return jsonResponse({ ok: true, correction }, 201);
+  }
+
+  private async handleProposalAction(body: unknown): Promise<Response> {
+    const parsed = ProposalActionRequestSchema.safeParse(body);
+    if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
+    const result = await this.performProposalAction(parsed.data);
+    return jsonResponse({ ok: true, result }, 200);
+  }
+
+  private handleOrcaItemAction(body: unknown): Response {
+    const parsed = OrcaItemActionSchema.safeParse(body);
+    if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
+    const out = performOrcaItemAction(
+      {
+        db: this.db, store: this.store, localAdapter: this.localAdapter,
+        botDir: this.botDir, memoryDir: this.memoryDir, secrets: this.secrets,
+      },
+      parsed.data,
+    );
+    if (this.threads && out.notification) {
+      const { chatId, message } = out.notification;
+      void this.threads.notify(chatId, message).catch(() => undefined);
+    }
+    return jsonResponse(out.body, out.statusCode);
+  }
+
+  selectModel(selection: ModelSelectionPatchInput, sourceChatId?: string, explicitBotId?: BotId): ModelSelection {
+    return selectModelForServer(this.modelRoutes, selection, sourceChatId, explicitBotId).active;
+  }
+
+  private async handleThreadMutation(
+    operation: (threads: NonNullable<ChatServerOptions["threads"]>) => Response | Promise<Response>,
+  ): Promise<Response> {
     if (!this.threads) return jsonResponse({ ok: false, error: "threads_unavailable" }, 503);
     try {
-      if (pathname === "/v1/threads/open") return jsonResponse(await this.threads.openThread(ThreadOpenSchema.parse(body)));
-      if (pathname === "/v1/threads/stop") return jsonResponse(await this.threads.stopThread(ThreadStopSchema.parse(body)));
-      if (pathname === "/v1/threads/close") {
-        if (!this.threads.closeThread) return jsonResponse({ ok: false, error: "threads_unavailable" }, 503);
-        return jsonResponse(await this.threads.closeThread(ThreadCloseSchema.parse(body)));
-      }
-      return jsonResponse(this.threads.syncProjects(ProjectsSyncSchema.parse(body)));
+      return await operation(this.threads);
     } catch (error) {
       if (error instanceof z.ZodError) return jsonResponse({ ok: false, error: "invalid_payload", issues: error.issues }, 400);
       if (error instanceof CannotArchiveHomeChatError) return jsonResponse({ ok: false, error: "cannot_archive_home_chat", message: error.message }, 400);
-      const message = error instanceof Error ? error.message : String(error);
-      return jsonResponse({ ok: false, error: "thread_operation_failed", message }, 500);
+      if (error instanceof ThreadBotMismatchError) return jsonResponse({ ok: false, error: "bot_mismatch", message: error.message }, 409);
+      return jsonResponse({ ok: false, error: "thread_operation_failed", message: error instanceof Error ? error.message : String(error) }, 500);
     }
   }
 
-  private async performWorkerKeep(input: WorkerKeepRequest) {
-    return this.workerActions
-      ? this.workerActions.markHumanKept(input)
-      : this.store.markWorkerHumanKept(input.terminal_id, input.work_id);
+  private performWorkerKeep(input: WorkerKeepRequest) {
+    return this.workerActions ? this.workerActions.markHumanKept(input) : this.store.markWorkerHumanKept(input.terminal_id, input.work_id);
   }
 
-  private async performCorrection(input: CorrectionRequest) {
-    return this.workerActions?.recordCorrection
-      ? this.workerActions.recordCorrection(input)
-      : this.store.saveCorrection(input);
+  private performCorrection(input: CorrectionRequest) {
+    return this.workerActions?.recordCorrection ? this.workerActions.recordCorrection(input) : this.store.saveCorrection(input);
   }
 
   private async performProposalAction(input: ProposalActionRequest) {
-    if (this.workerActions?.handleProposalAction) {
-      return this.workerActions.handleProposalAction(input);
-    }
+    if (this.workerActions?.handleProposalAction) return this.workerActions.handleProposalAction(input);
     if (this.db && this.memoryDir) {
-      const item = this.db
-        .query<{ payload_json: string }>("SELECT payload_json FROM bot_items WHERE item_id = ? AND kind = 'skill_proposal'")
-        .get(input.proposal_id);
+      const item = this.db.query<{ payload_json: string }>("SELECT payload_json FROM bot_items WHERE item_id = ? AND kind = 'skill_proposal'").get(input.proposal_id);
       if (item) {
-        const parsed = z.object({
-          skill_slug: z.string().min(1),
-          version: z.number().int().positive(),
-          repo_scope: z.string().min(1).default("*"),
-        }).safeParse(JSON.parse(item.payload_json));
+        const parsed = z.object({ skill_slug: z.string().min(1), version: z.number().int().positive(), repo_scope: z.string().min(1).default("*") })
+          .safeParse(JSON.parse(item.payload_json));
         if (input.action === "adopt" && parsed.success) {
           adoptCandidate(
             { db: this.db, memoryDir: this.memoryDir, secrets: this.secrets },
@@ -495,7 +539,13 @@ export class ChatServer {
   private subscribeWs(ws: Bun.ServerWebSocket<WsConnData>, type: "auth_ok" | "subscribed", chatId: string | undefined, afterSeq: number): void {
     ws.data.chatId = chatId;
     ws.data.lastSentSeq = afterSeq;
-    ws.send(JSON.stringify({ type, chat_id: chatId ?? null, after_seq: afterSeq, active_model: this.brain.providers.catalog().active }));
+    let activeModel: ModelSelection;
+    try {
+      activeModel = this.providersForChat(chatId).catalog().active;
+    } catch {
+      activeModel = this.providersForChat(undefined).catalog().active;
+    }
+    ws.send(JSON.stringify({ type, chat_id: chatId ?? null, after_seq: afterSeq, active_model: activeModel }));
     const batchSize = 500;
     let cursor = afterSeq;
     for (;;) {
@@ -549,7 +599,9 @@ export class ChatServer {
         const chatId = msg.data.chat_id
           ?? (msg.data.turn_id ? this.store.getTurn(msg.data.turn_id)?.chat_id : undefined)
           ?? ws.data.chatId ?? "default";
-        const turnId = this.brain.cancelTurn(chatId, msg.data.turn_id);
+        const turnId = this.runtimes
+          ? this.runtimes.cancelTurn(chatId, msg.data.turn_id)
+          : this.brain!.cancelTurn(chatId, msg.data.turn_id);
         ws.send(JSON.stringify({ type: "chat_cancel_ok", chat_id: chatId, turn_id: turnId, cancelled: turnId !== null }));
         break;
       }
@@ -561,7 +613,7 @@ export class ChatServer {
           break;
         }
         try {
-          const enqueued = this.brain.enqueueTurn({
+          const enqueued = this.brainForChat(chatId).enqueueTurn({
             ...input,
             chat_id: chatId,
             channel: this.localAdapter.id,
@@ -575,13 +627,31 @@ export class ChatServer {
         } catch (err) {
           ws.send(JSON.stringify({
             type: "error",
-            code: err instanceof IdempotencyConflictError ? "idempotency_conflict" : "send_failed",
+            code: err instanceof IdempotencyConflictError ? "idempotency_conflict"
+              : err instanceof UnknownBotError ? "bot_not_found" : "send_failed",
             message: err instanceof Error ? err.message : String(err),
           }));
         }
         break;
       }
       case "worker_keep": {
+        const strict = this.strictRunStore();
+        if (strict) {
+          const outcome = strict.keepWorker({ terminalId: msg.data.terminal_id, workId: msg.data.work_id });
+          if (!outcome.ok) {
+            ws.send(JSON.stringify({ type: "error", code: "keep_failed", reason: outcome.detail }));
+            break;
+          }
+          ws.send(JSON.stringify({
+            type: "worker_keep_ok",
+            terminal_id: outcome.terminalId,
+            work_id: outcome.workId,
+            human_kept: outcome.humanKept,
+            updated: 1,
+            dispatch_status: outcome.dispatch?.status ?? null,
+          }));
+          break;
+        }
         const result = await this.performWorkerKeep(msg.data);
         ws.send(JSON.stringify({ type: "worker_keep_ok", ...result }));
         break;

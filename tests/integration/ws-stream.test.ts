@@ -172,7 +172,7 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
   });
 
   it("streams user_msg, delta chunks, and turn_done in strict ascending seq order after auth", async () => {
-    const { server } = createHarness();
+    const { server, modelProvider } = createHarness();
     const info = await server.start();
     const client = await connectWs(`ws://127.0.0.1:${info.port}/v1/ws`);
     client.sendJson({ type: "auth", token: info.token, chat_id: "chat-stream", after_seq: 0 });
@@ -181,7 +181,8 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
     const sendRes = await fetch(`http://127.0.0.1:${info.port}/v1/chat/send`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${info.token}` },
-      body: JSON.stringify({ chat_id: "chat-stream", client_msg_id: "msg-1", text: "ping brain", provider: "deterministic", model: "http-model" }),
+      body: JSON.stringify({ chat_id: "chat-stream", client_msg_id: "msg-1", text: "ping brain",
+        provider: "deterministic", model: "http-model", effort: "medium" }),
     });
     expect(sendRes.status).toBe(202);
     await client.waitFor((m) => m.type === "event" && m.kind === "turn_done");
@@ -190,7 +191,10 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
     expect(events[0]?.kind).toBe("user_msg");
     expect(events[0]?.payload).toEqual({
       client_msg_id: "msg-1", text: "ping brain", context_refs: [], requested_provider: "deterministic", requested_model: "http-model",
+      requested_effort: "medium",
     });
+    expect(modelProvider.capturedRequests[0]?.model).toBe("http-model");
+    expect(modelProvider.capturedRequests[0]?.effort).toBe("medium");
     expect(events[1]?.payload).toEqual({ status: "running", phase: "recalling", provider: "deterministic", model: "http-model" });
     expect(events.filter((e) => e.kind === "delta").length).toBeGreaterThanOrEqual(2);
     expect(events[events.length - 1]?.kind).toBe("turn_done");
@@ -394,16 +398,19 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
       client.sendJson({ type: "auth", token, chat_id: ids[index] });
     }
     await Promise.all(clients.map((client) => client.waitFor((m) => m.type === "auth_ok")));
-    const active = { provider: "gateway", model: "saved" };
+    const active = { provider: "gateway", model: "saved", effort: "medium" };
     const saved = await fetch("http://127.0.0.1:" + port + "/v1/models/select", {
       method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
       body: JSON.stringify({ ...active, source_chat_id: "source" }),
     });
     expect(saved.status).toBe(200);
-    expect(await saved.json()).toEqual({ ok: true, active });
+    expect(await saved.json()).toEqual({
+      ok: true, bot_id: "main", active,
+      effective_effort: { requested: "medium", applied: "medium", supported: true, note: null },
+    });
     const [first, second, other] = await Promise.all([primary!, duplicate!, wsOnly!].map((client) =>
       client.waitFor((m) => m.kind === "system_notice")));
-    const payload = { text: "已切换引擎为 gateway · saved", ...active };
+    const payload = { text: "已切换引擎为 gateway · saved · medium", ...active };
     expect(first?.payload).toEqual(payload);
     expect(second).toEqual(first!);
     expect(other?.payload).toEqual(payload);
@@ -412,7 +419,9 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
       expect(store.listEventsAfter(chatId, 0).map((event) => event.payload)).toEqual([payload]);
     }
     expect(store.listEventsAfter("source", 0)).toEqual([]);
-    expect(Bun.TOML.parse(readFileSync(join(tempDir, "bot.toml"), "utf8"))).toEqual({ model: active });
+    expect(Bun.TOML.parse(readFileSync(join(tempDir, "bot.toml"), "utf8"))).toEqual({
+      model: { ...active, by_agent: { auto: "", gateway: "saved" } },
+    });
 
     const reconnected = await connectWs(wsUrl);
     cleanups.push(() => reconnected.close());
@@ -452,7 +461,7 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
     await client.waitFor((m) => m.type === "auth_ok");
     client.sendJson({ type: "subscribe", chat_id: chatId, after_seq: afterSeq });
     expect(await client.waitFor((m) => m.type === "subscribed")).toEqual({
-      type: "subscribed", chat_id: chatId, after_seq: afterSeq, active_model: { provider: "deterministic", model: "" },
+      type: "subscribed", chat_id: chatId, after_seq: afterSeq, active_model: { provider: "deterministic", model: "", effort: "" },
     });
     await client.waitFor((m) => m.type === "event" && m.turn_id === "t-big" && m.kind === "turn_done");
 
@@ -477,17 +486,20 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
     const client = await connectWs(`ws://127.0.0.1:${info.port}/v1/ws`);
     client.sendJson({ type: "auth", token: info.token, chat_id: "previous-chat" });
     await client.waitFor((m) => m.type === "auth_ok");
-    client.sendJson({ type: "chat_send", chat_id: "other-chat", client_msg_id: "other", text: "new chat", provider: "deterministic", model: "ws-model" });
+    client.sendJson({ type: "chat_send", chat_id: "other-chat", client_msg_id: "other", text: "new chat",
+      provider: "deterministic", model: "ws-model", effort: "xhigh" });
     const ack = await client.waitFor((m) => m.type === "ack");
     expect(ack.duplicate).toBe(false);
     const echo = await client.waitFor((m) => m.kind === "user_msg" && m.turn_id === ack.turn_id);
     expect(echo.chat_id).toBe("other-chat");
     expect(echo.payload).toEqual({
       client_msg_id: "other", text: "new chat", context_refs: [], requested_provider: "deterministic", requested_model: "ws-model",
+      requested_effort: "xhigh",
     });
     const done = await client.waitFor((m) => m.kind === "turn_done" && m.turn_id === ack.turn_id);
     expect((done.payload as Record<string, unknown>).status).toBe("succeeded");
     expect(modelProvider.capturedRequests[0]?.model).toBe("ws-model");
+    expect(modelProvider.capturedRequests[0]?.effort).toBe("xhigh");
     client.close();
   });
 

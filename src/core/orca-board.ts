@@ -5,6 +5,8 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ChatRecord, ChatTurnRecord } from "../chat/contracts.ts";
 import type { SkillRegistryRow } from "../evolution/proposer.ts";
 import { computeEvolutionStats } from "../evolution/stats.ts";
+import type { RunStatus } from "../worker/run-contracts.ts";
+import { SqliteRunStore, type RunSnapshotView } from "../worker/run-store.ts";
 import type { BotConfig } from "./config.ts";
 import type { EpisodeRow } from "./db.ts";
 import { redactText, type JsonValue } from "./redact.ts";
@@ -233,7 +235,7 @@ type ThreadRow = Pick<ChatRecord, "chat_id" | "channel" | "updated_at" | "scope_
 function readThreads(db: Database, secrets: readonly string[]) {
   return db.query<ThreadRow>(
     "SELECT c.chat_id, c.channel, c.updated_at, c.scope_repo, t.reply_md, t.user_text, t.status "
-      + "FROM chats c LEFT JOIN chat_turns t ON t.rowid = (SELECT rowid FROM chat_turns WHERE chat_id = c.chat_id ORDER BY rowid DESC LIMIT 1) "
+      + "FROM chats c LEFT JOIN chat_turns t ON t.rowid = (SELECT rowid FROM chat_turns WHERE chat_id = c.chat_id AND turn_kind = 'user' ORDER BY rowid DESC LIMIT 1) "
       + "WHERE c.archived_at IS NULL ORDER BY c.updated_at DESC, c.chat_id",
   ).all().map((row) => Object.freeze({
     chatId: row.chat_id, channel: row.channel, repoSlug: row.scope_repo, updatedAt: row.updated_at, lastTurnStatus: row.status,
@@ -334,4 +336,24 @@ export function buildOrcaBoardSnapshot(db: Database, config: BotConfig, options:
       skillsAndStats, transparentFiles: readTransparentFiles(db, config, selected),
     });
   })();
+}
+
+export function readRuns(
+  db: Database,
+  botId = "main",
+  options: Readonly<{
+    readonly status?: RunStatus;
+    readonly openOnly?: boolean;
+    readonly limit?: number;
+    readonly secrets?: readonly string[];
+  }> = {},
+): readonly RunSnapshotView[] {
+  const hasRuns = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_runs'").get();
+  if (!hasRuns) return Object.freeze([]);
+  return new SqliteRunStore(db, { secrets: options.secrets }).readRunSnapshots({
+    botId,
+    status: options.status,
+    openOnly: options.openOnly,
+    limit: options.limit,
+  });
 }

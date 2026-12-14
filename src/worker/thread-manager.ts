@@ -5,13 +5,15 @@ import { fileURLToPath } from "node:url";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import type { ChatStore } from "../chat/contracts.ts";
+import { BotIdSchema } from "../core/bot-registry.ts";
 import { ensurePrivateDirectory, ModelNameSchema } from "../core/config.ts";
 import { HcCommandError, type HcClient, type HcCoreSession, type HcTerminal } from "../core/hc-client.ts";
+import { ModelEffortSchema, type ModelEffort } from "../core/model-effort.ts";
 import { redactText } from "../core/redact.ts";
 
 const threadId = z.string().min(1).max(512).regex(/^[^\x00-\x1f\x7f]+$/u);
-const botId = z.string().regex(/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,127}$/u);
-const providerSchema = z.enum(["auto", "gateway", "claude", "claude-carbon", "codex", "agy"]);
+const botId = BotIdSchema;
+const providerSchema = z.enum(["auto", "gateway", "claude", "claude-carbon", "codex", "agy", "gemini"]);
 const modelName = ModelNameSchema.regex(/^(?!-)[^\x00-\x1f\x7f]*$/u);
 export const ThreadStopSchema = z.object({ chat_id: threadId });
 export const ThreadCloseSchema = ThreadStopSchema.extend({
@@ -21,6 +23,7 @@ export const ThreadOpenSchema = ThreadStopSchema.extend({
   bot_id: botId.optional(),
   provider: providerSchema.optional(),
   model: modelName.optional(),
+  effort: ModelEffortSchema.optional(),
   title: z.string().max(512).optional(),
   scope_repo: z.string().max(512).optional(),
   resume: z.boolean().default(true),
@@ -35,11 +38,12 @@ export const ProjectsSyncSchema = z.object({ projects: z.array(z.object({
 type Provider = z.infer<typeof providerSchema>;
 type ArchiveMode = Exclude<z.output<typeof ThreadCloseSchema>["archive"], boolean>;
 type ThreadStatus = "starting" | "running" | "stopped" | "failed";
-interface ThreadSession {
+type ThreadModel = Readonly<{ provider: Provider; model: string; effort: ModelEffort }>;
+type ThreadModelChange = Pick<ThreadModel, "provider" | "model"> & Partial<Pick<ThreadModel, "effort">>;
+
+interface ThreadSession extends ThreadModel {
   readonly chat_id: string;
   readonly bot_id: string;
-  readonly provider: Provider;
-  readonly model: string;
   readonly native_session_id: string;
   readonly terminal_id: string | null;
   readonly terminal_name: string | null;
@@ -52,12 +56,12 @@ interface ThreadSession {
 export interface ThreadManagerOptions {
   readonly botDir: string;
   readonly stateDir: string;
-  readonly defaultModel: () => { readonly provider: string; readonly model: string };
+  readonly defaultModel: (chatId: string, botId: string) => { readonly provider: string; readonly model: string; readonly effort?: ModelEffort };
   readonly secrets?: readonly string[];
-  readonly onSelectModel?: (selection: { readonly provider: Provider; readonly model: string }, chatId: string) => void;
-  readonly publishNotice?: (chatId: string, message: string, meta?: { readonly provider: string; readonly model: string }) => void;
-  readonly onOpenSession?: (info: { readonly chatId: string; readonly provider: Provider; readonly model: string; readonly reset: boolean }) => void;
-  readonly onBeforeStopSession?: (chatId: string) => Promise<void> | void;
+  readonly onSelectModel?: (selection: ThreadModelChange, chatId: string) => void;
+  readonly publishNotice?: (chatId: string, message: string, meta?: ThreadModelChange) => void;
+  readonly onOpenSession?: (info: ThreadModelChange & { readonly chatId: string; readonly reset: boolean }) => void;
+  readonly onBeforeStopSession?: (chatId: string, options?: Readonly<{ readonly turnKind: "user" }>) => Promise<void> | void;
   readonly onStopSession?: (chatId: string) => void;
 }
 
@@ -69,6 +73,19 @@ export class CannotArchiveHomeChatError extends Error {
   constructor() {
     super("Home Chat cannot be archived");
     this.name = "CannotArchiveHomeChatError";
+  }
+}
+
+export class ThreadBotMismatchError extends Error {
+  readonly chatId: string;
+  readonly expectedBotId: string;
+  readonly requestedBotId: string;
+  constructor(chatId: string, expectedBotId: string, requestedBotId: string) {
+    super(`Chat ${chatId} belongs to bot ${expectedBotId}, cannot open as ${requestedBotId}`);
+    this.name = "ThreadBotMismatchError";
+    this.chatId = chatId;
+    this.expectedBotId = expectedBotId;
+    this.requestedBotId = requestedBotId;
   }
 }
 
@@ -124,19 +141,36 @@ export class ThreadManager {
     return this.serial(request.chat_id, () => this.open(request));
   }
 
-  private defaultSelection(): { provider: Provider; model: string } {
-    const { provider, model } = this.options.defaultModel();
+  private defaultSelection(chatId: string, botId: string): ThreadModel {
+    const { provider, model, effort = "" } = this.options.defaultModel(chatId, botId);
     const configured = providerSchema.safeParse(provider);
-    return configured.success ? { provider: configured.data, model } : { provider: "auto", model: "" };
+    return configured.success ? { provider: configured.data, model, effort } : { provider: "auto", model: "", effort };
+  }
+
+  private resolveVerifiedBot(chatId: string, requestedBotId: string | undefined, previous: ThreadSession | null): string {
+    const existingChat = this.db.query<{ bot_id: string }>("SELECT bot_id FROM chats WHERE chat_id = ?").get(chatId);
+    if (existingChat) {
+      if (previous && previous.bot_id !== existingChat.bot_id) {
+        throw new ThreadBotMismatchError(chatId, existingChat.bot_id, previous.bot_id);
+      }
+      if (requestedBotId !== undefined && requestedBotId !== existingChat.bot_id) {
+        throw new ThreadBotMismatchError(chatId, existingChat.bot_id, requestedBotId);
+      }
+      return existingChat.bot_id;
+    }
+    if (previous && requestedBotId !== undefined && requestedBotId !== previous.bot_id) {
+      throw new ThreadBotMismatchError(chatId, previous.bot_id, requestedBotId);
+    }
+    return requestedBotId ?? previous?.bot_id ?? "main";
   }
 
   private async open(request: z.output<typeof ThreadOpenSchema>) {
     const chatId = request.chat_id;
     const previous = this.session(chatId);
-    const bot = request.bot_id ?? previous?.bot_id ?? "main";
+    const bot = this.resolveVerifiedBot(chatId, request.bot_id, previous);
     const resume = request.resume && previous?.bot_id === bot;
     const starting: ThreadSession = {
-      chat_id: chatId, bot_id: bot, ...this.defaultSelection(),
+      chat_id: chatId, bot_id: bot, ...this.defaultSelection(chatId, bot),
       native_session_id: (resume && previous.native_session_id) || randomUUID(),
       terminal_id: null, terminal_name: "bot-" + randomUUID().replaceAll("-", "").slice(0, 28),
       instance_id: null, host_id: null, core_session_id: null, status: "starting",
@@ -146,7 +180,8 @@ export class ThreadManager {
     let reused = false;
     try {
       this.db.transaction(() => {
-        this.store.ensureChat({ chat_id: chatId, scope_repo: request.scope_repo });
+        const ensured = this.store.ensureChat({ chat_id: chatId, bot_id: bot, scope_repo: request.scope_repo });
+        if (ensured.bot_id !== bot) throw new ThreadBotMismatchError(chatId, ensured.bot_id, bot);
         this.db.run("UPDATE chats SET archived_at = NULL WHERE chat_id = ? AND archived_at IS NOT NULL", chatId);
         const title = request.title?.replace(/[\s\x00-\x1f\x7f-\x9f]+/gu, " ").trim();
         if (title) this.db.run("UPDATE chats SET title = ? WHERE chat_id = ?", redactText(title, this.secrets), chatId);
@@ -161,7 +196,7 @@ export class ThreadManager {
         current = starting;
         if (!request.resume) this.store.rotateFrozenMemoryEpoch?.(chatId);
         const core = await this.hc.coreSession();
-        current = { ...current, ...this.defaultSelection(), host_id: core.hostId, core_session_id: core.coreSessionId };
+        current = { ...current, ...this.defaultSelection(chatId, bot), host_id: core.hostId, core_session_id: core.coreSessionId };
         this.save(current);
         const terminal = await this.hc.runTerminal([
           "--bg", "--outlive-parent", "--no-parent", "--no-notify", "--name", current.terminal_name!, "--cwd", directory,
@@ -175,33 +210,36 @@ export class ThreadManager {
       }
     } catch (error) {
       const message = this.errorMessage(error);
-      this.save({ ...current, ...this.defaultSelection(), status: "failed" }, message);
+      this.save({ ...current, ...this.defaultSelection(chatId, bot), status: "failed" }, message);
       throw new Error(message, { cause: error });
     }
 
     // Core calls can yield while another terminal saves a new global selection.
-    const defaults = this.defaultSelection();
+    const defaults = this.defaultSelection(chatId, bot);
     const saved = this.session(chatId);
     const provider = request.provider ?? defaults.provider;
     const model = request.model ?? (provider === defaults.provider ? defaults.model : "");
-    const selection = { provider, model };
-    const changed = saved?.provider !== provider || saved.model !== model;
-    const explicit = request.provider !== undefined || request.model !== undefined;
+    const effort = request.effort ?? defaults.effort;
+    const selection = { provider, model, ...(effort || request.effort !== undefined ? { effort } : {}) };
+    const modelChanged = saved?.provider !== provider || saved.model !== model;
+    const explicit = request.provider !== undefined || request.model !== undefined || request.effort !== undefined;
     if (explicit) {
       try {
         this.options.onSelectModel?.(selection, chatId);
       } catch (error) {
-        this.save({ ...current, ...this.defaultSelection() });
+        this.save({ ...current, ...this.defaultSelection(chatId, bot) });
         throw new Error(this.errorMessage(error), { cause: error });
       }
     }
-    const running = { ...current, ...selection };
+    const running = { ...current, provider, model, effort };
     this.save(running);
-    if ((reused && changed) || (explicit && (defaults.provider !== provider || defaults.model !== model))) {
+    if ((reused && modelChanged) || (explicit && (defaults.provider !== provider || defaults.model !== model))) {
       const notice = this.cleanNotice("已切换引擎为 " + provider + (model ? " · " + model : ""));
       this.options.publishNotice?.(chatId, notice, selection);
     }
-    if (!reused || changed) this.options.onOpenSession?.({ chatId, provider, model, reset: !request.resume });
+    if (!reused || modelChanged || saved?.effort !== effort) {
+      this.options.onOpenSession?.({ chatId, ...selection, reset: !request.resume });
+    }
     return this.openResult(running, reused);
   }
 
@@ -227,10 +265,31 @@ export class ThreadManager {
     return this.stopping.has(chatId);
   }
 
+  private interruptUserTurnsInTx(chatId: string, now: number): void {
+    const turns = this.db.query<{ turn_id: string }>(
+      "UPDATE chat_turns SET status = 'interrupted', completed_at = ? "
+        + "WHERE chat_id = ? AND turn_kind = 'user' AND status IN ('queued', 'running', 'needs_you') RETURNING turn_id",
+    ).all(now, chatId);
+    for (const { turn_id } of turns) {
+      this.db.run(
+        "INSERT INTO chat_events(chat_id, turn_id, kind, payload_json, created_at) VALUES (?, ?, 'turn_done', ?, ?)",
+        chatId, turn_id, JSON.stringify({ status: "interrupted", turn_kind: "user" }), now,
+      );
+    }
+  }
+
   private async stop(chatId: string, archive: ArchiveMode): Promise<boolean> {
     this.stopping.add(chatId);
     try {
-      await this.options.onBeforeStopSession?.(chatId);
+      const hasActiveUserTurn = Boolean(this.db.query(
+        "SELECT 1 FROM chat_turns WHERE chat_id = ? AND turn_kind = 'user' AND status IN ('queued', 'running', 'needs_you') LIMIT 1",
+      ).get(chatId));
+      const hasActiveInternalTurn = Boolean(this.db.query(
+        "SELECT 1 FROM chat_turns WHERE chat_id = ? AND turn_kind <> 'user' AND status IN ('queued', 'running', 'needs_you') LIMIT 1",
+      ).get(chatId));
+      if (!hasActiveInternalTurn || hasActiveUserTurn) {
+        await this.options.onBeforeStopSession?.(chatId, { turnKind: "user" });
+      }
       const row = this.session(chatId);
       if (row) {
         const terminal = await this.findTerminal(row);
@@ -239,12 +298,14 @@ export class ThreadManager {
       this.options.onStopSession?.(chatId);
 
       return this.db.transaction(() => {
+        const now = Date.now();
+        this.interruptUserTurnsInTx(chatId, now);
         const current = this.session(chatId);
         if (current) this.save({ ...current, status: "stopped", terminal_id: null, terminal_name: null, instance_id: null });
 
         const shouldArchive = archive === "always" || (archive === "if_empty" && !isHomeChatId(chatId)
-          && !this.db.query("SELECT 1 FROM chat_turns WHERE chat_id = ? LIMIT 1").get(chatId));
-        if (shouldArchive) this.db.run("UPDATE chats SET archived_at = COALESCE(archived_at, ?) WHERE chat_id = ?", Date.now(), chatId);
+          && !this.db.query("SELECT 1 FROM chat_turns WHERE chat_id = ? AND turn_kind = 'user' LIMIT 1").get(chatId));
+        if (shouldArchive) this.db.run("UPDATE chats SET archived_at = COALESCE(archived_at, ?) WHERE chat_id = ?", now, chatId);
         return shouldArchive;
       }).immediate();
     } catch (error) {
@@ -300,15 +361,21 @@ export class ThreadManager {
   }
 
   private prepareBot(bot: string): string {
+    const validBot = botId.parse(bot);
     const root = dirname(this.options.botDir);
     ensurePrivateDirectory(root);
-    const directory = join(root, botId.parse(bot));
+    const directory = join(root, validBot);
     ensurePrivateDirectory(directory);
     writeAtomic(join(directory, "CLAUDE.md"), instructions);
     writeAtomic(join(directory, "AGENTS.md"), instructions);
     writeAtomic(join(directory, ".mcp.json"), JSON.stringify({ mcpServers: { "herdr-bot": {
       command: process.execPath, args: [cliPath, "mcp"],
-      env: { HERDR_BOT_CONFIG_DIR: dirname(root), HERDR_BOT_STATE_DIR: this.options.stateDir },
+      env: {
+        HERDR_BOT_ID: validBot,
+        HERDR_BOT_DIR: directory,
+        HERDR_BOT_CONFIG_DIR: dirname(root),
+        HERDR_BOT_STATE_DIR: this.options.stateDir,
+      },
     } } }, null, 2) + "\n");
     const projects = join(directory, "projects.md");
     const index = lstatSync(projects, { throwIfNoEntry: false });
@@ -365,20 +432,20 @@ export class ThreadManager {
 
   private save(row: ThreadSession, error: string | null = null): void {
     const now = Date.now();
-    this.db.run("INSERT INTO bot_thread_sessions(chat_id, bot_id, provider, model, native_session_id, "
+    this.db.run("INSERT INTO bot_thread_sessions(chat_id, bot_id, provider, model, effort, native_session_id, "
       + "terminal_id, terminal_name, instance_id, host_id, core_session_id, status, last_error, created_at, updated_at) "
-      + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+      + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
       + "ON CONFLICT(chat_id) DO UPDATE SET bot_id=excluded.bot_id, provider=excluded.provider, model=excluded.model, "
-      + "native_session_id=excluded.native_session_id, terminal_id=excluded.terminal_id, terminal_name=excluded.terminal_name, "
+      + "effort=excluded.effort, native_session_id=excluded.native_session_id, terminal_id=excluded.terminal_id, terminal_name=excluded.terminal_name, "
       + "instance_id=excluded.instance_id, host_id=excluded.host_id, core_session_id=excluded.core_session_id, "
       + "status=excluded.status, last_error=excluded.last_error, updated_at=excluded.updated_at",
-    row.chat_id, row.bot_id, row.provider, row.model, row.native_session_id, row.terminal_id, row.terminal_name,
+    row.chat_id, row.bot_id, row.provider, row.model, row.effort, row.native_session_id, row.terminal_id, row.terminal_name,
     row.instance_id, row.host_id, row.core_session_id, row.status, error, now, now);
   }
 
   private openResult(row: ThreadSession, reused: boolean) {
-    const { chat_id, bot_id, provider, model, terminal_id, terminal_name, native_session_id } = row;
-    return { ok: true, chat_id, bot_id, provider, model, terminal_id, terminal_name,
+    const { chat_id, bot_id, provider, model, effort, terminal_id, terminal_name, native_session_id } = row;
+    return { ok: true, chat_id, bot_id, provider, model, effort, terminal_id, terminal_name,
       session_id: native_session_id, status: "running", reused };
   }
 

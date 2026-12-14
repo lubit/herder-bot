@@ -3,13 +3,44 @@ import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { z } from "zod";
+import type { BotContext } from "../core/bot-context.ts";
+import { BotIdSchema } from "../core/bot-registry.ts";
 import { ChatLedger } from "../core/db.ts";
 import { redactText } from "../core/redact.ts";
 import type { WorkerDispatcher } from "./dispatcher.ts";
 import { workerAgent } from "./instance-guard.ts";
+import {
+  RunCancelRequestSchema,
+  RunDispatchRequestSchema,
+  RunStatusQuerySchema,
+} from "./run-contracts.ts";
+import { SqliteRunStore } from "./run-store.ts";
 
 const id = z.string().min(1).max(512).regex(/^[^\x00-\x1f\x7f]+$/u);
 const title = z.string().trim().min(1).max(256);
+
+export class OrchestrationForbiddenError extends Error {
+  constructor(message = "Orchestration tools are disabled during a run_summary turn") {
+    super(message);
+    this.name = "OrchestrationForbiddenError";
+  }
+}
+
+export function assertCanOrchestrate(
+  db: Database,
+  chatId: string,
+  origin?: Pick<BotContext, "turnKind">,
+): void {
+  if (origin?.turnKind === "run_summary") {
+    throw new OrchestrationForbiddenError();
+  }
+  const running = db.query<{ turn_id: string; turn_kind: string }>(
+    "SELECT turn_id, turn_kind FROM chat_turns WHERE chat_id = ? AND status = 'running' LIMIT 1",
+  ).get(chatId);
+  if (running?.turn_kind === "run_summary") {
+    throw new OrchestrationForbiddenError();
+  }
+}
 
 export const BoardUpsertSchema = z.object({
   item_id: id.optional(),
@@ -39,8 +70,16 @@ export const WorkerStatusSchema = z.object({
 export const WorkerStopSchema = z.object({ work_id: id });
 
 export class ControlPlane {
-  constructor(private readonly db: Database, private readonly dispatcher?: Pick<WorkerDispatcher, "dispatch" | "control">,
-    private readonly secrets: readonly string[] = []) {}
+  private readonly runStore: SqliteRunStore;
+
+  constructor(
+    private readonly db: Database,
+    private readonly dispatcher?: Pick<WorkerDispatcher, "dispatch" | "control">,
+    private readonly secrets: readonly string[] = [],
+    runStore?: SqliteRunStore,
+  ) {
+    this.runStore = runStore ?? new SqliteRunStore(db, { secrets });
+  }
 
   upsertItem(input: unknown) {
     const item = BoardUpsertSchema.parse(input);
@@ -65,18 +104,144 @@ export class ControlPlane {
     }).immediate();
   }
 
-  async dispatchWorker(input: unknown) {
-    const task = WorkerDispatchSchema.parse(input);
+  async dispatchWorker(input: unknown, origin?: BotContext) {
+    const raw = input !== null && typeof input === "object" && !Array.isArray(input)
+      ? { ...(input as Record<string, unknown>), ...(origin ? { chat_id: origin.chatId } : {}) }
+      : input;
+    const task = WorkerDispatchSchema.parse(raw);
+    assertCanOrchestrate(this.db, task.chat_id, origin);
     if (!statSync(task.repo_path, { throwIfNoEntry: false })?.isDirectory()) {
       throw new Error("repo_path must identify an existing directory");
     }
     const dispatcher = this.requireDispatcher();
-    this.db.transaction(() => this.ensureChat(task.chat_id)).immediate();
+    this.db.transaction(() => this.ensureChat(task.chat_id, origin?.botId)).immediate();
     const worker = await dispatcher.dispatch({
-      chatId: task.chat_id, externalId: task.external_id ?? randomUUID(),
-      repoPath: task.repo_path, taskSpec: task.task_spec, agent: task.agent, title: task.title,
+      chatId: task.chat_id,
+      externalId: task.external_id ?? randomUUID(),
+      repoPath: task.repo_path,
+      taskSpec: task.task_spec,
+      agent: task.agent,
+      title: task.title,
+      ...(origin?.botId ? { botId: origin.botId } : {}),
     });
     return { work_id: worker.workId, terminal_id: worker.terminalId, branch: "bot/" + worker.runId, worktree_path: worker.worktreePath };
+  }
+
+  dispatchRun(input: unknown, origin?: BotContext) {
+    const rawObj = input !== null && typeof input === "object" && !Array.isArray(input)
+      ? (input as Record<string, unknown>)
+      : {};
+    const { chat_id: rawChatId, bot_id: rawBotId, turn_id: rawTurnId, ...runPayload } = rawObj;
+    const parsed = RunDispatchRequestSchema.parse(runPayload);
+
+    const chatId = origin?.chatId ?? (typeof rawChatId === "string" && rawChatId.trim() ? rawChatId.trim() : "default");
+    assertCanOrchestrate(this.db, chatId, origin);
+
+    for (const target of parsed.dispatches) {
+      if (!statSync(target.repo_path, { throwIfNoEntry: false })?.isDirectory()) {
+        throw new Error(`repo_path must identify an existing directory: ${target.repo_path}`);
+      }
+    }
+
+    const { botId, turnId } = this.db.transaction(() => {
+      const existingChat = this.db.query<{ chat_id: string; bot_id: string }>(
+        "SELECT chat_id, bot_id FROM chats WHERE chat_id = ?",
+      ).get(chatId);
+      const resolvedBotId = origin?.botId
+        ?? existingChat?.bot_id
+        ?? (typeof rawBotId === "string" && BotIdSchema.safeParse(rawBotId).success ? rawBotId : "main");
+      if (!existingChat) this.ensureChat(chatId, resolvedBotId);
+
+      let resolvedTurnId = origin?.turnId ?? (typeof rawTurnId === "string" && rawTurnId.trim() ? rawTurnId.trim() : undefined);
+      if (!resolvedTurnId) {
+        resolvedTurnId = this.db.query<{ turn_id: string }>(
+          "SELECT turn_id FROM chat_turns WHERE chat_id = ? AND status = 'running' LIMIT 1",
+        ).get(chatId)?.turn_id;
+      }
+      if (!resolvedTurnId) {
+        resolvedTurnId = this.db.query<{ turn_id: string }>(
+          "SELECT turn_id FROM chat_turns WHERE chat_id = ? AND turn_kind = 'user' ORDER BY rowid DESC LIMIT 1",
+        ).get(chatId)?.turn_id;
+      }
+      if (!resolvedTurnId) {
+        resolvedTurnId = new ChatLedger(this.db, Date.now, this.secrets).submitTurn({
+          chatId,
+          clientMsgId: `run_origin:${randomUUID()}`,
+          userText: parsed.objective.slice(0, 2_000),
+          turnKind: "user",
+        });
+      }
+      return { botId: resolvedBotId, turnId: resolvedTurnId };
+    }).immediate();
+
+    const snapshot = this.runStore.createRun({
+      origin: {
+        botId,
+        chatId,
+        turnId,
+        turnKind: origin?.turnKind ?? "user",
+        principal: origin?.principal ?? "bot",
+      },
+      objective: parsed.objective,
+      delegationDepth: 0,
+      dispatches: parsed.dispatches,
+    });
+
+    return Object.freeze({
+      ok: true,
+      run_id: snapshot.run.run_id,
+      status: snapshot.run.status,
+      dispatches: Object.freeze(snapshot.dispatches.map((d) => Object.freeze({
+        dispatch_id: d.dispatch_id,
+        seq: d.seq,
+        title: d.title,
+        status: d.status,
+        attempt_id: d.current_attempt_id,
+      }))),
+    });
+  }
+
+  runStatus(input: unknown, origin?: Pick<BotContext, "botId" | "chatId">) {
+    const query = RunStatusQuerySchema.parse(input ?? {});
+    if (query.run_id) {
+      const view = this.runStore.getRunView(query.run_id);
+      if (!view || (origin?.botId && view.run.initiator_bot_id !== origin.botId)) {
+        return Object.freeze({ ok: false, error: "run_not_found", run: null });
+      }
+      return Object.freeze({ ok: true, run: view });
+    }
+    const runs = this.runStore.readRunSnapshots({
+      botId: origin?.botId,
+      status: query.status,
+      limit: query.limit,
+    });
+    return Object.freeze({ ok: true, runs });
+  }
+
+  async cancelRun(input: unknown, origin?: Pick<BotContext, "botId" | "chatId">) {
+    const parsed = RunCancelRequestSchema.parse(input);
+    const before = this.runStore.getRun(parsed.run_id);
+    if (!before || (origin?.botId && before.run.initiator_bot_id !== origin.botId)) {
+      return Object.freeze({ ok: false, error: "run_not_found", run_id: parsed.run_id });
+    }
+    const result = this.runStore.cancelRun(parsed);
+    if (!result.ok) {
+      return Object.freeze({ ok: false, error: result.reason, run_id: parsed.run_id });
+    }
+    const after = this.runStore.getRun(parsed.run_id);
+    const takenOver: string[] = [];
+    for (const dispatch of after?.dispatches ?? []) {
+      if (dispatch.status === "taken_over") {
+        takenOver.push(dispatch.dispatch_id);
+      } else if (dispatch.status === "canceled" && dispatch.work_id && this.dispatcher) {
+        await this.dispatcher.control(dispatch.work_id, { kind: "kill" }).catch(() => undefined);
+      }
+    }
+    return Object.freeze({
+      ok: true,
+      run: result.value,
+      taken_over_dispatches: Object.freeze(takenOver),
+    });
   }
 
   workerStatus(input: unknown) {
@@ -114,9 +279,9 @@ export class ControlPlane {
     return this.dispatcher;
   }
 
-  private ensureChat(chatId: string): void {
+  private ensureChat(chatId: string, botId = "main"): void {
     if (!this.db.query("SELECT 1 FROM chats WHERE chat_id = ?").get(chatId)) {
-      new ChatLedger(this.db).createChat({ chatId, channel: "herdr_local" });
+      new ChatLedger(this.db).createChat({ chatId, botId, channel: "herdr_local" });
     }
   }
 

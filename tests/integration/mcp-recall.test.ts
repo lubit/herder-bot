@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -18,6 +18,7 @@ import {
   FtsMemoryRecallProvider,
 } from "../../src/chat/brain.ts";
 import { createMcpServer } from "../../src/memory/mcp-server.ts";
+import { ControlPlane } from "../../src/worker/control-plane.ts";
 
 const CLI_PATH = resolve(import.meta.dir, "../../bin/hc-bot.ts");
 const BUN_BIN = process.execPath;
@@ -272,7 +273,8 @@ describe("Wave 2: DLP ChatStore, FTS Recall, Stdio MCP & hc-bot CLI", () => {
     const listed = await client.call("tools/list");
     const tools = listed.result.tools as Array<{ name: string }>;
     expect(tools.map((t) => t.name).sort()).toEqual([
-      "board_upsert_item", "memory_search", "record_lesson", "repo_pitfalls", "worker_dispatch", "worker_status", "worker_stop",
+      "board_upsert_item", "memory_search", "record_lesson", "repo_pitfalls",
+      "run_cancel", "run_dispatch", "run_status", "worker_dispatch", "worker_status", "worker_stop",
     ]);
 
     // record_lesson with embedded secret -> must redact and persist
@@ -469,5 +471,129 @@ describe("Wave 2: DLP ChatStore, FTS Recall, Stdio MCP & hc-bot CLI", () => {
     expect(replyJson.text).toBe("All tests pass.");
     expect(replyJson.choices).toEqual(["合并", "暂缓"]);
     expect(replyJson.diff_summary).toBe("2 files changed");
+  });
+
+  it("derives trusted BotContext from HERDR_BOT_ID/HERDR_BOT_CHAT_ID, scopes memory by allowedRepos, overrides forged chat_id, and blocks dispatch during run_summary", async () => {
+    const { root, configDir, env } = createIsolatedEnv();
+    const cfg = loadConfig(env);
+    const allowedRepo = join(root, "allowed-repo");
+    const secretRepo = join(root, "secret-repo");
+    mkdirSync(allowedRepo, { recursive: true });
+    mkdirSync(secretRepo, { recursive: true });
+    const qaDir = join(configDir, "bots", "qa");
+    mkdirSync(qaDir, { recursive: true });
+    writeFileSync(
+      join(qaDir, "bot.toml"),
+      [
+        'allowed_repos = [' + JSON.stringify(realpathSync(allowedRepo)) + ']',
+        'allowed_tools = ["memory_search", "repo_pitfalls", "board_upsert_item", "run_dispatch", "run_status", "run_cancel"]',
+        '[model]',
+        'provider = "deterministic"',
+        '',
+      ].join("\n"),
+    );
+
+    const db = openDatabase(cfg.dbPath);
+    cleanups.push(() => db.close());
+    const store = new SqliteChatStore(db);
+    store.ensureChat({ chat_id: "qa:trusted", bot_id: "qa" });
+
+    distillEpisode(
+      { db, memoryDir: cfg.memoryDir },
+      {
+        episodeId: "ep-allowed-1", hostId: "local", repoSlug: "allowed-repo", harness: "codex",
+        title: "Allowed repo WAL note", goal: "g", summaryMd: "Use WAL in allowed repo",
+        pitfallsMd: "Allowed pitfall", verifiedLevel: "pitfall", createdAt: Date.now(),
+      },
+    );
+    distillEpisode(
+      { db, memoryDir: cfg.memoryDir },
+      {
+        episodeId: "ep-secret-1", hostId: "local", repoSlug: "secret-repo", harness: "codex",
+        title: "Secret repo WAL note", goal: "g", summaryMd: "Secret repo data must never leak",
+        pitfallsMd: "Secret pitfall", verifiedLevel: "pitfall", createdAt: Date.now(),
+      },
+    );
+
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const responses: Array<Record<string, unknown>> = [];
+    let outBuf = "";
+    output.on("data", (chunk: Buffer) => {
+      outBuf += chunk.toString("utf8");
+      const lines = outBuf.split("\n");
+      outBuf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line.trim()) responses.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+
+    const server = createMcpServer({
+      db,
+      memoryDir: cfg.memoryDir,
+      controls: new ControlPlane(db),
+      input,
+      output,
+      configDir,
+      env: { ...env, HERDR_BOT_ID: "qa", HERDR_BOT_CHAT_ID: "qa:trusted" },
+    });
+    server.start();
+    cleanups.push(() => server.stop());
+
+    const callRpc = async (id: number, name: string, args: Record<string, unknown>) => {
+      input.write(JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }) + "\n");
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        const hit = responses.find((r) => r.id === id);
+        if (hit) return hit;
+        await Bun.sleep(5);
+      }
+      throw new Error(`Timed out waiting for MCP response id=${id}`);
+    };
+
+    // 1) memory_search & repo_pitfalls filter strictly by allowedRepos.
+    const memRes = await callRpc(1, "memory_search", { query: "WAL" });
+    const memContent = (memRes.result as { structuredContent: { episodes: Array<{ repo_slug: string }> } }).structuredContent;
+    expect(memContent.episodes.map((e) => e.repo_slug)).toEqual(["allowed-repo"]);
+
+    const secretPitfalls = await callRpc(2, "repo_pitfalls", { repo_slug: "secret-repo" });
+    const secretContent = (secretPitfalls.result as { structuredContent: { pitfalls: unknown[] } }).structuredContent;
+    expect(secretContent.pitfalls).toEqual([]);
+
+    // 2) Forged chat_id on board_upsert_item is overwritten by trusted HERDR_BOT_CHAT_ID.
+    const boardRes = await callRpc(3, "board_upsert_item", {
+      chat_id: "victim-chat", kind: "task", status: "working", title: "Scoped MCP Item",
+    });
+    expect(boardRes.error).toBeUndefined();
+    expect(db.query("SELECT chat_id, title FROM bot_items").get()).toEqual({ chat_id: "qa:trusted", title: "Scoped MCP Item" });
+
+    // 3) run_dispatch succeeds during a normal user turn and uses trusted chat_id.
+    const runOk = await callRpc(4, "run_dispatch", {
+      chat_id: "victim-chat",
+      objective: "Parallel check",
+      dispatches: [{ repo_path: realpathSync(allowedRepo), title: "T1", task_spec: "check" }],
+    });
+    expect(runOk.error).toBeUndefined();
+    const runData = (runOk.result as { structuredContent: { ok: boolean; run_id: string } }).structuredContent;
+    expect(runData.ok).toBe(true);
+    expect(db.query("SELECT initiator_bot_id, origin_chat_id FROM bot_runs WHERE run_id = ?").get(runData.run_id)).toEqual({
+      initiator_bot_id: "qa", origin_chat_id: "qa:trusted",
+    });
+
+    // 4) Once a run_summary turn is running on qa:trusted, MCP rejects run_dispatch!
+    db.run(
+      "INSERT INTO chat_turns (turn_id, chat_id, client_msg_id, user_text, turn_kind, status)"
+      + " VALUES ('turn-sum-running', 'qa:trusted', 'run_summary:r-lock', '[run:r-lock summary]', 'run_summary', 'running')",
+    );
+    const blocked = await callRpc(5, "run_dispatch", {
+      objective: "Should be blocked during summary",
+      dispatches: [{ repo_path: realpathSync(allowedRepo), title: "Loop", task_spec: "no" }],
+    });
+    expect(blocked.error).toBeDefined();
+    expect((blocked.error as { message: string }).message).toContain("Permission denied for tool: run_dispatch");
+
+    // 5) run_status still works during run_summary.
+    const statusRes = await callRpc(6, "run_status", { run_id: runData.run_id });
+    expect(statusRes.error).toBeUndefined();
   });
 });

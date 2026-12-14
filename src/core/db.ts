@@ -1,231 +1,18 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
+import { TurnKindSchema, type TurnKind } from "./bot-context.ts";
+import { BotIdSchema } from "./bot-registry.ts";
+import { migrateDatabase } from "./migrate.ts";
 import { redactJson, redactText } from "./redact.ts";
 import type { JsonValue } from "./redact.ts";
 
-const workerStorageSchema = `
-CREATE TABLE IF NOT EXISTS bot_worker_attempts (
-  work_id TEXT PRIMARY KEY REFERENCES bot_work(work_id) ON DELETE CASCADE,
-  chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
-  repo_path TEXT NOT NULL, worktree_path TEXT NOT NULL,
-  attempt_path TEXT NOT NULL UNIQUE, attempt_identity TEXT,
-  fingerprint_json TEXT CHECK(json_valid(fingerprint_json)),
-  last_activity_at INTEGER NOT NULL,
-  reap_phase TEXT CHECK(reap_phase IN ('killed', 'removed')),
-  close_status TEXT, stale_reason TEXT, reply_identity TEXT
-);
-`;
-
-const threadSessionColumns = `(
-  chat_id TEXT PRIMARY KEY REFERENCES chats(chat_id) ON DELETE CASCADE,
-  bot_id TEXT NOT NULL DEFAULT 'main',
-  provider TEXT NOT NULL CHECK(provider IN ('auto', 'gateway', 'claude', 'claude-carbon', 'codex', 'agy')),
-  model TEXT NOT NULL DEFAULT '',
-  native_session_id TEXT NOT NULL,
-  terminal_id TEXT,
-  terminal_name TEXT,
-  instance_id TEXT,
-  host_id TEXT,
-  core_session_id TEXT,
-  status TEXT NOT NULL DEFAULT 'stopped' CHECK(status IN ('starting', 'running', 'stopped', 'failed')),
-  last_error TEXT,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-)`;
-
-const schema = `
-CREATE TABLE IF NOT EXISTS chats (
-  chat_id TEXT PRIMARY KEY,
-  channel TEXT NOT NULL,
-  external_thread_id TEXT,
-  scope_space_id TEXT,
-  scope_repo TEXT,
-  title TEXT,
-  frozen_memory_epoch INTEGER NOT NULL DEFAULT 1,
-  archived_at INTEGER,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  UNIQUE(channel, external_thread_id)
-);
-CREATE TABLE IF NOT EXISTS bot_thread_sessions ${threadSessionColumns};
-CREATE TABLE IF NOT EXISTS chat_turns (
-  turn_id TEXT PRIMARY KEY,
-  chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
-  client_msg_id TEXT NOT NULL,
-  user_text TEXT NOT NULL,
-  status TEXT NOT NULL CHECK(status IN ('queued','running','needs_you','succeeded','failed','interrupted')),
-  reply_md TEXT,
-  started_at INTEGER,
-  completed_at INTEGER,
-  UNIQUE(chat_id, client_msg_id)
-);
-CREATE TABLE IF NOT EXISTS chat_events (
-  seq INTEGER PRIMARY KEY AUTOINCREMENT,
-  chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
-  turn_id TEXT,
-  kind TEXT NOT NULL,
-  payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
-  created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_chat_events_cursor ON chat_events(chat_id, seq);
-CREATE TABLE IF NOT EXISTS ingest_sources (
-  source_id TEXT PRIMARY KEY,
-  host_id TEXT NOT NULL,
-  harness TEXT NOT NULL,
-  space_id TEXT,
-  repo_slug TEXT,
-  terminal_id TEXT,
-  instance_id TEXT,
-  native_session_id TEXT,
-  file_path TEXT,
-  inode_gen TEXT,
-  byte_offset INTEGER NOT NULL DEFAULT 0,
-  updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS episodes (
-  episode_id TEXT PRIMARY KEY,
-  host_id TEXT NOT NULL,
-  space_id TEXT,
-  repo_slug TEXT,
-  harness TEXT NOT NULL,
-  title TEXT NOT NULL,
-  goal TEXT NOT NULL,
-  verified_level TEXT NOT NULL CHECK(verified_level IN ('verified','pitfall','unverified')),
-  summary_md TEXT NOT NULL,
-  pitfalls_md TEXT,
-  user_corrections_json TEXT,
-  git_commits_json TEXT,
-  md_path TEXT NOT NULL,
-  deleted_at INTEGER,
-  created_at INTEGER NOT NULL
-);
-CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
-  episode_id UNINDEXED,
-  repo_slug,
-  title,
-  summary_md,
-  pitfalls_md,
-  user_corrections_text,
-  tokenize = 'unicode61 remove_diacritics 2'
-);
-CREATE TABLE IF NOT EXISTS bot_items (
-  item_id TEXT PRIMARY KEY,
-  chat_id TEXT REFERENCES chats(chat_id),
-  kind TEXT NOT NULL CHECK(kind IN ('task','approval','skill_proposal','promotion_gate')),
-  status TEXT NOT NULL CHECK(status IN ('working','waiting','needs_you','done','canceled')),
-  title TEXT NOT NULL,
-  payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
-  mail_state TEXT NOT NULL DEFAULT 'sent' CHECK(mail_state IN ('owed','sent')),
-  version INTEGER NOT NULL DEFAULT 1,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS bot_work (
-  work_id TEXT PRIMARY KEY,
-  source TEXT NOT NULL,
-  external_id TEXT NOT NULL,
-  generation INTEGER NOT NULL,
-  run_id TEXT NOT NULL,
-  attempt_id TEXT NOT NULL,
-  host_id TEXT NOT NULL,
-  terminal_id TEXT,
-  instance_id TEXT,
-  human_kept INTEGER NOT NULL DEFAULT 0,
-  current INTEGER NOT NULL DEFAULT 1,
-  created_at INTEGER NOT NULL,
-  closed_at INTEGER,
-  UNIQUE(source, external_id, generation)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_work_active
-  ON bot_work(source, external_id) WHERE closed_at IS NULL AND current = 1;
-${workerStorageSchema}
-CREATE TABLE IF NOT EXISTS skills_registry (
-  skill_slug TEXT NOT NULL,
-  version INTEGER NOT NULL,
-  artifact_kind TEXT NOT NULL CHECK(artifact_kind IN ('script','sop','skill','routing_rule')),
-  repo_scope TEXT NOT NULL DEFAULT '*',
-  status TEXT NOT NULL CHECK(status IN ('candidate','shadow','active','rolled_back','archived')),
-  oracle_cmd TEXT NOT NULL,
-  manifest_path TEXT NOT NULL,
-  source_episodes_json TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  PRIMARY KEY (skill_slug, version)
-);
-CREATE TABLE IF NOT EXISTS autonomy_grants (
-  skill_slug TEXT NOT NULL,
-  repo_scope TEXT NOT NULL,
-  level INTEGER NOT NULL DEFAULT 1 CHECK(level BETWEEN 1 AND 4),
-  active_version INTEGER NOT NULL,
-  total_runs INTEGER NOT NULL DEFAULT 0,
-  consecutive_clean_passes INTEGER NOT NULL DEFAULT 0,
-  oracle_pass_count INTEGER NOT NULL DEFAULT 0,
-  user_override_count INTEGER NOT NULL DEFAULT 0,
-  rollback_count INTEGER NOT NULL DEFAULT 0,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (skill_slug, repo_scope)
-);
-
-CREATE TABLE IF NOT EXISTS chat_turn_fingerprints (
-  turn_id TEXT PRIMARY KEY REFERENCES chat_turns(turn_id) ON DELETE CASCADE,
-  fingerprint TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS ingest_checkpoints (
-  source_id TEXT PRIMARY KEY REFERENCES ingest_sources(source_id) ON DELETE CASCADE,
-  file_identity TEXT NOT NULL,
-  sample_hash TEXT NOT NULL,
-  metadata_hash TEXT NOT NULL,
-  user_interrupted INTEGER NOT NULL,
-  last_message_hash TEXT,
-  last_message_origin TEXT,
-  cwd TEXT,
-  git_baseline TEXT,
-  git_evidence_json TEXT CHECK(json_valid(git_evidence_json)),
-  test_exit_code INTEGER,
-  materialize_pending INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS ingest_records (
-  source_id TEXT NOT NULL REFERENCES ingest_sources(source_id) ON DELETE CASCADE,
-  inode_gen TEXT NOT NULL,
-  byte_offset INTEGER NOT NULL,
-  episode_id TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK(kind IN ('user_message','assistant_message','user_correction')),
-  text TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  PRIMARY KEY (source_id, inode_gen, byte_offset)
-);
-CREATE INDEX IF NOT EXISTS idx_ingest_records_episode ON ingest_records(episode_id, byte_offset);
-CREATE TABLE IF NOT EXISTS forgotten_episodes (episode_id TEXT PRIMARY KEY);
-CREATE TRIGGER IF NOT EXISTS delete_episode_fts AFTER DELETE ON episodes BEGIN
-  DELETE FROM episodes_fts WHERE episode_id = OLD.episode_id;
-END;
-`;
+export { ensureWorkerStorage } from "./migrate.ts";
 
 export function openDatabase(path: string, options: { readonly recoverRunning?: boolean } = {}): Database {
   const db = new Database(path, { create: true, strict: true });
   try {
-    db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
-    db.transaction(() => {
-      db.exec(schema);
-      const threadSchema = db.query<{ sql: string }>(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bot_thread_sessions'",
-      ).get()?.sql;
-      if (threadSchema && (!threadSchema.includes("'claude-carbon'") || !threadSchema.includes("'auto'"))) {
-        db.exec(`
-          CREATE TABLE bot_thread_sessions_new ${threadSessionColumns};
-          INSERT INTO bot_thread_sessions_new SELECT * FROM bot_thread_sessions;
-          DROP TABLE bot_thread_sessions;
-          ALTER TABLE bot_thread_sessions_new RENAME TO bot_thread_sessions;
-        `);
-      }
-      const chatColumns = new Set(db.query<{ name: string }>("PRAGMA table_info(chats)").all().map(({ name }) => name));
-      if (!chatColumns.has("title")) {
-        db.exec("ALTER TABLE chats ADD COLUMN title TEXT");
-      }
-      if (!chatColumns.has("archived_at")) {
-        db.exec("ALTER TABLE chats ADD COLUMN archived_at INTEGER");
-      }
-    }).immediate();
+    migrateDatabase(db);
     if (options.recoverRunning ?? true) recoverInterruptedTurns(db);
     return db;
   } catch (error) {
@@ -234,15 +21,11 @@ export function openDatabase(path: string, options: { readonly recoverRunning?: 
   }
 }
 
-export function ensureWorkerStorage(db: Database): void {
-  db.exec(workerStorageSchema);
-}
-
 const id = z.string().min(1).max(512);
 const chatInput = z.object({
-  chatId: id.optional(), channel: id, externalThreadId: id.optional(), scopeSpaceId: id.optional(), scopeRepo: id.optional(),
+  chatId: id.optional(), botId: BotIdSchema.default("main"), channel: id, externalThreadId: id.optional(), scopeSpaceId: id.optional(), scopeRepo: id.optional(),
 });
-const submitInput = z.object({ chatId: id, clientMsgId: id, userText: z.string() });
+const submitInput = z.object({ chatId: id, clientMsgId: id, userText: z.string(), turnKind: TurnKindSchema.default("user") });
 const statusInput = z.object({
   status: z.enum(["running", "needs_you", "succeeded", "failed", "interrupted"]),
   replyMd: z.string().optional(),
@@ -258,6 +41,7 @@ export interface ChatTurn {
   readonly chat_id: string;
   readonly client_msg_id: string;
   readonly user_text: string;
+  readonly turn_kind: TurnKind;
   readonly status: TurnStatus;
   readonly reply_md: string | null;
   readonly started_at: number | null;
@@ -312,13 +96,13 @@ export class ChatLedger {
       const channel = redactText(chat.channel, this.secrets);
       const externalThreadId = chat.externalThreadId ?? null;
       const existing = externalThreadId === null ? null : this.db.query<{ chat_id: string }>(
-        "SELECT chat_id FROM chats WHERE channel = ? AND external_thread_id = ?",
-      ).get(channel, externalThreadId);
+        "SELECT chat_id FROM chats WHERE bot_id = ? AND channel = ? AND external_thread_id = ?",
+      ).get(chat.botId, channel, externalThreadId);
       if (existing) return existing.chat_id;
       const now = this.clock();
       const chatId = chat.chatId ?? randomUUID();
-      this.db.run(`INSERT INTO chats(chat_id, channel, external_thread_id, scope_space_id, scope_repo, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`, chatId, channel, externalThreadId,
+      this.db.run(`INSERT INTO chats(chat_id, bot_id, channel, external_thread_id, scope_space_id, scope_repo, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, chatId, chat.botId, channel, externalThreadId,
         chat.scopeSpaceId ? redactText(chat.scopeSpaceId, this.secrets) : null,
         chat.scopeRepo ? redactText(chat.scopeRepo, this.secrets) : null, now, now);
       return chatId;
@@ -326,15 +110,16 @@ export class ChatLedger {
   }
 
   submitTurn(input: z.input<typeof submitInput>): string {
-    const { chatId, clientMsgId, userText } = submitInput.parse(input);
+    const { chatId, clientMsgId, userText, turnKind } = submitInput.parse(input);
     const fingerprint = createHash("sha256").update(userText, "utf16le").digest("hex");
     return this.db.transaction(() => {
-      const existing = this.db.query<{ turn_id: string; user_text: string; fingerprint: string | null }>(`
-        SELECT t.turn_id, t.user_text, f.fingerprint FROM chat_turns t
+      const existing = this.db.query<{ turn_id: string; user_text: string; turn_kind: TurnKind; fingerprint: string | null }>(`
+        SELECT t.turn_id, t.user_text, t.turn_kind, f.fingerprint FROM chat_turns t
         LEFT JOIN chat_turn_fingerprints f USING(turn_id) WHERE t.chat_id = ? AND t.client_msg_id = ?
       `).get(chatId, clientMsgId);
       if (existing) {
-        if (existing.fingerprint === null ? existing.user_text !== userText : existing.fingerprint !== fingerprint) {
+        const mismatch = existing.fingerprint === null ? existing.user_text !== userText : existing.fingerprint !== fingerprint;
+        if (mismatch || existing.turn_kind !== turnKind) {
           throw new IdempotencyConflictError();
         }
         return existing.turn_id;
@@ -342,8 +127,8 @@ export class ChatLedger {
       const turnId = randomUUID();
       const now = this.clock();
       const text = redactText(userText, this.secrets);
-      this.db.run("INSERT INTO chat_turns(turn_id, chat_id, client_msg_id, user_text, status) VALUES (?, ?, ?, ?, 'queued')",
-        turnId, chatId, clientMsgId, text);
+      this.db.run("INSERT INTO chat_turns(turn_id, chat_id, client_msg_id, user_text, turn_kind, status) VALUES (?, ?, ?, ?, ?, 'queued')",
+        turnId, chatId, clientMsgId, text, turnKind);
       this.db.run("INSERT INTO chat_turn_fingerprints VALUES (?, ?)", turnId, fingerprint);
       this.db.run("UPDATE chats SET archived_at = NULL, updated_at = ? WHERE chat_id = ?", now, chatId);
       addEvent(this.db, { chatId, turnId, kind: "user_msg", payload: { text, client_msg_id: clientMsgId } }, now);

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { spawn } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,14 +10,14 @@ import { collectRuntimeSecrets, ensurePrivateDirectory, loadConfig } from "../sr
 import { openDatabase } from "../src/core/db.ts";
 import { HcClient } from "../src/core/hc-client.ts";
 import { syncHerdrIntegration } from "../src/core/herdr-integration.ts";
-import { redactText } from "../src/core/redact.ts";
 import {
   BrainEngine, createProviderRegistry, FileSystemPromptFilesProvider, FtsMemoryRecallProvider,
 } from "../src/chat/brain.ts";
 import { HerdrLocalChannelAdapter, InboundHub } from "../src/chat/channel.ts";
 import { EndpointFileSchema, SqliteChatStore, type ChatEventRecord, type EndpointFile } from "../src/chat/contracts.ts";
-import { ChatServer } from "../src/chat/server.ts";
 import { runBotTui } from "../src/chat/tui.ts";
+import { runDaemon } from "../src/daemon/bootstrap.ts";
+import { acquireDaemonLock } from "../src/daemon/lock.ts";
 import { adoptCandidate, approvePromotion, type AutonomyGrantRow } from "../src/evolution/autonomy.ts";
 import { evaluateCandidate } from "../src/evolution/evaluator.ts";
 import { executeDomainTask } from "../src/evolution/l4-runner.ts";
@@ -25,13 +25,14 @@ import { proposeCandidatesFromEpisodes, type SkillRegistryRow } from "../src/evo
 import { computeEvolutionStats } from "../src/evolution/stats.ts";
 import { backfill } from "../src/memory/backfill.ts";
 import { forgetEpisode, undoLastMemoryCommit } from "../src/memory/distiller.ts";
-import { Harvester, startHookListener } from "../src/memory/harvester.ts";
 import { MemoryMcpService, startStdioMcpServer } from "../src/memory/mcp-server.ts";
 import { searchMemory } from "../src/memory/search.ts";
+import { readWorkerAnswer, stageWorkerEvent, WorkerEventKindSchema } from "../src/worker/attempt-protocol.ts";
 import { ControlPlane } from "../src/worker/control-plane.ts";
 import { markHumanKept, WorkerDispatcher } from "../src/worker/dispatcher.ts";
-import { consumeWorkerReply, pollWorkerReplies, stageWorkerReply } from "../src/worker/reply.ts";
-import { ThreadManager } from "../src/worker/thread-manager.ts";
+import { consumeWorkerReply, stageWorkerReply } from "../src/worker/reply.ts";
+import { RunStatusSchema } from "../src/worker/run-contracts.ts";
+import { SqliteRunStore } from "../src/worker/run-store.ts";
 
 function writeOut(data: unknown): void {
   const text = typeof data === "string" ? data : JSON.stringify(data, null, 2);
@@ -63,134 +64,19 @@ async function probeHealth(endpoint: EndpointFile): Promise<Record<string, unkno
     return res.ok ? ((await res.json()) as Record<string, unknown>) : null;
   } catch { return null; }
 }
-function atomicWritePrivate(filePath: string, content: string): void {
-  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
-  writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
-  chmodSync(tmpPath, 0o600);
-  renameSync(tmpPath, filePath);
-  chmodSync(filePath, 0o600);
-}
-
 async function runDaemonForeground(): Promise<void> {
   const config = loadConfig(process.env);
-  const secrets = collectRuntimeSecrets(config, process.env);
-  const db = openDatabase(config.dbPath);
-  const store = new SqliteChatStore(db, { secrets });
-  const hub = new InboundHub();
-  const localAdapter = new HerdrLocalChannelAdapter();
-  hub.register(localAdapter);
-
-  const hc = new HcClient();
-  const memoryService = new MemoryMcpService({ db, memoryDir: config.memoryDir, secrets });
-  const dispatcher = new WorkerDispatcher(db, hc, { stateDir: config.stateDir, secrets });
-  const controlPlane = new ControlPlane(db, dispatcher, secrets);
-  const brain = new BrainEngine({
-    store, hub,
-    providerRegistry: createProviderRegistry(config, {
-      cwd: config.botDir, env: process.env, memoryService, controlPlane, persistent: true,
-    }),
-    promptFiles: new FileSystemPromptFilesProvider({
-      soulPath: join(config.botDir, "SOUL.md"),
-      memoryPath: join(config.botDir, "MEMORY.md"),
-      userPath: join(config.memoryDir, "USER.md"),
-    }),
-    memoryRecall: new FtsMemoryRecallProvider(db),
-  });
-  const pendingWarmups = new Map<string, symbol>();
-  let stopping = false;
-  const threads = new ThreadManager(db, store, hc, {
-    botDir: config.botDir, stateDir: config.stateDir, secrets,
-    defaultModel: () => brain.providers.forTurn({}),
-    onSelectModel: (selection, chatId) => {
-      server.selectModel(selection, chatId);
-    },
-    publishNotice: (chatId, message, meta) => {
-      const event = store.appendEvent({
-        chat_id: chatId,
-        kind: "system_notice",
-        payload: { text: message, ...(meta ? { provider: meta.provider, model: meta.model } : {}) },
-      });
-      void hub.deliver({ channel: localAdapter.id, chat_id: chatId, event }).catch(() => undefined);
-    },
-    onOpenSession: ({ chatId, reset }) => {
-      if (stopping) return;
-      if (reset) brain.providers.closeChat(chatId);
-      const warmup = Symbol();
-      pendingWarmups.set(chatId, warmup);
-      void brain.getFrozenPrefix(chatId)
-        .then((prefix) => {
-          if (pendingWarmups.get(chatId) === warmup) brain.providers.warm({ chatId, frozenPrefix: prefix.content, prefixHash: prefix.hash });
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          if (pendingWarmups.get(chatId) === warmup) pendingWarmups.delete(chatId);
-        });
-    },
-    onBeforeStopSession: (chatId) => brain.abortChat(chatId),
-    onStopSession: (chatId) => {
-      pendingWarmups.delete(chatId);
-      brain.providers.closeChat(chatId);
-    },
-  });
-  const server = new ChatServer({
-    store, hub, localAdapter, brain, db, threads,
-    botDir: config.botDir, memoryDir: config.memoryDir, secrets,
-    workerActions: {
-      async markHumanKept(input) {
-        const directUpdated = input.work_id
-          ? (markHumanKept(db, { workId: input.work_id, terminalId: input.terminal_id }) ? 1 : 0)
-          : 0;
-        const fallback = store.markWorkerHumanKept(input.terminal_id, input.work_id);
-        return {
-          terminal_id: input.terminal_id,
-          work_id: input.work_id ?? null,
-          human_kept: 1,
-          updated: Math.max(directUpdated, fallback.updated),
-        };
-      },
-    },
-    endpointPath: join(config.stateDir, "endpoint.json"), host: "127.0.0.1", port: 0,
-  });
-  const harvester = new Harvester(db, {
-    memoryDir: config.memoryDir, spaces: config.bot.spaces, secrets,
-  });
-  const hookListener = await startHookListener(
-    config.stateDir, (ev) => harvester.handleHook(ev),
-    (err) => writeErr(`hook error: ${err instanceof Error ? err.message : String(err)}`),
-  );
-
-  const started = await server.start();
-  const pidPath = join(config.stateDir, "botd.pid");
-  atomicWritePrivate(pidPath, `${process.pid}\n`);
-
-  let replyPoll: Promise<void> | undefined;
-  const poll = () => {
-    if (stopping || replyPoll) return;
-    const onError = (error: unknown) => writeErr("Worker reply: " + redactText(error instanceof Error ? error.message : String(error), secrets));
-    replyPoll = pollWorkerReplies(db, dispatcher, {
-      secrets, notify: (chatId, message) => threads.notify(chatId, message), onError,
-    }).catch(onError).finally(() => { replyPoll = undefined; });
-  };
-  const replyTimer = setInterval(poll, 3_000);
-  const shutdown = async () => {
-    if (stopping) return;
-    stopping = true;
-    pendingWarmups.clear();
-    clearInterval(replyTimer);
-    await hookListener.close().catch(() => undefined);
-    await server.stop().catch(() => undefined);
-    brain.providers.closeAll();
-    await Promise.all([replyPoll, threads.drain()]);
-    await hub.stopAll().catch(() => undefined);
-    try { if (readPidFile(config.stateDir) === process.pid) unlinkSync(pidPath); } catch { /* ignore */ }
-    db.close();
-    process.exit(0);
-  };
-  process.once("SIGINT", () => void shutdown());
-  process.once("SIGTERM", () => void shutdown());
-
-  writeOut({ ok: true, pid: started.pid, port: started.port, endpoint_path: started.endpointPath });
-  await new Promise(() => undefined);
+  const lock = acquireDaemonLock(config.stateDir);
+  try {
+    await runDaemon({
+      config,
+      onReady: ({ pid, port, endpointPath }) => writeOut({ ok: true, pid, port, endpoint_path: endpointPath }),
+      onError: writeErr,
+    });
+  } finally {
+    lock.release();
+  }
+  process.exit(0);
 }
 
 async function startDaemonBackground(): Promise<void> {
@@ -495,27 +381,65 @@ async function runWorkerCommand(args: readonly string[]): Promise<void> {
   } finally { db.close(); }
 }
 
-async function runReplyCommand(args: readonly string[]): Promise<void> {
-  const { flags } = parseFlags(args);
-  const attemptDir = process.env.HC_BOT_ATTEMPT_DIR?.trim();
-  const textFile = flags.get("text-file")?.[0];
-  if (!attemptDir || !textFile) {
-    writeErr("Requires HC_BOT_ATTEMPT_DIR and --text-file <path|->");
-    process.exit(1);
-  }
-  let text: string;
+async function readTextOption(textFile: string | undefined, inlineText: string | undefined): Promise<string | null> {
   if (textFile === "-") {
     const chunks: Buffer[] = [];
     for await (const chunk of process.stdin) chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
-    text = Buffer.concat(chunks).toString("utf8");
-  } else {
-    text = readFileSync(resolve(textFile), "utf8");
+    return Buffer.concat(chunks).toString("utf8");
+  }
+  if (textFile) return readFileSync(resolve(textFile), "utf8");
+  return inlineText ?? null;
+}
+
+async function runReplyCommand(args: readonly string[]): Promise<void> {
+  const attemptDir = process.env.HC_BOT_ATTEMPT_DIR?.trim();
+  if (!attemptDir) {
+    writeErr("Requires HC_BOT_ATTEMPT_DIR");
+    process.exit(1);
   }
   const resolvedDir = resolve(attemptDir);
+  if (args[0] === "read-answer") {
+    const eventId = args[1]?.trim();
+    if (!eventId) {
+      writeErr("Usage: hc-bot reply read-answer <event_id>");
+      process.exit(1);
+    }
+    const answer = readWorkerAnswer(resolvedDir, null, eventId);
+    writeOut({ ok: true, event_id: eventId, found: answer !== null, answer });
+    return;
+  }
+
+  const { flags } = parseFlags(args);
+  const kindRaw = flags.get("kind")?.[0];
+  const text = await readTextOption(flags.get("text-file")?.[0], flags.get("text")?.[0]);
+  if (text === null) {
+    writeErr("Requires HC_BOT_ATTEMPT_DIR and --text-file <path|-> (or --text <text> with --kind)");
+    process.exit(1);
+  }
   ensurePrivateDirectory(resolvedDir);
   const choices = flags.get("choice") ?? [];
-  const quiet = flags.has("quiet");
   const diffSummary = flags.get("diff-summary")?.[0];
+
+  if (kindRaw !== undefined) {
+    const kind = WorkerEventKindSchema.parse(kindRaw);
+    const eventId = flags.get("event-id")?.[0] ?? `ev_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+    const seq = z.coerce.number().int().min(1).parse(flags.get("seq")?.[0] ?? 1);
+    const allowTextRaw = flags.get("allow-text")?.[0];
+    const allowText = allowTextRaw === undefined ? undefined : allowTextRaw !== "false" && allowTextRaw !== "0";
+    const staged = stageWorkerEvent(resolvedDir, null, {
+      event_id: eventId,
+      seq,
+      kind,
+      text,
+      ...(choices.length > 0 ? { choices } : {}),
+      ...(allowText !== undefined ? { allow_text: allowText } : {}),
+      ...(diffSummary !== undefined ? { diff_summary: diffSummary } : {}),
+    });
+    writeOut({ ok: true, event_path: staged.filePath, event: staged.event });
+    return;
+  }
+
+  const quiet = flags.has("quiet");
   const replyPath = stageWorkerReply(
     {
       text,
@@ -526,6 +450,110 @@ async function runReplyCommand(args: readonly string[]): Promise<void> {
     { ...process.env, HC_BOT_ATTEMPT_DIR: resolvedDir },
   );
   writeOut({ ok: true, reply_path: replyPath });
+}
+
+async function runOrchestrationCommand(args: readonly string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  const { positional, flags } = parseFlags(rest);
+  const config = loadConfig(process.env);
+  const secrets = config.bot.dlp.secrets;
+
+  if (sub === "status") {
+    const db = openDatabase(config.dbPath, { recoverRunning: false });
+    try {
+      const store = new SqliteRunStore(db, { secrets });
+      const runId = positional[0];
+      if (runId) {
+        const view = store.getRunView(runId);
+        if (!view) { writeOut({ ok: false, error: "run_not_found", run_id: runId }); process.exitCode = 1; return; }
+        writeOut({ ok: true, run: view });
+        return;
+      }
+      const statusRaw = flags.get("status")?.[0];
+      const openOnly = statusRaw === "open";
+      const status = statusRaw && !openOnly ? RunStatusSchema.parse(statusRaw) : undefined;
+      const limit = z.coerce.number().int().min(1).max(100).parse(flags.get("limit")?.[0] ?? 20);
+      const runs = store.readRunSnapshots({ botId: flags.get("bot")?.[0], status, openOnly, limit });
+      writeOut({ ok: true, runs });
+    } finally { db.close(); }
+    return;
+  }
+
+  if (sub === "answer") {
+    const target = positional[0]?.trim();
+    const choice = flags.get("choice")?.[0];
+    const text = flags.get("text")?.[0];
+    if (!target || (choice === undefined && text === undefined) || (choice !== undefined && text !== undefined)) {
+      writeErr('Usage: hc-bot run answer <Q#|question_id> (--choice "<c>" | --text "<t>") [--version <n>]');
+      process.exit(1);
+    }
+    const db = openDatabase(config.dbPath, { recoverRunning: false });
+    try {
+      const store = new SqliteRunStore(db, { secrets });
+      const question = store.getQuestion(target);
+      if (!question) { writeOut({ ok: false, error: "question_not_found", question_id: target }); process.exitCode = 1; return; }
+      const version = flags.get("version")?.[0]
+        ? z.coerce.number().int().positive().parse(flags.get("version")?.[0])
+        : question.version;
+      const payload = choice !== undefined
+        ? { question_id: question.question_id, version, choice }
+        : { question_id: question.question_id, version, text: text! };
+      const ep = readEndpoint(config.stateDir);
+      if (ep && isProcessAlive(ep.pid) && (await probeHealth(ep))?.ok === true) {
+        const res = await fetch(`http://127.0.0.1:${ep.port}/v1/orca/runs/answer`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${ep.token}` },
+          body: JSON.stringify(payload),
+        });
+        const body = await res.json();
+        writeOut(body);
+        if (!res.ok) process.exitCode = 1;
+        return;
+      }
+      const outcome = store.answerQuestion(payload, "human");
+      if (!outcome.ok) {
+        writeOut({ ok: false, error: outcome.reason, question_id: question.question_id });
+        process.exitCode = 1;
+        return;
+      }
+      writeOut({ ok: true, question: outcome.value, delivery: "pending" });
+    } finally { db.close(); }
+    return;
+  }
+
+  if (sub === "cancel") {
+    const target = positional[0]?.trim();
+    if (!target) { writeErr("Usage: hc-bot run cancel <run_id|dispatch_id>"); process.exit(1); }
+    const db = openDatabase(config.dbPath, { recoverRunning: false });
+    try {
+      const store = new SqliteRunStore(db, { secrets });
+      const isDispatch = Boolean(store.getDispatch(target));
+      const payload = isDispatch ? { dispatch_id: target } : { run_id: target };
+      const ep = readEndpoint(config.stateDir);
+      if (ep && isProcessAlive(ep.pid) && (await probeHealth(ep))?.ok === true) {
+        const res = await fetch(`http://127.0.0.1:${ep.port}/v1/orca/runs/cancel`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${ep.token}` },
+          body: JSON.stringify(payload),
+        });
+        const body = await res.json();
+        writeOut(body);
+        if (!res.ok) process.exitCode = 1;
+        return;
+      }
+      const outcome = isDispatch ? store.cancelDispatch(target) : store.cancelRun({ run_id: target });
+      if (!outcome.ok) {
+        writeOut({ ok: false, error: outcome.reason, target });
+        process.exitCode = 1;
+        return;
+      }
+      writeOut({ ok: true, result: outcome.value });
+    } finally { db.close(); }
+    return;
+  }
+
+  writeErr("Usage: hc-bot run <status|answer|cancel>");
+  process.exit(1);
 }
 
 async function runTaskCommand(args: readonly string[]): Promise<void> {
@@ -590,11 +618,12 @@ async function main(): Promise<void> {
   if (command === "skill") { runSkillCommand(rest); return; }
   if (command === "board") { runBoardCommand(rest); return; }
   if (command === "worker") return runWorkerCommand(rest);
+  if (command === "run") return runOrchestrationCommand(rest);
   if (command === "run-task") return runTaskCommand(rest);
   if (command === "mcp") return startStdioMcpServer(process.env);
   if (command === "reply") return runReplyCommand(rest);
   if (command === "setup") { runSetupCommand(rest); return; }
-  writeErr("Usage: hc-bot <daemon|chat|tui|mem|recall|stats|skill|board|worker|run-task|mcp|reply|setup>");
+  writeErr("Usage: hc-bot <daemon|chat|tui|mem|recall|stats|skill|board|worker|run|run-task|mcp|reply|setup>");
   process.exit(1);
 }
 

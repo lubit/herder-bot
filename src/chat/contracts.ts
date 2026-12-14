@@ -1,14 +1,21 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
+import { TurnKindSchema, type TurnKind } from "../core/bot-context.ts";
+import { BotIdSchema } from "../core/bot-registry.ts";
 import { ModelNameSchema } from "../core/config.ts";
+import { migrateDatabase } from "../core/migrate.ts";
+import { ModelEffortSchema, type ModelEffort } from "../core/model-effort.ts";
 import { redactJson, redactText, type JsonValue } from "../core/redact.ts";
 
 export const ChannelIdSchema = z.string().min(1).max(64);
 export type ChannelId = z.infer<typeof ChannelIdSchema>;
 export const TurnStatusSchema = z.enum(["queued", "running", "needs_you", "succeeded", "failed", "interrupted"]);
 export type TurnStatus = z.infer<typeof TurnStatusSchema>;
-export const ChatEventKindSchema = z.enum(["user_msg", "turn_status", "thinking_delta", "tool_event", "delta", "worker_card", "proposal_card", "system_notice", "turn_done", "board_item_updated"]);
+export const ChatEventKindSchema = z.enum([
+  "user_msg", "turn_status", "thinking_delta", "tool_event", "delta", "worker_card", "proposal_card",
+  "system_notice", "turn_done", "board_item_updated", "run_update", "run_summary",
+]);
 export type ChatEventKind = z.infer<typeof ChatEventKindSchema>;
 
 export const ContextRefSchema = z.object({
@@ -23,6 +30,7 @@ export type ContextRef = z.infer<typeof ContextRefSchema>;
 const requestedModelFields = {
   provider: z.string().min(1).max(64).optional(),
   model: ModelNameSchema.optional(),
+  effort: ModelEffortSchema.optional(),
 };
 
 export const SendChatRequestSchema = z.object({
@@ -122,19 +130,20 @@ export const EndpointFileSchema = z.object({
 export type EndpointFile = z.infer<typeof EndpointFileSchema>;
 
 export interface ChatRecord {
-  readonly chat_id: string; readonly channel: string; readonly external_thread_id: string | null;
+  readonly chat_id: string; readonly bot_id: string; readonly channel: string; readonly external_thread_id: string | null;
   readonly scope_space_id: string | null; readonly scope_repo: string | null;
   readonly frozen_memory_epoch: number; readonly created_at: number; readonly updated_at: number;
   readonly archived_at?: number | null;
 }
 export interface ChatTurnRecord {
   readonly turn_id: string; readonly chat_id: string; readonly client_msg_id: string;
-  readonly user_text: string; readonly status: TurnStatus; readonly reply_md: string | null;
+  readonly user_text: string; readonly turn_kind: TurnKind; readonly status: TurnStatus; readonly reply_md: string | null;
   readonly started_at: number | null; readonly completed_at: number | null;
 }
+export type ChatEventPayload = Readonly<Record<string, unknown> & { turn_kind?: TurnKind }>;
 export interface ChatEventRecord {
   readonly seq: number; readonly chat_id: string; readonly turn_id: string | null;
-  readonly kind: ChatEventKind; readonly payload: Readonly<Record<string, unknown>>; readonly created_at: number;
+  readonly kind: ChatEventKind; readonly payload: ChatEventPayload; readonly created_at: number;
 }
 export interface CorrectionRecord {
   readonly correction_id: string; readonly chat_id: string; readonly turn_id: string | null;
@@ -175,6 +184,7 @@ export interface ModelStreamRequest {
   readonly history: readonly ConversationMessage[]; readonly userText: string;
   readonly contextRefs: readonly ContextRef[]; readonly recalledMemories: readonly MemorySnippet[];
   readonly model?: string;
+  readonly effort?: ModelEffort;
 }
 export interface ToolEventPayload {
   readonly id?: string;
@@ -200,14 +210,16 @@ export interface WorkerActionHandler {
   recordCorrection?(input: CorrectionRequest): Promise<CorrectionRecord>;
 }
 export interface EnsureChatInput {
-  readonly chat_id: string; readonly channel?: string; readonly external_thread_id?: string | null;
+  readonly chat_id: string; readonly bot_id?: string; readonly channel?: string; readonly external_thread_id?: string | null;
   readonly scope_space_id?: string | null; readonly scope_repo?: string | null;
 }
-export interface SubmitTurnInput { readonly chat_id: string; readonly client_msg_id: string; readonly user_text: string; }
+export interface SubmitTurnInput {
+  readonly chat_id: string; readonly client_msg_id: string; readonly user_text: string; readonly turn_kind?: TurnKind;
+}
 export interface SubmitTurnResult { readonly turn: ChatTurnRecord; readonly duplicate: boolean; }
 export interface AppendEventInput {
   readonly chat_id: string; readonly turn_id?: string | null;
-  readonly kind: ChatEventKind; readonly payload: Readonly<Record<string, unknown>>;
+  readonly kind: ChatEventKind; readonly payload: ChatEventPayload;
 }
 export interface TurnStatusPatch {
   readonly reply_md?: string | null; readonly started_at?: number | null; readonly completed_at?: number | null;
@@ -241,6 +253,12 @@ export class IdempotencyConflictError extends Error {
   }
 }
 
+function chatOwner(input: EnsureChatInput, existing: ChatRecord | null | undefined): string {
+  if (input.bot_id === undefined) return existing?.bot_id ?? "main";
+  if (existing && input.bot_id !== existing.bot_id) throw new Error("chats.bot_id is immutable");
+  return BotIdSchema.parse(input.bot_id);
+}
+
 export class InMemoryChatStore implements ChatStore {
   private readonly chats = new Map<string, ChatRecord>();
   private readonly turns = new Map<string, ChatTurnRecord>();
@@ -252,10 +270,11 @@ export class InMemoryChatStore implements ChatStore {
 
   ensureChat(input: EnsureChatInput): ChatRecord {
     const existing = this.chats.get(input.chat_id);
+    const botId = chatOwner(input, existing);
     const now = Date.now();
     const record: ChatRecord = existing
       ? { ...existing, scope_space_id: input.scope_space_id ?? existing.scope_space_id, scope_repo: input.scope_repo ?? existing.scope_repo, updated_at: now }
-      : { chat_id: input.chat_id, channel: input.channel ?? "herdr_local", external_thread_id: input.external_thread_id ?? null, scope_space_id: input.scope_space_id ?? null, scope_repo: input.scope_repo ?? null, frozen_memory_epoch: 1, created_at: now, updated_at: now };
+      : { chat_id: input.chat_id, bot_id: botId, channel: input.channel ?? "herdr_local", external_thread_id: input.external_thread_id ?? null, scope_space_id: input.scope_space_id ?? null, scope_repo: input.scope_repo ?? null, frozen_memory_epoch: 1, created_at: now, updated_at: now };
     this.chats.set(input.chat_id, record);
     return record;
   }
@@ -270,17 +289,20 @@ export class InMemoryChatStore implements ChatStore {
   }
 
   submitTurn(input: SubmitTurnInput): SubmitTurnResult {
+    const turnKind = TurnKindSchema.parse(input.turn_kind ?? "user");
     this.ensureChat({ chat_id: input.chat_id });
     const key = `${input.chat_id}\u0000${input.client_msg_id}`;
     const existingId = this.turnByKey.get(key);
     const existing = existingId ? this.turns.get(existingId) : undefined;
     if (existing) {
-      if (existing.user_text !== input.user_text) throw new IdempotencyConflictError(input.chat_id, input.client_msg_id);
+      if (existing.user_text !== input.user_text || existing.turn_kind !== turnKind) {
+        throw new IdempotencyConflictError(input.chat_id, input.client_msg_id);
+      }
       return { turn: existing, duplicate: true };
     }
     const turn: ChatTurnRecord = {
       turn_id: `turn_${randomUUID()}`, chat_id: input.chat_id, client_msg_id: input.client_msg_id,
-      user_text: input.user_text, status: "queued", reply_md: null, started_at: null, completed_at: null,
+      user_text: input.user_text, turn_kind: turnKind, status: "queued", reply_md: null, started_at: null, completed_at: null,
     };
     this.turns.set(turn.turn_id, turn);
     this.turnByKey.set(key, turn.turn_id);
@@ -384,39 +406,12 @@ export class SqliteChatStore implements ChatStore {
   constructor(dbOrPath: Database | string, options?: { readonly secrets?: readonly string[] }) {
     this.db = typeof dbOrPath === "string" ? new Database(dbOrPath, { create: true, strict: true }) : dbOrPath;
     this.secrets = options?.secrets ?? [];
-    this.db.exec(`
-      PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;
-      CREATE TABLE IF NOT EXISTS chats (
-        chat_id TEXT PRIMARY KEY, channel TEXT NOT NULL, external_thread_id TEXT,
-        scope_space_id TEXT, scope_repo TEXT, frozen_memory_epoch INTEGER NOT NULL DEFAULT 1,
-        archived_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(channel, external_thread_id)
-      );
-      CREATE TABLE IF NOT EXISTS chat_turns (
-        turn_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
-        client_msg_id TEXT NOT NULL, user_text TEXT NOT NULL,
-        status TEXT NOT NULL CHECK(status IN ('queued','running','needs_you','succeeded','failed','interrupted')),
-        reply_md TEXT, started_at INTEGER, completed_at INTEGER, UNIQUE(chat_id, client_msg_id)
-      );
-      CREATE TABLE IF NOT EXISTS chat_turn_fingerprints (
-        turn_id TEXT PRIMARY KEY REFERENCES chat_turns(turn_id) ON DELETE CASCADE,
-        fingerprint TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS chat_events (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
-        turn_id TEXT, kind TEXT NOT NULL, payload_json TEXT NOT NULL CHECK(json_valid(payload_json)), created_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_chat_events_cursor ON chat_events(chat_id, seq);
-      CREATE TABLE IF NOT EXISTS chat_corrections (
-        correction_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, turn_id TEXT, message_id TEXT,
-        quoted_text TEXT NOT NULL, note TEXT, repo_slug TEXT, created_at INTEGER NOT NULL
-      );
-    `);
-    this.db.transaction(() => {
-      const columns = this.db.query<{ name: string }>("PRAGMA table_info(chats)").all();
-      if (!columns.some(({ name }) => name === "archived_at")) {
-        this.db.exec("ALTER TABLE chats ADD COLUMN archived_at INTEGER");
-      }
-    }).immediate();
+    try {
+      migrateDatabase(this.db);
+    } catch (error) {
+      if (typeof dbOrPath === "string") this.db.close();
+      throw error;
+    }
   }
 
   private clean(text: string): string {
@@ -425,6 +420,7 @@ export class SqliteChatStore implements ChatStore {
 
   ensureChat(input: EnsureChatInput): ChatRecord {
     const existing = this.getChat(input.chat_id);
+    const botId = chatOwner(input, existing);
     const now = Date.now();
     const spaceId = input.scope_space_id != null ? this.clean(input.scope_space_id) : null;
     const repo = input.scope_repo != null ? this.clean(input.scope_repo) : null;
@@ -435,8 +431,8 @@ export class SqliteChatStore implements ChatStore {
         .run(nextSpace, nextRepo, now, input.chat_id);
       return { ...existing, scope_space_id: nextSpace, scope_repo: nextRepo, updated_at: now };
     }
-    this.db.query("INSERT INTO chats (chat_id, channel, external_thread_id, scope_space_id, scope_repo, frozen_memory_epoch, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)")
-      .run(input.chat_id, this.clean(input.channel ?? "herdr_local"), input.external_thread_id ?? null, spaceId, repo, now, now);
+    this.db.query("INSERT INTO chats (chat_id, bot_id, channel, external_thread_id, scope_space_id, scope_repo, frozen_memory_epoch, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)")
+      .run(input.chat_id, botId, this.clean(input.channel ?? "herdr_local"), input.external_thread_id ?? null, spaceId, repo, now, now);
     return this.getChat(input.chat_id)!;
   }
 
@@ -449,6 +445,7 @@ export class SqliteChatStore implements ChatStore {
   }
 
   submitTurn(input: SubmitTurnInput): SubmitTurnResult {
+    const turnKind = TurnKindSchema.parse(input.turn_kind ?? "user");
     const fingerprint = createHash("sha256").update(input.user_text, "utf16le").digest("hex");
     const redactedText = this.clean(input.user_text);
     return this.db.transaction(() => {
@@ -458,13 +455,13 @@ export class SqliteChatStore implements ChatStore {
       ).get(input.chat_id, input.client_msg_id);
       if (existing) {
         const mismatch = existing.fingerprint !== null ? existing.fingerprint !== fingerprint : existing.user_text !== redactedText;
-        if (mismatch) throw new IdempotencyConflictError(input.chat_id, input.client_msg_id);
+        if (mismatch || existing.turn_kind !== turnKind) throw new IdempotencyConflictError(input.chat_id, input.client_msg_id);
         const { fingerprint: _fp, ...turn } = existing;
         return { turn, duplicate: true };
       }
       const turnId = `turn_${randomUUID()}`;
-      this.db.query("INSERT INTO chat_turns (turn_id, chat_id, client_msg_id, user_text, status) VALUES (?, ?, ?, ?, 'queued')")
-        .run(turnId, input.chat_id, input.client_msg_id, redactedText);
+      this.db.query("INSERT INTO chat_turns (turn_id, chat_id, client_msg_id, user_text, turn_kind, status) VALUES (?, ?, ?, ?, ?, 'queued')")
+        .run(turnId, input.chat_id, input.client_msg_id, redactedText, turnKind);
       this.db.query("INSERT INTO chat_turn_fingerprints (turn_id, fingerprint) VALUES (?, ?)").run(turnId, fingerprint);
       this.db.run("UPDATE chats SET archived_at = NULL WHERE chat_id = ? AND archived_at IS NOT NULL", input.chat_id);
       return { turn: this.getTurn(turnId)!, duplicate: false };

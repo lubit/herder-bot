@@ -185,3 +185,91 @@ herdr-bot/
 | **Track E：三栏 GPUI 模块集群、Board API 与实机布局** | `src/chat/{board-routes,server}.ts`, `bin/hc-bot.ts`, `mod/bot-chat/{mod.json,main.js,sidebar-tree.js,thread-view.js,inspector-board.js,cards.js}`, `scripts/sync-mod.sh`, `~/.config/herdr-app/layouts/herdr-bot.json`, `tests/e2e/*` | 完成 `/v1/orca/board` API、`sidebar`/`thread`/`inspector` 三态 GPUI 视图与 `herdr-bot` 三栏布局热加载；通过 `herdr-app check`、`herdr-app status` 零报错与 `herdr-app shot` 实机视觉核验 | **Antigravity (`bot-agy`)** |
 
 **Status**: Complete
+
+---
+
+## Stage 7 (P0 / Phase 0): 结构解耦、单一迁移入口与契约冻结（TUI-Only P0）
+
+**Goal**: 零行为变化拆解核心巨型文件耦合，落地单一 SQLite 迁移入口（含多 Bot 与 Orchestration Run 全量表结构）和冻结共享 TS 契约接口，为 Track 1（Codex）与 Track 2（Antigravity）创造零文件冲突的并行开发边界。
+
+**Success Criteria**:
+- 新增单一迁移入口 `src/core/migrate.ts`，`openDatabase()`（`src/core/db.ts`）与 `SqliteChatStore`（`src/chat/contracts.ts`）均统一委托其执行迁移：
+  - `chats` 新增 `bot_id TEXT NOT NULL DEFAULT 'main'`（回填优先级：`bot_thread_sessions.bot_id != 'main'` → 合法 `<bot_id>:` 前缀 → `'main'`），加 `BEFORE UPDATE` trigger 禁止篡改 `chats.bot_id`，并一次性重建唯一约束为 `UNIQUE(bot_id, channel, external_thread_id)`；
+  - `chat_turns` 新增 `turn_kind TEXT NOT NULL DEFAULT 'user' CHECK(turn_kind IN ('user','run_summary','bot_delegate'))`；
+  - 新增 `bot_runs`（含 `summary_attempts`，去掉冗余 `sealed_at` / `lease_version`）、`bot_run_dispatches`（保留 `target_kind CHECK('worker'|'bot')` 供 P0.5 占位，关联 `bot_work(source='run', external_id=dispatch_id)`）、`bot_run_events`（`PRIMARY KEY(attempt_id, event_id)`）、`bot_run_questions`（含 `allow_text`, `delivered_at`, `delivery_attempts`, `expires_at`, `version` 及 `UNIQUE(dispatch_id) WHERE status='open'`）；
+  - 新增 daemon 单例文件锁（`O_EXCL botd.lock`）工具函数，防止多进程并发执行同一 turn。
+- 零行为变化结构搬移：
+  - 新增 `src/daemon/bootstrap.ts`（`DaemonService { name, start(), stop(), tick?() }` 注册表 + 组合根），收敛 `bin/hc-bot.ts:runDaemonForeground`；
+  - `src/chat/server.ts` 路由注册模块化（`registerRoute({ method, path, auth: 'human' | 'bot' | 'any', handler })`），POST 默认强制鉴权（反转 `bearerOnly` 白名单）；
+  - 冻结共享契约文件：`src/core/bot-registry.ts`（唯一 `BotIdSchema`、`listBots`、`getBot`）、`src/core/bot-context.ts`（`BotContext` 与授权矩阵接口）、`src/worker/run-contracts.ts`（`RunStore` 接口、扁平事件 wire schema、终态映射表）；
+  - `src/chat/contracts.ts` 扩展 `ChatEventKind`（含 `turn_kind` 透传），保证现有 244 个测试与 `tsc --noEmit` 100% 全绿。
+
+**Tests**:
+- `tests/unit/migrate-parity.test.ts`：校验 `openDatabase` 与 `SqliteChatStore` 双入口建库 `PRAGMA table_info` / `index_list` 完全一致；校验历史库 `chats.bot_id` 回填优先级、`UPDATE chats SET bot_id` 触发器阻断、多 Bot 同 `external_thread_id` 共存、以及 `bot_run_questions` 单 open 约束。
+
+**Status**: Complete
+
+---
+
+## Stage 8 (P0 / Phase 1): 双轨并行核心实现（Track 1 多 Bot 隔离 + Track 2 Run 闭环与 TUI）
+
+**Goal**: 在 Phase 0 冻结的接口缝上，Codex 与 Antigravity 零冲突并行完成「多 Bot 运行态隔离与安全加固」及「Orchestration Run 汇聚、扁平双向沙箱问答、自动唤醒汇总与 TUI 交互」。
+
+### 并行分工（Exclusive Target）
+| 轨道 | 执行 Agent | 独占文件范围 | 核心交付 |
+|---|---|---|---|
+| **Track 1** | **Codex (`p0-codex`)** | `src/core/config.ts`, `src/core/bot-registry.ts`, `src/core/bot-context.ts`, `src/chat/brain.ts`, `src/chat/model-providers.ts`, `src/chat/cli-session-pool.ts`, `src/chat/gateway-provider.ts`, `src/memory/mcp-server.ts`, `src/worker/thread-manager.ts`, `src/daemon/services/runtimes.ts`, `src/chat/routes/models.ts`, `src/chat/tui.ts`（仅 bootstrap / bot 归属 / `/model` 区间） | 1. `BotRuntimeManager` 按 `bot_id` 隔离配置/SOUL/MEMORY/FrozenPrefix(`bot_id:chat_id:epoch`)/Model Pool/CLI Session Pool（全局 env 凭据仅 `main` 兜底）；<br>2. 安全修复：可信 `BotContext` 强制覆盖模型入参 `chat_id`、`readPath` `realpath` 目录归属校验、Human vs Scoped Bot Token 授权矩阵、全入口（Gateway/CLI/stdio MCP）统一鉴权；<br>3. `BrainEngine.adoptQueuedTurn(turnId)`、`turn_kind` 隔离（取消/归档/历史/标题只算 `user`）、汇总期服务端强制禁派发；<br>4. 按 `bot_id` 作用域 `/model`（修复 `UPDATE bot_thread_sessions` 无 `WHERE` 及全员广播）。 |
+| **Track 2** | **Antigravity (`p0-agy`)** | `src/worker/run-store.ts`, `src/worker/run-supervisor.ts`, `src/worker/control-plane.ts`, `src/worker/dispatcher.ts`, `src/worker/reply.ts`, `src/daemon/services/runs.ts`, `src/chat/routes/orca-runs.ts`, `src/chat/routes/worker.ts`, `src/core/orca-board.ts`（仅追加 `readRuns`）, `src/chat/tui-runs.ts`, `bin/hc-bot.ts`（仅 `reply`/`run` CLI 子命令） | 1. `RunStore`（纯 DB、`IMMEDIATE` 事务）+ `RunSupervisor`（并发启动上限 3、启动前预分配 `attemptId` 重启重绑、静默 `no_reply` 探测、`waiting_for_input` 豁免 idle 回收、`delivered_at` 补投、重启恢复未完成 `run_summary`）；<br>2. `attemptDir` 扁平安全文件协议（`ev.<event_id>.json` / `answer.<event_id>.json`，`assertAttempt` + `O_NOFOLLOW` + `tmp+rename`，PTY 自包含脱敏答案，兼容旧 `reply.json`）+ `hc-bot reply --kind done\|question\|escalation`；<br>3. 严格 `Keep`×`Done` 单事务仲裁（删除 `work_id OR terminal_id` 宽匹配，未命中返回 `404/409`）；<br>4. `src/chat/tui-runs.ts`：`/runs`, `/run`, `/answer <Q#> <choice\|text>`, `/keep`, `/cancel`（离线落库、重启补投）及 `run_summary` 三态可见性（空闲/回复中/启动回放）。 |
+
+**Success Criteria**:
+- 两条轨道各自新增的 unit + integration 测试全部通过，`tsc --noEmit` 零错误。
+- `mod/` 零改动，现有 `tests/e2e/mod-check.test.ts` 与既有 244 个测试全部保持全绿。
+
+**Tests**:
+- `tests/unit/bot-runtime-isolation.test.ts`（多 Bot 独立目录/SOUL/Model/凭据隔离、模型伪造 `chat_id` 与越界 `read_file` 拦截、Scoped Bot Token 调 `runs/answer` 被 403 拒绝）
+- `tests/unit/run-store.test.ts`（Run 创建/结算/唯一汇总 turn 幂等、`Keep`×`Done` 并发仲裁、单 open question 约束与乐观锁 409）
+- `tests/integration/run-lifecycle.test.ts`（双并行 Worker → 扁平文件 `question` + `/answer` → `done` → 自动唤醒 `run_summary` 且汇总期二次派发被服务端拦截）
+- `tests/integration/tui-runs.test.ts`（TUI 空闲/回复中/启动回放三态渲染 `run_summary`、`/answer` 409/422、`/keep` 在 `done` 后返回错误、daemon 离线 `/answer` 落库重启补投）
+
+**Status**: Complete
+
+---
+
+## Stage 9 (P0 / Phase 2): 合流联调与对抗验收（崩溃注入 / 并发竞态 / 沙箱攻击）
+
+**Goal**: 合并两轨成果，由 Claude 执行对抗级安全与可靠性验收，修清全部阻断与高危问题后向用户交付。
+
+**Success Criteria**:
+- 全仓 `tsc --noEmit` 0 error，`bun test` 100% 全绿，新增核心模块行覆盖率 ≥ 80%。
+- 对抗测试全部通过：
+  1. 崩溃注入：`settle` 后、`answer` 落库写文件前、`summary` 创建后各模拟重启一次，状态自动收敛且无重复汇总、无丢失答复；
+  2. `attemptDir` symlink 替换攻击测试：Worker 试图在 `attemptDir` 放置 symlink 覆盖 `ev.*.json` / `answer.*.json` 均被拦截，绝不读写沙箱外路径；
+  3. `Keep`×`Done` 并发压测：同一 Dispatch 并发触发 Keep 与 Done，结果单调一致无脏状态；
+  4. 多 Bot 模型切换：Bot A 切模型不影响 Bot B 的 `bot.toml`、`bot_thread_sessions` 与在线通知。
+
+**Status**: Complete
+
+---
+
+## Stage 10: `/model` 三维分离（智能体/模型/推理强度）、Herdr 智能体对齐与 Gemini 接入
+
+**Goal**: 将 `/model` 升级为智能体（`provider`）、模型（`model` + `[model.by_agent]` 记忆）、推理强度（`effort`）三维独立定制与局部 Patch API；对齐本机 Herdr 智能体发现与定制启动器（`catpaw-gateway` 的 `codex`、定制 `claude`/`claude-carbon`、`antigravity`/`agy`、`gemini`）；接入 `gemini` CLI 对话引擎并保持全仓文件 `< 800` 行。
+
+**Success Criteria**:
+- **Phase 0（契约与 Schema 冻结）**：新增 `src/core/model-effort.ts`（统一 `effort` 枚举、能力表与降级映射）；`src/core/config.ts` 增加 `"gemini"`、`"antigravity"`→`"agy"` 归一化、`ModelEffortSchema`、`[model.by_agent]`、`[agents.<id>]`、`ModelSelectionPatchSchema` 与三维 `writeModelSelection`；`src/core/migrate.ts` & `src/worker/thread-manager.ts` 迁移 `bot_thread_sessions`（`provider` CHECK 加 `'gemini'` + 新增 `effort` 列）；`src/chat/contracts.ts` 透传 `effort`。
+- **Track A（引擎层与 Herdr 启动器）**：新增 `src/core/herdr-agents.ts`（按 `[agents.<id>]` → `programs.json` → `main` Bot 缓存式 `zsh -lic whence -w` 安全位置参数启动 → `PATH` → fallback 优先级，非 `main` 严禁加载宿主 `.zshrc`）、`src/chat/cli-adapters.ts`、`src/chat/gemini-provider.ts`（`gemini -p '' -o stream-json --approval-mode plan --skip-trust` + 自然退出等待）；瘦身 `src/chat/model-providers.ts`、`src/chat/cli-session-pool.ts`（`turn/start.params.effort` + `sessionKey` 含 `effort` & 启动签名 + 先 `SIGTERM` 后 `SIGKILL`）、`src/chat/gateway-provider.ts`（OpenAI `reasoning_effort` + Anthropic `output_config.effort`/`max_tokens` 保护）、`src/chat/brain.ts`。
+- **Track B（Patch 路由与 TUI 三维交互）**：新增 `src/chat/routes/model-routes.ts`（`POST /v1/models/select` 局部 Patch 合并 + 兼容旧平铺结构）、`src/chat/tui-model.ts`（`/model`、`/model agent` / `/agent`、`/model model`、`/model effort` / `/effort`、`/model reset`、兼容旧快捷写法、展示实际启动来源与 Herdr 未接入引擎提示）；瘦身 `src/chat/server.ts`、`src/chat/tui.ts`、`src/daemon/bootstrap.ts`。
+- 全仓 `./node_modules/.bin/tsc --noEmit` 0 error，`bun test` 100% 全绿，所有文件 `< 800` 行，零 `console.log`，`mod/` 零改动。
+
+**Tests**:
+- `tests/unit/herdr-agents.test.ts`、`tests/unit/model-effort.test.ts`、`tests/unit/gemini-provider.test.ts`、`tests/unit/model-routes.test.ts`、`tests/integration/tui-model-3d.test.ts`
+
+**Status**: Complete
+
+---
+
+## Stage 11（规划待确认 · 路径 A Step 1）: Rust 边界组件迁移（`hc-bot-wrap` + `hc-bot-hook`）
+
+**Goal**: 搭建仓库 `rust/` Cargo workspace，将最受益的沙箱包装器（`bin/hc-bot-wrap.ts`）和 3 个 `python3` Hook 脚本（`hooks/*-hook.sh`）迁移为原生单文件 Rust 二进制，消除沙箱暴露 Bun 运行时和 Hook 冷启动延迟。
+
+**Status**: Not Started

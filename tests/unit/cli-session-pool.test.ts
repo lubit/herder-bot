@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrainEngine, ProviderRegistry, type ProviderRegistryOptions } from "../../src/chat/brain.ts";
 import { InboundHub } from "../../src/chat/channel.ts";
-import { PersistentCliPool, type CodexAppServerSpec } from "../../src/chat/cli-session-pool.ts";
+import { PersistentCliPool, type CodexAppServerSpec, type NdjsonSessionSpec } from "../../src/chat/cli-session-pool.ts";
 import { InMemoryChatStore } from "../../src/chat/contracts.ts";
 import { gatewayConfigSchema, modelConfigSchema, resolveGatewayConfig } from "../../src/core/config.ts";
 
@@ -100,8 +100,10 @@ it("reuses a single warm Claude stream-json process across turns without resendi
   `);
   const { registry, store, brain } = makeRegistry("claude", binary);
 
-  const t1 = await brain.runTurn({ chat_id: "c1", client_msg_id: "m1", text: "first question", model: "sonnet" });
-  const t2 = await brain.runTurn({ chat_id: "c1", client_msg_id: "m2", text: "second question", model: "sonnet" });
+  const prefix = await brain.getFrozenPrefix("c1");
+  registry.warm({ chatId: "c1", frozenPrefix: prefix.content, prefixHash: prefix.hash, model: "sonnet", effort: "xhigh" });
+  const t1 = await brain.runTurn({ chat_id: "c1", client_msg_id: "m1", text: "first question", model: "sonnet", effort: "xhigh" });
+  const t2 = await brain.runTurn({ chat_id: "c1", client_msg_id: "m2", text: "second question", model: "sonnet", effort: "high" });
   expect(t1.status).toBe("succeeded");
   expect(t2.status).toBe("succeeded");
   const pid1 = Number(t1.reply_md!.split(":")[1]);
@@ -111,13 +113,16 @@ it("reuses a single warm Claude stream-json process across turns without resendi
 
   const entries = readLog(logPath);
   expect(entries.filter((e) => e.event === "spawn")).toHaveLength(1);
+  const argv = entries[0]!.argv as string[];
+  const effortAt = argv.indexOf("--effort");
+  expect(argv.slice(effortAt, effortAt + 2)).toEqual(["--effort", "high"]);
   const turns = entries.filter((e) => e.event === "turn");
   expect(turns[0]?.text).toContain("first question");
   expect(turns[1]?.text).toBe("second question");
   expect(String(turns[1]?.text)).not.toContain("first question");
 
   // Switching model spawns a fresh process and terminates the old one.
-  const t3 = await brain.runTurn({ chat_id: "c1", client_msg_id: "m3", text: "after model switch", model: "opus" });
+  const t3 = await brain.runTurn({ chat_id: "c1", client_msg_id: "m3", text: "after model switch", model: "opus", effort: "high" });
   expect(t3.status).toBe("succeeded");
   const pid3 = Number(t3.reply_md!.split(":")[1]);
   expect(pid3).not.toBe(pid1);
@@ -126,7 +131,7 @@ it("reuses a single warm Claude stream-json process across turns without resendi
 
   // Rotating frozen memory epoch changes prefixHash and respawns cleanly.
   store.rotateFrozenMemoryEpoch("c1");
-  const t4 = await brain.runTurn({ chat_id: "c1", client_msg_id: "m4", text: "after reset", model: "opus" });
+  const t4 = await brain.runTurn({ chat_id: "c1", client_msg_id: "m4", text: "after reset", model: "opus", effort: "high" });
   expect(t4.status).toBe("succeeded");
   const pid4 = Number(t4.reply_md!.split(":")[1]);
   expect(pid4).not.toBe(pid3);
@@ -230,9 +235,18 @@ it("reuses a persistent Agy stream-json process across turns using the event=use
   // Cached model metadata is re-emitted on turn 2.
   const turn2Done = store.listEventsAfter("a1", 0).filter((e) => e.kind === "turn_done")[1];
   expect(turn2Done?.payload.model).toBe("gemini-4-neon-high");
+
+  const t3 = await brain.runTurn({ chat_id: "a1", client_msg_id: "m3", text: "more reasoning", effort: "max" });
+  expect(t3.status).toBe("succeeded");
+  expect(t3.reply_md).not.toBe(t2.reply_md);
+  const spawns = readLog(logPath).filter(({ event }) => event === "spawn");
+  expect(spawns).toHaveLength(2);
+  expect(spawns[1]?.argv).toEqual([
+    "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands", "--effort", "max",
+  ]);
 });
 
-it("keeps codex app-server warm across turns, rejects server requests, emits deltas/tools, and sends turn/interrupt on cancel", async () => {
+it("reuses wrapped Codex across explicit efforts, resets the session on default, and interrupts on cancel", async () => {
   const { binary, logPath } = makeMockBinary("codex", `
     let n = 0;
     for await (const msg of readLines()) {
@@ -263,9 +277,15 @@ it("keeps codex app-server warm across turns, rejects server requests, emits del
       }
     }
   `);
-  const { brain, store } = makeRegistry("codex", binary);
+  const registry = new ProviderRegistry(modelConfigSchema.parse({ provider: "codex", effort: "max" }), {
+    persistent: true, allowShellLauncher: false, env: { HOME: root, PATH: root, HERDR_APP_HOME: root },
+    botAgents: { codex: { argv: [binary, "--profile", "mock"] } },
+  });
+  registries.push(registry);
+  const store = new InMemoryChatStore();
+  const brain = new BrainEngine({ store, hub: new InboundHub(), providerRegistry: registry });
   const t1 = await brain.runTurn({ chat_id: "x1", client_msg_id: "m1", text: "one", model: "gpt-5.4" });
-  const t2 = await brain.runTurn({ chat_id: "x1", client_msg_id: "m2", text: "two", model: "gpt-5.4" });
+  const t2 = await brain.runTurn({ chat_id: "x1", client_msg_id: "m2", text: "two", model: "gpt-5.4", effort: "low" });
   expect(t1.status).toBe("succeeded");
   expect(t2.status).toBe("succeeded");
   expect(t1.reply_md).toBe(t2.reply_md);
@@ -274,16 +294,25 @@ it("keeps codex app-server warm across turns, rejects server requests, emits del
   expect(events.some((e) => e.kind === "thinking_delta" && e.payload.text === "plan")).toBe(true);
   expect(events.some((e) => e.kind === "tool_event" && e.payload.tool === "command_execution" && e.payload.state === "done")).toBe(true);
 
-  const logBeforeCancel = readLog(logPath);
-  expect(logBeforeCancel.filter((e) => e.event === "spawn")).toHaveLength(1);
-  expect(logBeforeCancel[0]?.argv).toEqual(["app-server"]);
-  expect(logBeforeCancel.some((e) => e.event === "rpc" && e.id === 901 && (e.error as { code?: number })?.code === -32601)).toBe(true);
-  const turnStarts = logBeforeCancel.filter((e) => e.method === "turn/start");
-  expect((turnStarts[1]?.params as { input: Array<{ text: string }> }).input[0]?.text).toBe("two");
+  const t3 = await brain.runTurn({ chat_id: "x1", client_msg_id: "m3", text: "engine default", model: "gpt-5.4", effort: "" });
+  expect(t3.status).toBe("succeeded");
+  expect(t3.reply_md).not.toBe(t2.reply_md);
+  await waitExited(Number(t1.reply_md!.split(":")[1]));
 
-  // Cancel issues turn/interrupt and closes the cancelled process.
-  const pid = Number(t1.reply_md!.split(":")[1]);
-  const queued = brain.enqueueTurn({ chat_id: "x1", client_msg_id: "m3", text: "hang", model: "gpt-5.4" });
+  const log = readLog(logPath);
+  expect(log.filter(({ event }) => event === "spawn").map(({ argv }) => argv)).toEqual([
+    ["--profile", "mock", "app-server"], ["--profile", "mock", "app-server"],
+  ]);
+  expect(log.some((e) => e.event === "rpc" && e.id === 901 && (e.error as { code?: number })?.code === -32601)).toBe(true);
+  const params = log.filter(({ method }) => method === "turn/start").map(({ params }) =>
+    params as { readonly effort?: string; readonly input: readonly { readonly text: string }[] });
+  expect(params.map(({ effort }) => effort)).toEqual(["xhigh", "low", undefined]);
+  expect(params[1]?.input[0]?.text).toBe("two");
+  expect(Object.keys(params[2]!)).not.toContain("effort");
+  expect(params[2]?.input[0]?.text).toContain("User: two");
+
+  const pid = Number(t3.reply_md!.split(":")[1]);
+  const queued = brain.enqueueTurn({ chat_id: "x1", client_msg_id: "m4", text: "hang", model: "gpt-5.4", effort: "" });
   const deadline = Date.now() + 2_000;
   while (!store.listEventsAfter("x1", 0).some((e) => e.turn_id === queued.turn.turn_id && e.kind === "delta") && Date.now() < deadline) {
     await Bun.sleep(10);
@@ -292,6 +321,40 @@ it("keeps codex app-server warm across turns, rejects server requests, emits del
   expect((await queued.done).status).toBe("interrupted");
   await waitExited(pid);
   expect(readLog(logPath).some((e) => e.method === "turn/interrupt")).toBe(true);
+});
+
+it("replaces a session on launcher signature change and gives the previous launcher time to clean up", async () => {
+  const { binary, logPath } = makeMockBinary("claude", `
+    process.on("SIGTERM", () => { setTimeout(() => log({ event: "cleanup" }), 30); });
+    for await (const msg of readLines()) emit({ type: "result", result: msg.text });
+  `);
+  const spec: NdjsonSessionSpec = {
+    kind: "ndjson", provider: "claude", binary, argvPrefix: ["--wrapper"], args: ["--stream"], launchSignature: "v1",
+    formatInput: (request) => JSON.stringify({ text: request.userText }),
+    createParser: () => (frame) => frame.type === "result"
+      ? { completed: true, chunks: [{ kind: "delta", text: String(frame.result) }] } : undefined,
+  };
+  const request = {
+    chatId: "wrapper", turnId: "first", frozenPrefix: "prefix", prefixHash: "hash", frozenMemoryEpoch: 1,
+    dynamicContext: "", history: [], userText: "hello", contextRefs: [], recalledMemories: [],
+  } as const;
+  const pool = new PersistentCliPool();
+  const run = async (session: NdjsonSessionSpec, input: Parameters<PersistentCliPool["stream"]>[2]) => {
+    for await (const chunk of pool.stream(input.chatId, session, input)) expect(chunk).toEqual({ kind: "delta", text: "hello" });
+  };
+  try {
+    await run(spec, request);
+    const firstPid = Number(readLog(logPath)[0]?.pid);
+    await run({ ...spec, launchSignature: "v2" }, { ...request, turnId: "second", previousTurnId: "first", history: [
+      { role: "user", content: "hello" }, { role: "assistant", content: "hello" },
+    ] });
+    await waitExited(firstPid);
+    const log = readLog(logPath);
+    expect(log.filter(({ event }) => event === "spawn").map(({ argv }) => argv)).toEqual([
+      ["--wrapper", "--stream"], ["--wrapper", "--stream"],
+    ]);
+    expect(log.find(({ event, pid }) => event === "cleanup" && pid === firstPid)).toBeDefined();
+  } finally { pool.closeAll(); }
 });
 
 it("discards an in-flight Codex prewarm on close without respawning it or evicting a reopened session", async () => {
@@ -382,4 +445,94 @@ it("prewarms a chat session, evicts LRU idle sessions over maxSessions, and reap
 
   // Idle TTL reaps w2 automatically.
   await waitExited(pid2, 2_500);
+});
+
+it("isolates non-main CLI child process env with explicit whitelist and separates pool keys by botId and permissionScopeHash", async () => {
+  const { binary, logPath } = makeMockBinary("claude", `
+    log({
+      event: "env",
+      home: process.env.HOME ?? null,
+      codexHome: process.env.CODEX_HOME ?? null,
+      anthropicKey: process.env.ANTHROPIC_API_KEY ?? null,
+      openaiKey: process.env.OPENAI_API_KEY ?? null,
+      awsSecret: process.env.AWS_SECRET_ACCESS_KEY ?? null,
+    });
+    for await (const msg of readLines()) {
+      emit({ type: "result", is_error: false, result: "pid:" + process.pid });
+    }
+  `);
+  const qaHome = join(root, "qa-home");
+  mkdirSync(qaHome, { recursive: true });
+  const prevSecret = process.env.AWS_SECRET_ACCESS_KEY;
+  process.env.AWS_SECRET_ACCESS_KEY = "host-leaked-aws-secret";
+  try {
+    const qaModel = modelConfigSchema.parse({ provider: "claude", env: { OPENAI_API_KEY: "qa-own-openai-key" } });
+    const qaRegistry = new ProviderRegistry(qaModel, {
+      botId: "qa",
+      cwd: qaHome,
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        ANTHROPIC_API_KEY: "host-anthropic-secret",
+        OPENAI_API_KEY: "host-openai-secret",
+      },
+      persistent: true,
+      detectExecutable: (cmd) => (cmd === "claude" ? binary : undefined),
+    });
+    registries.push(qaRegistry);
+    const store = new InMemoryChatStore();
+    const brain = new BrainEngine({ store, hub: new InboundHub(), botId: "qa", providerRegistry: qaRegistry });
+    store.ensureChat({ chat_id: "shared-chat", bot_id: "qa" });
+    const turn = await brain.runTurn({ chat_id: "shared-chat", client_msg_id: "m-qa-1", text: "env check" });
+    expect(turn.status).toBe("succeeded");
+
+    const envEntry = readLog(logPath).find((e) => e.event === "env")!;
+    expect(envEntry.home).toBe(qaHome);
+    expect(envEntry.codexHome).toBe(join(qaHome, ".codex"));
+    expect(envEntry.anthropicKey).toBeNull();
+    expect(envEntry.openaiKey).toBe("qa-own-openai-key");
+    expect(envEntry.awsSecret).toBeNull();
+
+    // PersistentCliPool separates entries by botId and permissionScopeHash on the same chatId.
+    const pool = new PersistentCliPool({ idleTtlMs: 60_000, maxSessions: 8 });
+    try {
+      const makeSpec = (botId: string, permissionScopeHash: string) => ({
+        kind: "ndjson" as const,
+        provider: "claude",
+        botId,
+        binary,
+        args: [] as readonly string[],
+        cwd: qaHome,
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: qaHome },
+        prefixHash: "same-prefix",
+        permissionScopeHash,
+        createParser: () => (frame: Record<string, unknown>) =>
+          frame.type === "result" ? { completed: true as const, chunks: [{ kind: "delta" as const, text: String(frame.result ?? "") }] } : undefined,
+        formatInput: (req: { userText: string }) => JSON.stringify({ text: req.userText }) + "\n",
+      });
+      const baseReq = {
+        chatId: "same-chat", turnId: "t1", frozenPrefix: "sys", prefixHash: "same-prefix",
+        frozenMemoryEpoch: 1, dynamicContext: "", contextRefs: [], recalledMemories: [], history: [], userText: "hi",
+      };
+      const collectText = async (spec: ReturnType<typeof makeSpec>, turnId: string) => {
+        let out = "";
+        for await (const chunk of pool.stream("same-chat", spec, { ...baseReq, turnId })) {
+          if (chunk.kind === "delta") out += chunk.text;
+        }
+        return out;
+      };
+      const pidAlpha = await collectText(makeSpec("alpha", "scope-1"), "t1");
+      const pidBeta = await collectText(makeSpec("beta", "scope-1"), "t2");
+      expect(pidAlpha).not.toBe(pidBeta);
+      expect(pool.size).toBe(2);
+
+      // Changing permissionScopeHash for alpha respawns instead of reusing alpha's old CLI process.
+      const pidAlphaScope2 = await collectText(makeSpec("alpha", "scope-2"), "t3");
+      expect(pidAlphaScope2).not.toBe(pidAlpha);
+    } finally {
+      pool.closeAll();
+    }
+  } finally {
+    if (prevSecret === undefined) delete process.env.AWS_SECRET_ACCESS_KEY;
+    else process.env.AWS_SECRET_ACCESS_KEY = prevSecret;
+  }
 });

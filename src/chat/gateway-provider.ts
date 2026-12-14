@@ -1,22 +1,37 @@
+import type { Database } from "bun:sqlite";
 import { constants } from "node:fs";
 import { lstat, open, opendir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import {
+  bindToolContext,
+  createToolAuthorizer,
+  realPathWithin,
+  type BotContext,
+  type ToolAuthorizer,
+} from "../core/bot-context.ts";
+import type { BotDescriptor } from "../core/bot-registry.ts";
 import { extractProxySecrets, type ResolvedGatewayConfig } from "../core/config.ts";
+import { resolveEffectiveEffort, type ModelEffort } from "../core/model-effort.ts";
 import { redactText } from "../core/redact.ts";
 import type { MemoryMcpService } from "../memory/mcp-server.ts";
 import { BoardUpsertSchema, type ControlPlane } from "../worker/control-plane.ts";
 import { workerAgent } from "../worker/instance-guard.ts";
+import { RunStatusSchema } from "../worker/run-contracts.ts";
 import type { ModelProvider, ModelStreamChunk, ModelStreamRequest } from "./contracts.ts";
 import { fetchViaExplicitProxy } from "./proxy-fetch.ts";
 
 export interface GatewayToolContext {
+  readonly botId?: string;
   readonly botDir?: string;
   readonly cwd?: string;
   readonly secrets?: readonly string[];
   readonly memoryService?: MemoryMcpService;
   readonly controlPlane?: ControlPlane;
+  readonly botDescriptor?: BotDescriptor;
+  readonly toolAuthorizer?: ToolAuthorizer;
+  readonly db?: Database;
 }
 
 export interface GatewayStreamModelOptions {
@@ -28,12 +43,16 @@ export interface GatewayStreamModelOptions {
 
 type JsonObject = Record<string, unknown>;
 type Format = ResolvedGatewayConfig["format"];
+type GatewayStreamRequest = ModelStreamRequest & { readonly botContext?: BotContext };
+
+const DISPATCH_TOOLS = new Set(["run_dispatch", "worker_dispatch", "bot_delegate"]);
+const THINKING_BUDGET_TOKENS: Readonly<Partial<Record<ModelEffort, number>>> = { low: 1024, medium: 4096, high: 8192 };
 
 interface GatewayTool {
   readonly name: string;
   readonly description: string;
   readonly inputSchema: JsonObject;
-  readonly run: (args: JsonObject, chatId: string, signal?: AbortSignal) => unknown;
+  readonly run: (args: JsonObject, botContext: BotContext, signal?: AbortSignal) => unknown;
 }
 
 interface ToolCall {
@@ -132,10 +151,30 @@ async function readLines(path: string, offset: number, limit: number, signal?: A
   return result;
 }
 
-function readPath(args: JsonObject, cwd: string): string {
+function allowedFileRoots(context: GatewayToolContext): readonly string[] | undefined {
+  const descriptor = context.botDescriptor;
+  if (!descriptor) return undefined;
+  if (descriptor.botId === "main" && descriptor.allowedRepos === undefined) return undefined;
+  const roots = new Set<string>([descriptor.home]);
+  for (const repo of descriptor.allowedRepos ?? []) roots.add(repo);
+  return [...roots];
+}
+
+function readPath(args: JsonObject, cwd: string, allowedRoots?: readonly string[]): string {
   const path = asText(args.path);
   if (!path || path.includes("\0")) throw new Error("Expected a nonempty path without NUL bytes");
-  return resolve(cwd, path);
+  const resolved = resolve(cwd, path);
+  if (allowedRoots !== undefined) {
+    const verified = realPathWithin(resolved, allowedRoots);
+    if (!verified) throw new Error("Path is outside allowed bot directories");
+    return verified;
+  }
+  return resolved;
+}
+
+function stripContextFields(args: JsonObject): JsonObject {
+  const { chat_id: _chatId, bot_id: _botId, turn_id: _turnId, ...rest } = args;
+  return rest;
 }
 
 function positiveInt(value: unknown, fallback: number, maximum = Number.MAX_SAFE_INTEGER): number {
@@ -206,12 +245,13 @@ const integer = (defaultValue: number, maximum?: number) => ({
 });
 
 function toolsFor(context: GatewayToolContext): GatewayTool[] {
-  const cwd = context.cwd ?? context.botDir ?? process.cwd();
+  const cwd = context.cwd ?? context.botDescriptor?.home ?? context.botDir ?? process.cwd();
+  const fileRoots = allowedFileRoots(context);
   const tools: GatewayTool[] = [];
   const add = (name: string, description: string, properties: JsonObject, required: readonly string[], run: GatewayTool["run"]) => {
     tools.push({ name, description, inputSchema: { type: "object", properties, required }, run });
   };
-  add("list_projects", "Read the index of open Herdr projects.", {}, [], async (_args, _chatId, signal) => {
+  add("list_projects", "Read the index of open Herdr projects.", {}, [], async (_args, _ctx, signal) => {
     const path = context.botDir ? join(context.botDir, "projects.md") : undefined;
     const info = path ? await lstat(path).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
@@ -219,14 +259,14 @@ function toolsFor(context: GatewayToolContext): GatewayTool[] {
     return path && info?.isFile() ? readLines(path, 1, Infinity, signal) : "No project index is available.";
   });
   add("read_file", "Read lines from a local text file. Line numbers start at 1.",
-    { path: string, offset_line: integer(1), limit_lines: integer(200, 500) }, ["path"], (args, _chatId, signal) =>
-      readLines(readPath(args, cwd), positiveInt(args.offset_line, 1), positiveInt(args.limit_lines, 200, 500), signal));
+    { path: string, offset_line: integer(1), limit_lines: integer(200, 500) }, ["path"], (args, _ctx, signal) =>
+      readLines(readPath(args, cwd, fileRoots), positiveInt(args.offset_line, 1), positiveInt(args.limit_lines, 200, 500), signal));
   add("list_dir", "List local directory entries with their file types.",
-    { path: string, limit: integer(100, 300) }, ["path"], (args, _chatId, signal) =>
-      listDir(readPath(args, cwd), positiveInt(args.limit, 100, 300), signal));
+    { path: string, limit: integer(100, 300) }, ["path"], (args, _ctx, signal) =>
+      listDir(readPath(args, cwd, fileRoots), positiveInt(args.limit, 100, 300), signal));
   add("grep_files", "Search local text files recursively for a literal substring.",
-    { path: string, pattern: string, limit: integer(50) }, ["path", "pattern"], (args, _chatId, signal) =>
-      grepFiles(readPath(args, cwd), asText(args.pattern), positiveInt(args.limit, 50), signal));
+    { path: string, pattern: string, limit: integer(50) }, ["path", "pattern"], (args, _ctx, signal) =>
+      grepFiles(readPath(args, cwd, fileRoots), asText(args.pattern), positiveInt(args.limit, 50), signal));
 
   const { memoryService, controlPlane } = context;
   if (memoryService) {
@@ -244,15 +284,37 @@ function toolsFor(context: GatewayToolContext): GatewayTool[] {
       item_id: string, chat_id: string, title: string, summary: string, choices: strings,
       kind: { type: "string", enum: BoardUpsertSchema.shape.kind.options },
       status: { type: "string", enum: BoardUpsertSchema.shape.status.options },
-    }, ["kind", "status", "title"], (args, chatId) => controlPlane.upsertItem({ chat_id: chatId, ...args }));
+    }, ["kind", "status", "title"], (args) => controlPlane.upsertItem(args));
     add("worker_dispatch", "Dispatch a sandboxed coding worker in a linked worktree.", {
       chat_id: string, repo_path: { ...string, description: "Absolute path to the target Git repository." },
       task_spec: string, agent: { type: "string", enum: workerAgent.options }, title: string, external_id: string,
-    }, ["repo_path", "task_spec"], (args, chatId) => controlPlane.dispatchWorker({ chat_id: chatId, ...args }));
+    }, ["repo_path", "task_spec"], (args, ctx) => controlPlane.dispatchWorker(args, ctx));
     add("worker_status", "List active and recent coding workers and their replies.",
       { work_id: string, chat_id: string, limit: integer(20, 100) }, [], (args) => controlPlane.workerStatus(args));
     add("worker_stop", "Stop a worker that the user has not kept.",
       { work_id: string }, ["work_id"], (args) => controlPlane.stopWorker(args));
+    add("run_dispatch", "Dispatch one or more parallel sandboxed workers under a tracked orchestration run.", {
+      objective: string,
+      dispatches: {
+        type: "array", minItems: 1,
+        items: {
+          type: "object",
+          properties: {
+            target_kind: { type: "string", enum: ["worker"], default: "worker" },
+            target_agent: { type: "string", enum: workerAgent.options, default: "codex" },
+            repo_path: { ...string, description: "Absolute path to the target Git repository." },
+            title: string, task_spec: string,
+          },
+          required: ["repo_path", "title", "task_spec"],
+        },
+      },
+    }, ["objective", "dispatches"], (args, ctx) => controlPlane.dispatchRun(args, ctx));
+    add("run_status", "Inspect orchestration runs, dispatches, and open worker questions.", {
+      run_id: string, status: { type: "string", enum: RunStatusSchema.options }, limit: integer(20, 100),
+    }, [], (args, ctx) => controlPlane.runStatus(stripContextFields(args), ctx));
+    add("run_cancel", "Cancel an orchestration run while preserving human-kept workers.", {
+      run_id: string,
+    }, ["run_id"], (args, ctx) => controlPlane.cancelRun(stripContextFields(args), ctx));
   }
   return tools;
 }
@@ -575,13 +637,25 @@ async function* openAiRound(frames: AsyncIterable<JsonObject>): AsyncGenerator<M
 
 export class GatewayStreamModelProvider implements ModelProvider {
   readonly id = "gateway";
+  private readonly toolContext: GatewayToolContext;
   private readonly tools: ReadonlyMap<string, GatewayTool>;
+  private readonly authorizer: ToolAuthorizer;
   private readonly secrets: readonly string[];
   private readonly credentialPattern?: RegExp;
 
   constructor(private readonly options: GatewayStreamModelOptions) {
     const context = options.toolContext ?? {};
+    this.toolContext = context;
     this.tools = new Map(toolsFor(context).map((tool) => [tool.name, tool]));
+    this.authorizer = context.toolAuthorizer
+      ?? (context.botDescriptor
+        ? createToolAuthorizer(context.db, context.botDescriptor)
+        : createToolAuthorizer(context.db, {
+            botId: context.botId ?? "main",
+            allowedTools: undefined,
+            allowedRepos: undefined,
+            canDelegateTo: [],
+          }));
     const credentials = [options.config.apiKey, ...extractProxySecrets(options.config.proxy)].filter(Boolean);
     this.secrets = [...new Set([...(options.secrets ?? []), ...(context.secrets ?? []), ...credentials])];
     // Errors can echo credentials inside URLs or JSON strings, which the generic token matcher protects.
@@ -594,13 +668,24 @@ export class GatewayStreamModelProvider implements ModelProvider {
     }
   }
 
-  async *stream(request: ModelStreamRequest, signal?: AbortSignal): AsyncIterable<ModelStreamChunk> {
+  async *stream(request: GatewayStreamRequest, signal?: AbortSignal): AsyncIterable<ModelStreamChunk> {
     const { config, fetchImpl } = this.options;
     const model = request.model || config.model;
     if (!model.trim()) throw new Error("gateway: set a model in bot.toml [gateway].model or use /model gateway <model>");
 
+    const fallbackBotId = this.toolContext.botId ?? this.toolContext.botDescriptor?.botId ?? "main";
+    const botContext: BotContext = request.botContext ?? {
+      botId: fallbackBotId,
+      chatId: request.chatId,
+      turnId: request.turnId,
+      turnKind: "user",
+      principal: "bot",
+    };
+
     try {
       const anthropic = config.format === "anthropic";
+      const effort = config.effortMode === "off" ? "" : resolveEffectiveEffort("gateway", request.effort ?? "").applied;
+      const budgetTokens = anthropic && config.effortMode === "anthropic_thinking" ? THINKING_BUDGET_TOKENS[effort] ?? 0 : 0;
       const url = new URL(config.baseUrl);
       const base = url.pathname.replace(/\/+$/u, "");
       url.pathname = (base.endsWith("/v1") ? base : base + "/v1") + (anthropic ? "/messages" : "/chat/completions");
@@ -610,7 +695,15 @@ export class GatewayStreamModelProvider implements ModelProvider {
         if (anthropic && config.authHeader === "x-api-key") headers["x-api-key"] = config.apiKey;
         else headers.authorization = "Bearer " + config.apiKey;
       }
-      const tools = [...this.tools.values()].map(({ name, description, inputSchema }) => anthropic
+      const allowedSet = this.toolContext.botDescriptor?.allowedTools
+        ? new Set(this.toolContext.botDescriptor.allowedTools)
+        : undefined;
+      const visibleTools = [...this.tools.values()].filter(({ name }) => {
+        if (botContext.turnKind === "run_summary" && DISPATCH_TOOLS.has(name)) return false;
+        if (allowedSet && !allowedSet.has(name)) return false;
+        return true;
+      });
+      const tools = visibleTools.map(({ name, description, inputSchema }) => anthropic
         ? { name, description, input_schema: inputSchema }
         : { type: "function", function: { name, description, parameters: inputSchema } });
       const user = request.dynamicContext.trim() ? request.dynamicContext + "\n\n" + request.userText : request.userText;
@@ -627,7 +720,9 @@ export class GatewayStreamModelProvider implements ModelProvider {
           method: "POST", headers, signal, redirect: "error",
           ...(config.proxy ? { proxy: config.proxy } : {}),
           body: JSON.stringify({ model, stream: true, messages,
-            ...(anthropic ? { max_tokens: 4096, system: request.frozenPrefix } : {}),
+            ...(anthropic ? { max_tokens: Math.max(4096, budgetTokens + 4096), system: request.frozenPrefix } : {}),
+            ...(!effort ? {} : !anthropic ? { reasoning_effort: effort }
+              : budgetTokens ? { thinking: { type: "enabled", budget_tokens: budgetTokens } } : { output_config: { effort } }),
             ...(withTools ? { tools } : {}),
           }),
         } satisfies RequestInit & { proxy?: string };
@@ -642,7 +737,7 @@ export class GatewayStreamModelProvider implements ModelProvider {
         const round = yield* (anthropic ? anthropicRound(frames, model) : openAiRound(frames));
         hasReply ||= round.hasReply;
         if (!withTools || round.calls.length === 0) break;
-        messages.push(round.assistant, ...(yield* this.runTools(round.calls, config.format, request.chatId, signal)));
+        messages.push(round.assistant, ...(yield* this.runTools(round.calls, config.format, botContext, signal)));
       }
       signal?.throwIfAborted();
       if (!hasReply) throw new Error("returned no reply text");
@@ -658,7 +753,7 @@ export class GatewayStreamModelProvider implements ModelProvider {
     return redactText(masked, this.secrets).slice(0, MAX_TOOL_CHARS);
   }
 
-  private async *runTools(calls: readonly ToolCall[], format: Format, chatId: string, signal?: AbortSignal):
+  private async *runTools(calls: readonly ToolCall[], format: Format, botContext: BotContext, signal?: AbortSignal):
     AsyncGenerator<ModelStreamChunk, JsonObject[]> {
     const results: JsonObject[] = [];
     for (const call of calls) {
@@ -674,7 +769,11 @@ export class GatewayStreamModelProvider implements ModelProvider {
         if (!tool) throw new Error("Unknown tool: " + call.name);
         const args = toolArgs(call.arguments);
         if (!args) throw new Error("Tool arguments must be a JSON object");
-        const output = await tool.run(args, chatId, signal);
+        const boundArgs = bindToolContext(args, botContext);
+        if (!this.authorizer.authorize(botContext, call.name, boundArgs)) {
+          throw new Error("Permission denied for tool: " + call.name);
+        }
+        const output = await tool.run(boundArgs, botContext, signal);
         signal?.throwIfAborted();
         content = this.clean(typeof output === "string" ? output : JSON.stringify(output) ?? "");
         if (call.name === "read_file") content = utf8Prefix(content, MAX_READ_BYTES);

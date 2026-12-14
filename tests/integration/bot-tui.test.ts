@@ -421,7 +421,7 @@ describe("Stage 6 native Bot REPL", () => {
       .toBe("[gateway · kimi-k3.1-pro · 0.8s]");
   });
 
-  it("follows daemon saved model across turns without restart and writes offline /model to main config.botDir", async () => {
+  it("follows daemon selections across turns and persists offline /model to the owning bot", async () => {
     const seenModels: string[] = [];
     const provider: ModelProvider = {
       id: "deterministic",
@@ -450,15 +450,16 @@ describe("Stage 6 native Bot REPL", () => {
       expect(seenModels).toEqual(["saved-v1", "saved-v2"]);
     });
 
-    // Offline /model from a non-main bot thread persists to main config.botDir/bot.toml.
+    const mainPath = join(config.botDir, "bot.toml");
+    const mainToml = readFileSync(mainPath, "utf8");
     const qaDir = join(config.configDir, "bots", "qa");
     mkdirSync(qaDir, { recursive: true });
     writeFileSync(join(qaDir, "SOUL.md"), "# QA Bot\n");
     const offline = terminal(["/model agy gemini-4-neon-high", "/exit"], { chatId: "qa:home" });
-    await offline.done;
-    const mainToml = readFileSync(join(config.botDir, "bot.toml"), "utf8");
-    expect(mainToml).toContain('provider = "agy"');
-    expect(mainToml).toContain('model = "gemini-4-neon-high"');
+    expect((await offline.done).usedDaemon).toBe(false);
+    expect(readFileSync(mainPath, "utf8")).toBe(mainToml);
+    const { provider: savedProvider, model, effort } = loadConfig(env, "qa").bot.model;
+    expect({ provider: savedProvider, model, effort }).toEqual({ provider: "agy", model: "gemini-4-neon-high", effort: "" });
 
     // Online /model sends source_chat_id to /v1/models/select to avoid echoing back to the sender.
     endpoint();
@@ -468,13 +469,15 @@ describe("Stage 6 native Bot REPL", () => {
       if (url.pathname === "/v1/health") return Response.json({ ok: true, pid: process.pid, generation: 1 });
       if (url.pathname === "/v1/models/select") {
         selectBodies.push(JSON.parse(String(init?.body)));
-        return Response.json({ ok: true, active: { provider: "gateway", model: "kimi-k3.1-pro" } });
+        return Response.json({ ok: true, active: { provider: "gateway", model: "kimi-k3.1-pro", effort: "high" } });
       }
       return Response.json({ ok: false }, { status: 404 });
     }) as typeof fetch;
     const online = terminal(["/model gateway kimi-k3.1-pro", "/exit"], { chatId: "chat-abc", fetchImpl });
-    await online.done;
-    expect(selectBodies).toEqual([{ provider: "gateway", model: "kimi-k3.1-pro", source_chat_id: "chat-abc" }]);
+    expect((await online.done).usedDaemon).toBe(true);
+    expect(selectBodies).toEqual([{ patch: { provider: "gateway", model: "kimi-k3.1-pro" }, source_chat_id: "chat-abc" }]);
+    expect(online.text()).toContain("gateway · kimi-k3.1-pro · high");
+    expect(readFileSync(mainPath, "utf8")).toBe(mainToml);
   });
 
   it("delivers idle system_notice (syncing provider/model) and worker_card over WS, and handles /model and /dispatch", async () => {

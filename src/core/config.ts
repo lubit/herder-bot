@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { BotIdSchema, findBotDirectory } from "./bot-registry.ts";
+import { ModelEffortSchema } from "./model-effort.ts";
+export type { BotDescriptor } from "./bot-registry.ts";
 
 const envSchema = z.object({
   HERDR_BOT_CONFIG_DIR: z.string().min(1).optional(),
@@ -17,22 +20,70 @@ export const spacePolicySchema = z.object({
 });
 export type SpacePolicy = Readonly<z.infer<typeof spacePolicySchema>>;
 
-export const ModelProviderIdSchema = z.enum(["auto", "gateway", "claude", "claude-carbon", "codex", "agy", "deterministic"]);
+export const ModelProviderIdSchema = z.enum(["auto", "gateway", "claude", "claude-carbon", "codex", "agy", "gemini", "deterministic"]);
 export type ModelProviderId = z.infer<typeof ModelProviderIdSchema>;
+
+export function normalizeProviderId(raw: ModelProviderId | "antigravity"): ModelProviderId;
+export function normalizeProviderId(raw: string): string;
+export function normalizeProviderId(raw: string): string {
+  return raw === "antigravity" ? "agy" : raw;
+}
+
+const modelProviderInput = ModelProviderIdSchema.or(z.literal("antigravity")).transform((value) => normalizeProviderId(value));
 export const ModelNameSchema = z.string().max(128);
 export const ModelSelectionSchema = z.object({
   provider: ModelProviderIdSchema,
   model: ModelNameSchema.default(""),
+  effort: ModelEffortSchema.default(""),
 });
 export type ModelSelection = Readonly<z.infer<typeof ModelSelectionSchema>>;
 
-export const modelConfigSchema = ModelSelectionSchema.extend({
-  provider: ModelProviderIdSchema.default("auto"),
+const selectionPatch = z.object({
+  provider: modelProviderInput.optional(),
+  model: ModelNameSchema.optional(),
+  effort: ModelEffortSchema.optional(),
+}).strict().refine(({ provider, model, effort }) =>
+  provider !== undefined || model !== undefined || effort !== undefined, "Provide at least one model selection field");
+
+export const ModelSelectionPatchSchema = z.union([
+  z.object({ patch: selectionPatch }).strict(),
+  selectionPatch,
+]).transform((input) => "patch" in input ? input.patch : input);
+export type ModelSelectionPatchInput = Readonly<z.input<typeof ModelSelectionPatchSchema>>;
+export type ModelSelectionPatch = Readonly<z.output<typeof ModelSelectionPatchSchema>>;
+
+const cliCredentialKeys = z.enum([
+  "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL",
+  "GEMINI_API_KEY", "GOOGLE_API_KEY",
+]);
+
+const persistedModelSelectionSchema = ModelSelectionSchema.extend({
+  provider: modelProviderInput.default("auto"),
+  by_agent: z.record(ModelProviderIdSchema, ModelNameSchema).optional(),
+});
+
+export const modelConfigSchema = persistedModelSelectionSchema.extend({
   strict_mcp: z.boolean().default(true),
   timeout_ms: z.number().int().positive().max(2_147_483_647).default(180_000),
   session_idle_ms: z.number().int().min(1_000).max(3_600_000).default(600_000),
+  env: z.record(cliCredentialKeys, z.string().max(4096)).readonly().optional(),
 }).passthrough();
 export type ModelConfig = Readonly<z.infer<typeof modelConfigSchema>>;
+
+type ModelsByAgent = NonNullable<ModelConfig["by_agent"]>;
+type RememberedSelection = ModelSelection & { readonly by_agent?: Readonly<ModelsByAgent> };
+
+export function mergeModelSelectionPatch(current: RememberedSelection, input: ModelSelectionPatchInput):
+  ModelSelection & { readonly by_agent: Readonly<ModelsByAgent> } {
+  const patch = ModelSelectionPatchSchema.parse(input);
+  const provider = patch.provider ?? current.provider;
+  const remembered = { ...current.by_agent, [current.provider]: current.model };
+  const model = patch.model ?? (provider === current.provider ? current.model : remembered[provider] ?? "");
+  return {
+    provider, model, effort: patch.effort ?? current.effort,
+    by_agent: { ...remembered, [provider]: model },
+  };
+}
 
 export const gatewayConfigSchema = z.object({
   format: z.enum(["anthropic", "openai"]).default("anthropic"),
@@ -44,6 +95,7 @@ export const gatewayConfigSchema = z.object({
   model: ModelNameSchema.default(""),
   models: z.array(ModelNameSchema).max(64).default([]),
   max_tool_steps: z.number().int().min(1).max(32).default(8),
+  effort_mode: z.enum(["auto", "output_config", "anthropic_thinking", "off"]).default("auto"),
 }).passthrough();
 export type GatewayConfig = Readonly<z.infer<typeof gatewayConfigSchema>>;
 
@@ -57,23 +109,60 @@ export interface ResolvedGatewayConfig {
   readonly model: string;
   readonly models: readonly string[];
   readonly maxToolSteps: number;
+  readonly effortMode?: GatewayConfig["effort_mode"];
 }
 
+const pathValue = z.string().min(1).max(4096).regex(/^[^\x00-\x1f\x7f]+$/u);
 const botSchema = z.object({
+  name: z.string().trim().min(1).optional(),
+  description: z.string().optional(),
+  home: pathValue.optional(),
+  allowed_repos: z.array(pathValue).readonly().optional(),
+  allowed_tools: z.array(z.string().min(1)).readonly().optional(),
+  can_delegate_to: z.array(z.lazy(() => BotIdSchema)).readonly().optional(),
+  agents: z.record(z.string().min(1), z.object({
+    argv: z.array(z.string().min(1)).min(1),
+    protocol: z.enum(["claude", "codex", "agy", "gemini"]).optional(),
+    env: z.record(z.string(), z.string()).optional(),
+    models: z.array(ModelNameSchema).optional(),
+    label: z.string().optional(),
+  }).strict()).optional(),
+  allow_shell_launcher: z.boolean().optional(),
   model: modelConfigSchema.default({}),
   gateway: gatewayConfigSchema.default({}),
   spaces: z.record(spacePolicySchema).default({}),
   dlp: z.object({ secrets: z.array(z.string().min(1)).default([]) }).default({}),
 }).passthrough();
+export type BotSettings = Readonly<z.infer<typeof botSchema>>;
 
 export interface BotConfig {
+  readonly botId: string;
   readonly configDir: string;
   readonly botDir: string;
+  readonly home: string;
   readonly memoryDir: string;
   readonly stateDir: string;
   readonly dbPath: string;
   readonly socketPath: string;
-  readonly bot: Readonly<z.infer<typeof botSchema>>;
+  readonly bot: BotSettings;
+}
+
+export function readBotFile(path: string): string | undefined {
+  const expected = lstatSync(path, { throwIfNoEntry: false });
+  if (!expected) return undefined;
+  if (!expected.isFile()) throw new Error("Expected a regular Bot file: " + path);
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const actual = fstatSync(fd);
+    if (!actual.isFile() || actual.dev !== expected.dev || actual.ino !== expected.ino) {
+      throw new Error("Bot file changed while opening: " + path);
+    }
+    return readFileSync(fd, "utf8");
+  } finally { closeSync(fd); }
+}
+
+export function readBotSettings(botDir: string): BotSettings {
+  return botSchema.parse(Bun.TOML.parse(readBotFile(join(botDir, "bot.toml")) ?? ""));
 }
 
 export function ensurePrivateDirectory(directory: string): void {
@@ -93,10 +182,11 @@ function seed(path: string, content: string): void {
   }
 }
 
-export function resolveModelConfig(config: ModelConfig, env: NodeJS.ProcessEnv): ModelConfig {
-  const override = env.HERDR_BOT_MODEL?.trim();
-  if (!override || override === config.provider) return config;
-  return { ...config, provider: ModelProviderIdSchema.parse(override), model: "" };
+export function resolveModelConfig(config: ModelConfig, env: NodeJS.ProcessEnv, botId = "main"): ModelConfig {
+  const override = botId === "main" ? env.HERDR_BOT_MODEL?.trim() : undefined;
+  if (!override) return config;
+  const provider = ModelProviderIdSchema.parse(normalizeProviderId(override));
+  return provider === config.provider ? config : { ...config, provider, model: config.by_agent?.[provider] ?? "" };
 }
 
 const loopbackHosts = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
@@ -132,8 +222,9 @@ export function extractProxySecrets(proxyUrl: string | undefined): readonly stri
   ].filter(Boolean))];
 }
 
-export function resolveGatewayConfig(config: GatewayConfig | undefined, env: NodeJS.ProcessEnv = process.env): ResolvedGatewayConfig | null {
-  const envProxy = normalizeProxyUrl(env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy);
+export function resolveGatewayConfig(config: GatewayConfig | undefined, env = process.env, botId = "main"): ResolvedGatewayConfig | null {
+  const main = botId === "main";
+  const envProxy = main ? normalizeProxyUrl(env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy) : undefined;
   // An invalid explicit proxy is reported when the gateway is used, so it cannot silently fall back.
   const configuredProxy = config?.proxy.trim();
   const resolveSource = (rawUrl: string, format: ResolvedGatewayConfig["format"], apiKey: string,
@@ -152,16 +243,18 @@ export function resolveGatewayConfig(config: GatewayConfig | undefined, env: Nod
       format, baseUrl: rawUrl.replace(/\/+$/u, ""), apiKey, model, models,
       authHeader: authHeader ?? (format === "openai" ? "bearer" : "x-api-key"),
       ...(proxy ? { proxy, proxySource: configuredProxy ? "config" : "env" } : {}),
+      ...(config?.effort_mode && config.effort_mode !== "auto" ? { effortMode: config.effort_mode } : {}),
       maxToolSteps: config?.max_tool_steps ?? 8,
     };
   };
 
-  const gatewayKey = env.HERDR_BOT_GATEWAY_API_KEY?.trim() || "";
+  const gatewayKey = (main && env.HERDR_BOT_GATEWAY_API_KEY?.trim()) || "";
   const configUrl = config?.base_url.trim();
   if (config && configUrl) {
     const key = config.api_key.trim() || (config.api_key_env ? env[config.api_key_env]?.trim() : "") || gatewayKey;
     return resolveSource(configUrl, config.format, key, config.model, config.auth_header);
   }
+  if (!main) return null;
   const gatewayUrl = env.HERDR_BOT_GATEWAY_URL?.trim();
   if (gatewayUrl) {
     const format = env.HERDR_BOT_GATEWAY_FORMAT;
@@ -184,69 +277,170 @@ export function resolveGatewayConfig(config: GatewayConfig | undefined, env: Nod
 }
 
 export function collectRuntimeSecrets(config: BotConfig, env: NodeJS.ProcessEnv = process.env): readonly string[] {
-  const gateway = resolveGatewayConfig(config.bot.gateway, env);
+  const gateway = resolveGatewayConfig(config.bot.gateway, env, config.botId);
   return [...new Set([
     ...config.bot.dlp.secrets, ...(gateway?.apiKey ? [gateway.apiKey] : []), ...extractProxySecrets(gateway?.proxy),
+    ...Object.entries(config.bot.model.env ?? {}).flatMap(([key, value]) => key.endsWith("_URL") || !value ? [] : [value]),
   ])];
 }
 
-export function writeModelSelection(botDir: string, selection: ModelSelection): void {
-  const path = join(botDir, "bot.toml");
-  let source = "";
-  try {
-    source = readFileSync(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
+const inheritedCliKeys = new Set(["TERM", "LANG", "TZ", "PATH", "HOME", "TMPDIR"]);
 
-  const original = Bun.TOML.parse(source) as { model?: Record<string, unknown> };
-  const newline = source.includes("\r\n") ? "\r\n" : "\n";
-  const fields = ["provider = " + JSON.stringify(selection.provider), "model = " + JSON.stringify(selection.model), ""].join(newline);
-  const header = /^[ \t]*\[[ \t]*(?:model|"model"|'model')[ \t]*\][ \t]*(?:#[^\r\n]*)?(?:\r?\n|$)/m.exec(source);
-  let updated: string;
-  if (header) {
-    const start = header.index + header[0].length;
-    const tail = source.slice(start);
-    const end = /^[ \t]*\[/m.exec(tail)?.index ?? tail.length;
-    const assignments = /^[ \t]*(?:provider|"provider"|'provider'|model|"model"|'model')[ \t]*=[ \t]*(?:"""[\s\S]*?"""|'''[\s\S]*?'''|[^\r\n]*)(?:[^\r\n]*)(?:\r?\n|$)/gm;
-    const separator = header[0].endsWith("\n") ? "" : newline;
-    updated = source.slice(0, start) + separator + fields + tail.slice(0, end).replace(assignments, "") + tail.slice(end);
-  } else {
-    updated = source + (source && !source.endsWith("\n") ? newline : "") + "[model]" + newline + fields;
+export function botCliEnvironment(
+  config: { readonly botId: string; readonly home?: string; readonly bot: { readonly model: ModelConfig } },
+  env: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  if (config.botId === "main") return { ...process.env, ...env, ...config.bot.model.env };
+  const { home } = config;
+  const inherited = Object.fromEntries(Object.entries(env).filter(([key, value]) =>
+    value !== undefined && (inheritedCliKeys.has(key) || key.startsWith("LC_"))));
+  const directories = home ? { HOME: home, CODEX_HOME: join(home, ".codex"),
+    CLAUDE_CONFIG_DIR: join(home, ".claude"), XDG_CONFIG_HOME: join(home, ".config"),
+    XDG_STATE_HOME: join(home, ".local", "state"), XDG_CACHE_HOME: join(home, ".cache"),
+    XDG_DATA_HOME: join(home, ".local", "share") } : {};
+  return { PATH: "/usr/bin:/bin", ...inherited, ...directories, ...config.bot.model.env };
+}
+
+const tomlTokens = /"""(?:\\[\s\S]|"{1,2}(?!")|[^"\\])*"{3,5}|'''(?:'{1,2}(?!')|[^'])*'{3,5}|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|#[^\r\n]*|[\[\]{},]|\r?\n/gu;
+const tomlKey = String.raw`(?:[A-Za-z0-9_-]+|"(?:\\.|[^"\\])*"|'[^']*')`;
+const tomlPath = tomlKey + "(?:[ \\t]*\\.[ \\t]*" + tomlKey + ")*";
+const tomlHeader = new RegExp("^[ \\t]*\\[[ \\t]*(" + tomlPath + ")[ \\t]*\\]", "u");
+const tomlAssignment = new RegExp("^[ \\t]*(" + tomlPath + ")[ \\t]*=[ \\t]*", "u");
+
+// Keep newlines and commas inside quoted strings, arrays and tables in the same statement.
+function splitToml(source: string, inline = false): { readonly parts: readonly string[]; readonly end: number } {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (const { 0: token, index } of source.matchAll(tomlTokens)) {
+    if (inline && depth === 0 && token === "}") {
+      return { parts: [...parts, source.slice(start, index)], end: index };
+    }
+    if (token === "[" || token === "{") depth++;
+    if (token === "]" || token === "}") depth--;
+    if (depth === 0 && (inline ? token === "," : token.endsWith("\n"))) {
+      parts.push(source.slice(start, inline ? index : index + token.length));
+      start = index + token.length;
+    }
   }
-  const expected = { ...original, model: { ...original.model, ...selection } };
+  return { parts: [...parts, source.slice(start)], end: source.length };
+}
+
+function tomlKeys(path: string): readonly string[] {
+  return Array.from(path.matchAll(new RegExp(tomlKey, "gu")), ([key]) => {
+    if (key.startsWith('"')) return (Bun.TOML.parse("key = " + key) as { key: string }).key;
+    return key.startsWith("'") ? key.slice(1, -1) : key;
+  });
+}
+
+const selectionKeys = new Set<string | undefined>(["provider", "model", "effort", "by_agent"]);
+
+function renderModelSelection(source: string, selection: ModelSelection, byAgent: Readonly<ModelsByAgent>): string {
+  const newline = source.includes("\r\n") ? "\r\n" : "\n";
+  const assignment = (key: string, value: string) => key + " = " + JSON.stringify(value).replaceAll("\u007f", "\\u007f");
+  const fields = [assignment("provider", selection.provider), assignment("model", selection.model), assignment("effort", selection.effort)];
+  const memories = Object.entries(byAgent).map(([provider, model]) => assignment(provider, model));
+  const lines = (values: readonly string[]) => [...values, ""].join(newline);
+  const lineBreak = (value: string) => value && !value.endsWith("\n") ? newline : "";
+  let table: readonly string[] | null = [];
+  let hasModelTable = false;
+  let hasMemoryTable = false;
+  let hasInlineModel = false;
+  let hasDottedModel = false;
+  const updated = splitToml(source).parts.map((line) => {
+    const header = tomlHeader.exec(line);
+    if (header) {
+      table = tomlKeys(header[1]!);
+      if (table[0] === "model" && table.length === 1) {
+        hasModelTable = true;
+        return line + lineBreak(line) + lines(fields);
+      }
+      if (table[0] === "model" && table[1] === "by_agent" && table.length === 2) {
+        hasMemoryTable = true;
+        return line + lineBreak(line) + lines(memories);
+      }
+      return line;
+    }
+    if (line.trimStart().startsWith("[[")) table = null;
+    const pair = tomlAssignment.exec(line);
+    if (!pair || !table) return line;
+    const path = [...table, ...tomlKeys(pair[1]!)];
+    if (path[0] !== "model") return line;
+    if (path.length === 1 && line[pair[0].length] === "{") {
+      hasInlineModel = true;
+      const start = pair[0].length + 1;
+      const { parts, end } = splitToml(line.slice(start), true);
+      const settings = parts.map((part) => part.trim()).filter((part) => {
+        const key = tomlAssignment.exec(part)?.[1];
+        return key && !selectionKeys.has(tomlKeys(key)[0]);
+      });
+      return line.slice(0, start) + " " + [
+        ...fields, "by_agent = { " + memories.join(", ") + " }", ...settings,
+      ].join(", ") + " " + line.slice(start + end);
+    }
+    if (table.length === 0) hasDottedModel = true;
+    return selectionKeys.has(path[1]) ? "" : line;
+  }).join("");
+  if (hasInlineModel) return updated;
+  const withModel = hasModelTable ? updated : hasDottedModel
+    ? lines(fields.map((field) => "model." + field)) + updated
+    : updated + lineBreak(updated) + lines(["[model]", ...fields]);
+  return hasMemoryTable ? withModel : withModel + lineBreak(withModel) + lines(["", "[model.by_agent]", ...memories]);
+}
+
+export function writeModelSelection(botDir: string, input: ModelSelectionPatchInput): ModelSelection {
+  const path = join(botDir, "bot.toml");
+  const source = readBotFile(path) ?? "";
+  const original = Bun.TOML.parse(source) as { model?: Record<string, unknown> };
+  const { by_agent, ...selection } = mergeModelSelectionPatch(persistedModelSelectionSchema.parse(original.model ?? {}), input);
+  const expected = { ...original, model: { ...original.model, ...selection, by_agent } };
+  if (isDeepStrictEqual(original, expected)) return selection;
+  const updated = renderModelSelection(source, selection, by_agent);
   if (!isDeepStrictEqual(Bun.TOML.parse(updated), expected)) {
     throw new Error("Could not update [model] without changing other bot.toml settings");
   }
-  if (updated === source) return;
 
   const temporary = path + ".tmp." + randomUUID();
-  writeFileSync(temporary, updated, { flag: "wx", mode: 0o600 });
+  const fd = openSync(temporary, "wx", 0o600);
   try {
+    try { writeFileSync(fd, updated); }
+    finally { closeSync(fd); }
     renameSync(temporary, path);
   } catch (error) {
     unlinkSync(temporary);
     throw error;
   }
+  return selection;
 }
 
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): BotConfig {
+export function loadConfig(env: NodeJS.ProcessEnv = process.env, botId = "main"): BotConfig {
+  return loadBotConfig(botId, env);
+}
+
+export function loadBotConfig(botId: string, env: NodeJS.ProcessEnv = process.env): BotConfig {
+  BotIdSchema.parse(botId);
   const overrides = envSchema.parse(env);
   const configDir = resolve(overrides.HERDR_BOT_CONFIG_DIR ?? join(homedir(), ".config", "herdr-core"));
   const stateDir = resolve(overrides.HERDR_BOT_STATE_DIR ?? join(homedir(), ".local", "state", "herdr-bot"));
-  const botDir = join(configDir, "bots", "main");
   const memoryDir = join(configDir, "memory");
   ensurePrivateDirectory(stateDir);
-  for (const directory of [botDir, memoryDir]) mkdirSync(directory, { recursive: true, mode: 0o700 });
-
-  const toml = join(botDir, "bot.toml");
-  seed(toml, '[model]\nprovider = "auto"\nmodel = ""\nstrict_mcp = true\ntimeout_ms = 180000\n\n[spaces]\n\n[dlp]\nsecrets = []\n');
-  seed(join(botDir, "SOUL.md"), "# Herdr Bot\n\nPrefer verified evidence and respect the memory policy of each Space.\n");
-  seed(join(botDir, "MEMORY.md"), "# Memory index\n\nThe frozen index is refreshed between sessions.\n");
-  seed(join(memoryDir, "USER.md"), "# User preferences\n");
+  if (botId === "main") {
+    for (const directory of [configDir, join(configDir, "bots"), join(configDir, "bots", "main"), memoryDir]) {
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      if (!lstatSync(directory).isDirectory()) throw new Error("Expected a Bot directory: " + directory);
+    }
+  }
+  const botDir = findBotDirectory(configDir, botId);
+  if (!botDir) throw new Error("Unknown or unsafe Bot: " + botId);
+  if (botId === "main") {
+    seed(join(botDir, "bot.toml"), '[model]\nprovider = "auto"\nmodel = ""\nstrict_mcp = true\ntimeout_ms = 180000\n\n[spaces]\n\n[dlp]\nsecrets = []\n');
+    seed(join(botDir, "SOUL.md"), "# Herdr Bot\n\nPrefer verified evidence and respect the memory policy of each Space.\n");
+    seed(join(botDir, "MEMORY.md"), "# Memory index\n\nThe frozen index is refreshed between sessions.\n");
+    seed(join(memoryDir, "USER.md"), "# User preferences\n");
+  }
+  const bot = readBotSettings(botDir);
   return {
-    configDir, botDir, memoryDir, stateDir,
+    botId, configDir, botDir, memoryDir, stateDir, home: resolve(botDir, bot.home ?? "."), bot,
     dbPath: join(stateDir, "botd.sqlite"), socketPath: join(stateDir, "botd.sock"),
-    bot: botSchema.parse(Bun.TOML.parse(readFileSync(toml, "utf8"))),
   };
 }

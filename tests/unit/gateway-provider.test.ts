@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createProviderRegistry, GatewayStreamModelProvider, ProviderRegistry } from "../../src/chat/brain.ts";
 import type { ModelProvider, ModelStreamChunk, ModelStreamRequest } from "../../src/chat/contracts.ts";
+import { createToolAuthorizer, type BotContext } from "../../src/core/bot-context.ts";
+import type { BotDescriptor } from "../../src/core/bot-registry.ts";
 import {
-  collectRuntimeSecrets, extractProxySecrets, gatewayConfigSchema, loadConfig, resolveGatewayConfig, type ResolvedGatewayConfig,
+  collectRuntimeSecrets, extractProxySecrets, gatewayConfigSchema, loadConfig, modelConfigSchema, resolveGatewayConfig, type ResolvedGatewayConfig,
 } from "../../src/core/config.ts";
 import { openDatabase } from "../../src/core/db.ts";
 import { MemoryMcpService } from "../../src/memory/mcp-server.ts";
@@ -186,6 +188,38 @@ test("streams OpenAI reasoning and text, assembles tool calls by index, and stop
   });
 });
 
+for (const { name, config, effort, expected } of [
+  { name: "OpenAI downgrade", config: openai, effort: "max", expected: { reasoning_effort: "high" } },
+  { name: "OpenAI default", config: openai, effort: "", expected: {} },
+  { name: "OpenAI off", config: { ...openai, effortMode: "off" }, effort: "high", expected: {} },
+  { name: "Anthropic auto", config: anthropic, effort: "xhigh", expected: { max_tokens: 4096, output_config: { effort: "high" } } },
+  { name: "Anthropic output_config", config: { ...anthropic, effortMode: "output_config" }, effort: "medium",
+    expected: { max_tokens: 4096, output_config: { effort: "medium" } } },
+  { name: "Anthropic thinking", config: { ...anthropic, effortMode: "anthropic_thinking" }, effort: "max",
+    expected: { max_tokens: 12_288, thinking: { type: "enabled", budget_tokens: 8192 } } },
+  { name: "Anthropic thinking with default effort", config: { ...anthropic, effortMode: "anthropic_thinking" }, effort: "",
+    expected: { max_tokens: 4096 } },
+  { name: "Anthropic off", config: { ...anthropic, effortMode: "off" }, effort: "high", expected: { max_tokens: 4096 } },
+] as const) {
+  test("sends the expected effort fields for " + name, async () => {
+    const response = config.format === "anthropic" ? anthropicMessage({ type: "text", text: "done" }) : openAiMessage({ content: "done" });
+    const { fetchImpl, requests } = mockFetch(response);
+    const registry = new ProviderRegistry(modelConfigSchema.parse({ effort }), {
+      gateway: config, fetchImpl, detectExecutable: () => undefined,
+    });
+    const turn = registry.forTurn({});
+    expect(registry.catalog().effective_effort).toEqual(turn.effectiveEffort);
+    if (config.effortMode === "off") {
+      expect(turn.effectiveEffort.requested).toBe(effort);
+      expect(turn.effectiveEffort.applied).toBe("");
+      expect(turn.effectiveEffort.supported).toBe(false);
+    }
+    expect((await collect(turn.adapter!, { ...request, effort: turn.effort })).at(-1)).toEqual({ kind: "delta", text: "done" });
+    const { model, stream, messages, system, tools, ...effortFields } = requests[0]!.body;
+    expect(effortFields).toEqual(expected);
+  });
+}
+
 test("streams split OpenAI think tags and replays only reply text after a tool call", async () => {
   const tool = openAiTool("projects", "list_projects");
   const { fetchImpl, requests } = mockFetch(sse(
@@ -324,6 +358,7 @@ test("exposes injected memory and Board tools and supplies the current chat ID",
       expect(requests[0]!.body.tools?.map(({ name }) => name)).toEqual([
         "list_projects", "read_file", "list_dir", "grep_files", "memory_search", "repo_pitfalls", "record_lesson",
         "board_upsert_item", "worker_dispatch", "worker_status", "worker_stop",
+        "run_dispatch", "run_status", "run_cancel",
       ]);
       expect(db.query("SELECT chat_id, status, title FROM bot_items").get()).toEqual({ chat_id: request.chatId, status: "done", title: "Fixture" });
       const results = JSON.stringify(requests[1]!.body.messages.at(-1));
@@ -425,10 +460,10 @@ test("wires auto to the configured gateway and collects its credentials for runt
     const { fetchImpl, requests } = mockFetch(anthropicMessage({ type: "text", text: "网关答复" }));
     const registry = createProviderRegistry(config, { env, fetchImpl });
     const { adapter, model } = registry.forTurn({});
-    expect(registry.catalog().active).toEqual({ provider: "auto", model: "" });
+    expect(registry.catalog().active).toEqual({ provider: "auto", model: "", effort: "" });
     expect(registry.catalog().providers.slice(0, 2)).toEqual([
-      { id: "auto", label: "Auto (网关优先)", installed: true, models: [] },
-      { id: "gateway", label: "Gateway API", installed: true, models: ["gateway-model"] },
+      { id: "auto", label: "Auto (网关优先)", installed: true, models: [], supported_efforts: ["low", "medium", "high", "xhigh", "max"] },
+      { id: "gateway", label: "Gateway API", installed: true, models: ["gateway-model"], supported_efforts: ["low", "medium", "high"] },
     ]);
     expect(await collect(adapter!, { ...request, model })).toEqual([
       { kind: "meta", provider: "gateway", model: "gateway-model" },
@@ -569,4 +604,123 @@ test("masks proxy credentials echoed in gateway errors, including decoded URLs a
       "Proxy-Authorization: Basic [REDACTED]",
     ].join("\n"));
   }
+});
+
+test("enforces bindToolContext chat_id override, realPathWithin boundary, ToolAuthorizer and run_* orchestration guards", async () => {
+  await withFixture(async (root) => {
+    const config = fixtureConfig(root);
+    const botHome = join(root, "qa-home");
+    const allowedRepo = join(root, "allowed-repo");
+    const outsideDir = join(root, "outside-secret");
+    mkdirSync(botHome, { recursive: true });
+    mkdirSync(allowedRepo, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(join(botHome, "ok.txt"), "home content\n");
+    writeFileSync(join(outsideDir, "secret.txt"), "TOP SECRET OUTSIDE\n");
+    symlinkSync(join(outsideDir, "secret.txt"), join(botHome, "escape-link.txt"));
+
+    const db = openDatabase(config.dbPath);
+    try {
+      const now = Date.now();
+      db.run("INSERT INTO chats (chat_id, bot_id, channel, created_at, updated_at) VALUES ('qa-trusted', 'qa', 'herdr_local', ?, ?)", now, now);
+      db.run(
+        "INSERT INTO chat_turns (turn_id, chat_id, client_msg_id, user_text, turn_kind, status) VALUES"
+        + " ('t-qa-1', 'qa-trusted', 'cm-qa-1', 'run check', 'user', 'running'),"
+        + " ('t-qa-sum', 'qa-trusted', 'run_summary:r-qa', '[run:r-qa summary]', 'run_summary', 'queued')",
+      );
+      const descriptor: BotDescriptor = {
+        botId: "qa",
+        botDir: join(config.configDir, "bots", "qa"),
+        name: "QA Bot",
+        description: "Scoped QA bot",
+        home: realpathSync(botHome),
+        allowedRepos: [realpathSync(allowedRepo)],
+        allowedTools: ["read_file", "board_upsert_item", "run_dispatch", "run_status", "run_cancel"],
+        canDelegateTo: [],
+        model: config.bot.model,
+        gateway: config.bot.gateway,
+      };
+      const authorizer = createToolAuthorizer(db, descriptor);
+      const controlPlane = new ControlPlane(db);
+      const userContext: BotContext = { botId: "qa", chatId: "qa-trusted", turnId: "t-qa-1", turnKind: "user", principal: "bot" };
+
+      const { fetchImpl, requests } = mockFetch(
+        anthropicMessage(
+          anthropicTool("forged", "board_upsert_item", { chat_id: "victim-chat", kind: "task", status: "working", title: "Scoped task" }),
+          anthropicTool("read-ok", "read_file", { path: "ok.txt" }),
+          anthropicTool("read-traverse", "read_file", { path: "../outside-secret/secret.txt" }),
+          anthropicTool("read-symlink", "read_file", { path: "escape-link.txt" }),
+          anthropicTool("denied-tool", "list_dir", { path: "." }),
+          anthropicTool("run-ok", "run_dispatch", {
+            chat_id: "victim-chat",
+            objective: "Run scoped worker",
+            dispatches: [{ repo_path: realpathSync(allowedRepo), title: "Check repo", task_spec: "Inspect" }],
+          }),
+        ),
+        anthropicMessage({ type: "text", text: "done" }),
+      );
+      const provider = new GatewayStreamModelProvider({
+        config: anthropic,
+        fetchImpl,
+        toolContext: {
+          botId: "qa", cwd: botHome, botDescriptor: descriptor, toolAuthorizer: authorizer, controlPlane, db,
+        },
+      });
+      await collect(provider, { ...request, chatId: "qa-trusted", turnId: "t-qa-1", botContext: userContext } as ModelStreamRequest);
+
+      // Forged chat_id is completely ignored in favor of trusted BotContext.chatId.
+      expect(db.query("SELECT chat_id, title FROM bot_items").get()).toEqual({ chat_id: "qa-trusted", title: "Scoped task" });
+      expect(db.query("SELECT initiator_bot_id, origin_chat_id FROM bot_runs").get()).toEqual({
+        initiator_bot_id: "qa", origin_chat_id: "qa-trusted",
+      });
+
+      const results = requests[1]!.body.messages.at(-1)!.content as readonly {
+        tool_use_id: string; content: string; is_error?: boolean;
+      }[];
+      const byId = new Map(results.map((r) => [r.tool_use_id, r]));
+      expect(byId.get("read-ok")?.content).toBe("home content\n");
+      expect(byId.get("read-traverse")?.is_error).toBe(true);
+      expect(byId.get("read-traverse")?.content).toContain("outside allowed bot directories");
+      expect(byId.get("read-symlink")?.is_error).toBe(true);
+      expect(byId.get("read-symlink")?.content).toContain("outside allowed bot directories");
+      expect(byId.get("denied-tool")?.is_error).toBe(true);
+      expect(byId.get("denied-tool")?.content).toContain("Permission denied for tool: list_dir");
+      expect(byId.get("run-ok")?.is_error).toBeUndefined();
+      const createdRun = JSON.parse(byId.get("run-ok")!.content) as { ok: boolean; run_id: string };
+      expect(createdRun.ok).toBe(true);
+
+      // During a run_summary turn, run_dispatch is omitted from tools and rejected if called directly.
+      const summaryContext: BotContext = { ...userContext, turnId: "t-qa-sum", turnKind: "run_summary" };
+      const sumFetch = mockFetch(
+        anthropicMessage(
+          anthropicTool("sum-dispatch", "run_dispatch", {
+            objective: "Should fail",
+            dispatches: [{ repo_path: realpathSync(allowedRepo), title: "Loop", task_spec: "No" }],
+          }),
+          anthropicTool("sum-status", "run_status", { run_id: createdRun.run_id }),
+        ),
+        anthropicMessage({ type: "text", text: "summary complete" }),
+      );
+      const sumProvider = new GatewayStreamModelProvider({
+        config: anthropic,
+        fetchImpl: sumFetch.fetchImpl,
+        toolContext: {
+          botId: "qa", cwd: botHome, botDescriptor: descriptor, toolAuthorizer: authorizer, controlPlane, db,
+        },
+      });
+      await collect(sumProvider, { ...request, chatId: "qa-trusted", turnId: "t-qa-sum", botContext: summaryContext } as ModelStreamRequest);
+      const advertised = sumFetch.requests[0]!.body.tools?.map((t) => t.name) ?? [];
+      expect(advertised).not.toContain("run_dispatch");
+      expect(advertised).toContain("run_status");
+      const sumResults = sumFetch.requests[1]!.body.messages.at(-1)!.content as readonly {
+        tool_use_id: string; content: string; is_error?: boolean;
+      }[];
+      const sumById = new Map(sumResults.map((r) => [r.tool_use_id, r]));
+      expect(sumById.get("sum-dispatch")?.is_error).toBe(true);
+      expect(sumById.get("sum-dispatch")?.content).toContain("Permission denied for tool: run_dispatch");
+      expect(sumById.get("sum-status")?.is_error).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
 });

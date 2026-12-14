@@ -52,9 +52,9 @@ function startTurn(modelProvider: ModelProvider) {
   return { brain, queued, events: () => store.listEventsAfter("test", 0) };
 }
 
-async function collect(provider: ModelProvider): Promise<ModelStreamChunk[]> {
+async function collect(provider: ModelProvider, input = request): Promise<ModelStreamChunk[]> {
   const chunks: ModelStreamChunk[] = [];
-  for await (const chunk of provider.stream(request)) chunks.push(chunk);
+  for await (const chunk of provider.stream(input)) chunks.push(chunk);
   return chunks;
 }
 
@@ -206,7 +206,7 @@ it("uses the Claude Carbon adapter ID, fallback, and merged proxy exclusions", a
     emit({ type: "result", result: "Carbon ready" });
   `);
   const fallbacks: (string | undefined)[] = [];
-  const registry = new ProviderRegistry(modelConfigSchema.parse({ provider: "claude-carbon" }), {
+  const registry = new ProviderRegistry(modelConfigSchema.parse({ provider: "claude-carbon", effort: "xhigh" }), {
     env: { NO_PROXY: "above.example,localhost", no_proxy: "below.example,127.0.0.1", HERDR_BOT_TEST_ENV: "merged" },
     detectExecutable(command, fallback) {
       if (command !== "claude-carbon") return;
@@ -216,13 +216,20 @@ it("uses the Claude Carbon adapter ID, fallback, and merged proxy exclusions", a
   });
   expect(registry.catalog().providers.find(({ id }) => id === "claude-carbon")).toEqual({
     id: "claude-carbon", label: "Claude Carbon", installed: true, models: ["sonnet", "opus", "haiku"],
+    supported_efforts: ["low", "medium", "high", "max"], launch_source: "path", display_target: binary,
   });
-  const { adapter } = registry.forTurn({});
+  const { adapter, effort, effectiveEffort } = registry.forTurn({});
   expect(adapter?.id).toBe("claude-carbon");
-  expect(await collect(adapter!)).toEqual([
+  expect(effectiveEffort.requested).toBe("xhigh");
+  expect(effectiveEffort.applied).toBe("high");
+  expect(effectiveEffort.supported).toBe(true);
+  expect(await collect(adapter!, { ...request, effort })).toEqual([
     { kind: "meta", provider: "claude-carbon", model: "carbon-actual" },
     { kind: "delta", text: "Carbon ready" },
   ]);
+  const { argv } = invocation();
+  const effortAt = argv.indexOf("--effort");
+  expect(argv.slice(effortAt, effortAt + 2)).toEqual(["--effort", "high"]);
   const fallback = join(homedir(), ".local", "share", "claude-carbon", "outputs", "claude-carbon");
   expect(fallbacks).toEqual([fallback, fallback]);
   const exclusions = "above.example,localhost,below.example,127.0.0.1,::1";
@@ -294,14 +301,15 @@ it("feeds Codex an ephemeral read-only exec prompt and stitches reasoning and re
     emit({ type: "turn.completed" });
     process.exitCode = 9;
   `);
-  expect(await collect(new CodexExecJsonModelProvider({ binary }))).toEqual([
+  expect(await collect(new CodexExecJsonModelProvider({ binary }), { ...request, effort: "max" })).toEqual([
     { kind: "meta", provider: "codex", model: "runtime-codex" },
     { kind: "thinking_delta", text: "检查" }, { kind: "thinking_delta", text: "日志" },
     { kind: "delta", text: "日" }, { kind: "delta", text: "志" }, { kind: "delta", text: "完成" },
   ]);
   const { argv, input } = invocation();
   expect({ argv, input }).toEqual({
-    argv: ["exec", "--json", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", "chosen-model", "-"],
+    argv: ["exec", "--json", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", "chosen-model",
+      "-c", 'model_reasoning_effort="xhigh"', "-"],
     input: "Fixed instructions\n\nContext\n\n### Conversation History\nUser: Earlier prompt\nAssistant: Earlier reply\n\n### Current Message\n当前问题",
   });
 });
@@ -344,14 +352,14 @@ it("passes Agy the complete -p prompt and parses its native NDJSON frames", asyn
     emit({ event: "step_update", step_update: { text_delta: "以" } });
     emit({ event: "result", result: { status: "SUCCESS", response: "可以" } });
   `);
-  expect(await collect(new AgyStreamJsonModelProvider({ binary }))).toEqual([
+  expect(await collect(new AgyStreamJsonModelProvider({ binary }), { ...request, effort: "xhigh" })).toEqual([
     { kind: "meta", provider: "agy", model: "agy-actual" },
     { kind: "thinking_delta", text: "查看" }, { kind: "thinking_delta", text: "上下文" }, { kind: "thinking_delta", text: "和历史" },
     { kind: "delta", text: "可" }, { kind: "delta", text: "以" },
   ]);
   const { argv, input } = invocation();
   expect(argv).toEqual([
-    "--output-format", "stream-json", "--disable-slash-commands", "--model", "chosen-model",
+    "--output-format", "stream-json", "--disable-slash-commands", "--model", "chosen-model", "--effort", "xhigh",
     "-p=Fixed instructions\n\nContext\n\n### Conversation History\nUser: Earlier prompt\nAssistant: Earlier reply\n\n### Current Message\n当前问题",
   ]);
   expect(input).toBe("");
@@ -406,23 +414,123 @@ it("publishes actual provider metadata and records first-reply timing once acros
   expect(transcript.at(-1)?.payload.thinking_ms).toBe(timings[0]);
 });
 
-it("lists Antigravity models and keeps automatic model selection as the default", () => {
-  const registry = new ProviderRegistry(modelConfigSchema.parse({ provider: "agy" }));
+it("lists Antigravity models and supported effort levels", () => {
+  const registry = new ProviderRegistry(modelConfigSchema.parse({ provider: "agy" }), { detectExecutable: () => undefined });
   const catalog = registry.catalog();
-  expect(catalog.active).toEqual({ provider: "agy", model: "" });
-  expect(catalog.providers.find(({ id }) => id === "agy")?.models).toEqual([
-    "gemini-4-neon-high", "claude-sonnet-5-5-medium", "claude-opus-5-5-high",
-  ]);
+  expect(catalog.active).toEqual({ provider: "agy", model: "", effort: "" });
+  const agy = catalog.providers.find(({ id }) => id === "agy");
+  expect(agy?.models).toEqual(["gemini-4-neon-high", "claude-sonnet-5-5-medium", "claude-opus-5-5-high"]);
+  expect(agy?.supported_efforts).toEqual(["low", "medium", "high", "xhigh", "max"]);
+});
+
+it("runs the Herdr launcher with its argument prefix and records the requested Claude effort", async () => {
+  const binary = mockCli([
+    'process.stdout.write("wrapper starting\\n{invalid diagnostic}\\n");',
+    'emit({ type: "result", result: "ready" });',
+  ].join("\n"));
+  const prefix = ["--profile", "fixture profile"];
+  const external = { name: "External Agent", run: ["/usr/bin/example"] };
+  writeFileSync(join(root, "programs.json"), JSON.stringify({
+    programs: { claude: { name: "Wrapped Claude", run: [binary, ...prefix] }, external },
+  }));
+  const env = { HOME: root, PATH: root, HERDR_APP_HOME: root };
+  const registry = new ProviderRegistry(modelConfigSchema.parse({ effort: "xhigh" }), { env, allowShellLauncher: false });
+  const catalog = registry.catalog();
+  expect(catalog.active).toEqual({ provider: "auto", model: "", effort: "xhigh" });
+  expect(catalog.effective_effort.applied).toBe("high");
+  const claude = catalog.providers.find(({ id }) => id === "claude");
+  expect(claude?.label).toBe("Wrapped Claude");
+  expect(claude?.installed).toBe(true);
+  expect(claude?.launch_source).toBe("herdr-program");
+  expect(claude?.display_target).toContain(prefix.join(" "));
+  expect(catalog.herdr_unintegrated).toEqual([{ ...external, key: "external", installed: true, source: "herdr-program" }]);
+  const injected = new ProviderRegistry(undefined, { env, detectExecutable: () => undefined }).catalog();
+  expect(injected.providers.find(({ id }) => id === "claude")?.installed).toBe(false);
+  expect(injected.herdr_unintegrated).toEqual([]);
+
+  const store = new InMemoryChatStore();
+  const brain = new BrainEngine({ store, hub: new InboundHub(), providerRegistry: registry });
+  const turn = await brain.runTurn({ chat_id: "herdr", client_msg_id: "message", text: "Hello" });
+  expect(turn.status).toBe("succeeded");
+  expect(turn.reply_md).toBe("ready");
+  const { argv } = invocation();
+  expect(argv.slice(0, prefix.length + 1)).toEqual([...prefix, "-p"]);
+  const effortAt = argv.indexOf("--effort");
+  expect(argv.slice(effortAt, effortAt + 2)).toEqual(["--effort", "high"]);
+  const events = store.listEventsAfter("herdr", 0);
+  expect(events.find(({ kind }) => kind === "user_msg")?.payload.requested_effort).toBe("xhigh");
+  const done = events.find(({ kind }) => kind === "turn_done")?.payload;
+  expect(done?.provider).toBe("claude");
+  expect(done?.requested_effort).toBe("xhigh");
+});
+
+it("lists Gemini launch details and starts a fresh process per turn in persistent mode", async () => {
+  const binary = mockCli([
+    'emit({ type: "init", model: "gemini-runtime" });',
+    'emit({ type: "message", role: "assistant", delta: true, content: "Gemini reply" });',
+    'emit({ type: "result", status: "success" });',
+  ].join("\n"));
+  const env = {
+    HERDR_BOT_CONFIG_DIR: join(root, "config"), HERDR_BOT_STATE_DIR: join(root, "state"),
+    HOME: root, PATH: root, HERDR_APP_HOME: root,
+  };
+  const { botDir } = loadConfig(env);
+  writeFileSync(join(botDir, "bot.toml"), [
+    "allow_shell_launcher = false", "[model]", 'provider = "gemini"', 'model = "fixture-gemini"', 'effort = "high"',
+    "[agents.gemini]", "argv = " + JSON.stringify([binary, "--fixture"]), 'models = ["fixture-gemini"]',
+  ].join("\n"));
+  const registry = createProviderRegistry(loadConfig(env), { env, persistent: true });
+  try {
+    const catalog = registry.catalog();
+    const gemini = catalog.providers.find(({ id }) => id === "gemini");
+    expect(gemini?.label).toBe("Gemini CLI");
+    expect(gemini?.installed).toBe(true);
+    expect(gemini?.models).toEqual(["fixture-gemini"]);
+    expect(gemini?.supported_efforts).toEqual([]);
+    expect(gemini?.launch_source).toBe("bot-config");
+    expect(catalog.effective_effort.requested).toBe("high");
+    expect(catalog.effective_effort.applied).toBe("");
+    expect(catalog.effective_effort.supported).toBe(false);
+    registry.warm({ chatId: request.chatId, frozenPrefix: request.frozenPrefix, prefixHash: request.prefixHash });
+    const { adapter, model, effort, effectiveEffort } = registry.forTurn({});
+    expect(effectiveEffort).toEqual(catalog.effective_effort);
+    const input = { ...request, model, effort };
+    const chunks = await collect(adapter!, input);
+    expect(chunks).toEqual([
+      { kind: "meta", provider: "gemini", model: "gemini-runtime" },
+      { kind: "delta", text: "Gemini reply" },
+    ]);
+    const first = invocation();
+    expect(first.argv).toEqual(["--fixture", "-p", "", "-o", "stream-json", "--approval-mode", "plan", "--skip-trust", "-m", "fixture-gemini"]);
+    expect(first.input).toContain(request.userText);
+    expect(await collect(adapter!, { ...input, turnId: "second" })).toEqual(chunks);
+    expect(invocation().pid).not.toBe(first.pid);
+  } finally {
+    registry.closeAll();
+  }
+});
+
+it("merges selection patches and remembers models when switching providers", () => {
+  const config = modelConfigSchema.parse({ provider: "claude", model: "sonnet", effort: "low", by_agent: { codex: "o3" } });
+  const registry = new ProviderRegistry(config, { detectExecutable: () => undefined });
+  expect(registry.select({ patch: { effort: "xhigh" } })).toEqual({ provider: "claude", model: "sonnet", effort: "xhigh" });
+  expect(registry.select({ provider: "codex" })).toEqual({ provider: "codex", model: "o3", effort: "xhigh" });
+  registry.select({ model: "gpt-test" });
+  expect(registry.select({ patch: { provider: "claude" } })).toEqual({ provider: "claude", model: "sonnet", effort: "xhigh" });
+  expect(registry.select({ provider: "codex" })).toEqual({ provider: "codex", model: "gpt-test", effort: "xhigh" });
+  const { provider, model, effort } = registry.forTurn({ effort: "", model: "" });
+  expect({ provider, model, effort }).toEqual({ provider: "codex", model: "", effort: "" });
+  expect(registry.catalog().active).toEqual({ provider: "codex", model: "gpt-test", effort: "xhigh" });
 });
 
 it("reloads valid on-disk model selections and keeps the last selection through invalid edits", () => {
-  const env = { HERDR_BOT_CONFIG_DIR: join(root, "config"), HERDR_BOT_STATE_DIR: join(root, "state") };
+  const env = { HERDR_BOT_CONFIG_DIR: join(root, "config"), HERDR_BOT_STATE_DIR: join(root, "state"), HOME: root, PATH: root };
   const config = loadConfig(env);
   const registry = createProviderRegistry(config, { env });
   const toml = join(config.botDir, "bot.toml");
-  expect(registry.catalog().active).toEqual({ provider: "auto", model: "" });
+  expect(registry.catalog().active).toEqual({ provider: "auto", model: "", effort: "" });
 
-  const saved = { provider: "codex", model: "saved" } as const;
+  const saved = { provider: "codex", model: "saved", effort: "medium" } as const;
   writeModelSelection(config.botDir, saved);
   expect(registry.select(saved)).toEqual(saved);
   writeFileSync(toml, '[model]\nprovider = "unsupported"\n');
@@ -430,26 +538,27 @@ it("reloads valid on-disk model selections and keeps the last selection through 
   writeFileSync(toml, '[model]\nprovider = "');
   expect(registry.catalog().active).toEqual(saved);
   writeFileSync(toml, '[model]\nprovider = "codex"\nmodel = "saved"\n\n[gateway]\nmodel = "another"\n');
-  const localChoice = { provider: "claude", model: "local" } as const;
+  expect(registry.catalog().active).toEqual({ ...saved, effort: "" });
+  const localChoice = { provider: "claude", model: "local", effort: "high" } as const;
   registry.select(localChoice);
   writeFileSync(toml, readFileSync(toml, "utf8").replace("another", "new-gateway-model"));
   expect(registry.catalog().active).toEqual(localChoice);
 
-  const external = { provider: "agy", model: "external" } as const;
+  const external = { provider: "agy", model: "external", effort: "max" } as const;
   writeModelSelection(config.botDir, external);
-  const { provider, model } = registry.forTurn({});
-  expect({ provider, model }).toEqual(external);
+  const { provider, model, effort } = registry.forTurn({});
+  expect({ provider, model, effort }).toEqual(external);
   expect(registry.catalog().active).toEqual(external);
 });
 
 it("ignores external model selection edits with an environment override or injected provider", () => {
-  const env = { HERDR_BOT_CONFIG_DIR: join(root, "config"), HERDR_BOT_STATE_DIR: join(root, "state") };
+  const env = { HERDR_BOT_CONFIG_DIR: join(root, "config"), HERDR_BOT_STATE_DIR: join(root, "state"), HOME: root, PATH: root };
   const config = loadConfig(env);
   const overridden = createProviderRegistry(config, { env: { ...env, HERDR_BOT_MODEL: "codex" } });
   const injected = createProviderRegistry(config, { env, modelProvider: new DeterministicStreamModelProvider() });
-  writeModelSelection(config.botDir, { provider: "gateway", model: "external" });
-  expect(overridden.catalog().active).toEqual({ provider: "codex", model: "" });
-  expect(injected.catalog().active).toEqual({ provider: "deterministic", model: "" });
+  writeModelSelection(config.botDir, { provider: "gateway", model: "external", effort: "high" });
+  expect(overridden.catalog().active).toEqual({ provider: "codex", model: "", effort: "" });
+  expect(injected.catalog().active).toEqual({ provider: "deterministic", model: "", effort: "" });
 });
 
 it("finishes Agy within 500ms and reaps it when a success result precedes stdout closure", async () => {

@@ -1,5 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { resolve } from "node:path";
+import type { Readable } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
+import type { BotContext } from "../core/bot-context.ts";
+import { resolveEffectiveEffort, type ModelEffort } from "../core/model-effort.ts";
 import { redactText } from "../core/redact.ts";
 import type { ModelStreamChunk, ModelStreamRequest } from "./contracts.ts";
 
@@ -14,32 +18,41 @@ export type FrameParserFactory = () => (frame: JsonObject) => ParsedFrame | unde
 
 export interface PersistentStreamRequest extends ModelStreamRequest {
   readonly previousTurnId?: string;
+  readonly botContext?: BotContext;
 }
 
-export interface NdjsonSessionSpec {
-  readonly kind: "ndjson";
-  readonly provider: string;
-  readonly key: string;
-  readonly binary: string;
-  readonly args: readonly string[];
+export interface CliProcessOptions {
+  readonly botId?: string;
   readonly cwd?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly secrets?: readonly string[];
-  readonly createParser: FrameParserFactory;
+}
+
+interface SessionSpec extends CliProcessOptions {
+  readonly provider: string;
+  readonly key?: string;
+  readonly binary: string;
+  readonly argvPrefix?: readonly string[];
+  readonly launchSignature?: string;
+  readonly model?: string;
+  readonly effort?: ModelEffort;
+  readonly prefixHash?: string;
+  readonly mcpConfigHash?: string;
+  readonly permissionScopeHash?: string;
   readonly formatInput: (request: ModelStreamRequest, isFirstTurn: boolean) => string;
 }
 
-export interface CodexAppServerSpec {
+export interface NdjsonSessionSpec extends SessionSpec {
+  readonly kind: "ndjson";
+  readonly args: readonly string[];
+  readonly createParser: FrameParserFactory;
+}
+
+export interface CodexAppServerSpec extends SessionSpec {
   readonly kind: "codex-app-server";
   readonly provider: "codex";
-  readonly key: string;
-  readonly binary: string;
   readonly model: string;
   readonly frozenPrefix: string;
-  readonly cwd?: string;
-  readonly env?: NodeJS.ProcessEnv;
-  readonly secrets?: readonly string[];
-  readonly formatInput: (request: ModelStreamRequest, isFirstTurn: boolean) => string;
 }
 
 export type PersistentSessionSpec = NdjsonSessionSpec | CodexAppServerSpec;
@@ -50,49 +63,85 @@ export interface PersistentCliPoolOptions {
   readonly interruptGraceMs?: number;
 }
 
-const STDERR_TAIL_BYTES = 4096;
+export const STDERR_TAIL_BYTES = 4096;
 const DEFAULT_IDLE_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_MAX_SESSIONS = 8;
 const DEFAULT_INTERRUPT_GRACE_MS = 500;
 const HANDSHAKE_TIMEOUT_MS = 15_000;
+const TERMINATION_GRACE_MS = 300;
+const terminatingChildren = new WeakSet<ChildProcessWithoutNullStreams>();
 
-function asObject(value: unknown): JsonObject | undefined {
+export function asObject(value: unknown): JsonObject | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as JsonObject) : undefined;
 }
 
-function asText(value: unknown): string {
+export function asText(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function errorMessage(error: unknown): string {
+export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function killProcessTree(child: ChildProcessWithoutNullStreams, hasProcessGroup: boolean): void {
-  try {
-    if (child.pid !== undefined && hasProcessGroup) {
-      try {
-        process.kill(-child.pid, "SIGKILL");
-        return;
-      } catch {
-        // macOS can report EPERM for a group whose leader is already exiting.
-      }
+function parseJsonLine(line: string): JsonObject | undefined {
+  if (!line.trimStart().startsWith("{")) return;
+  try { return asObject(JSON.parse(line)); } catch { return; }
+}
+
+export async function* readJsonLines(stdout: Readable): AsyncIterable<JsonObject> {
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  for await (const chunk of stdout) {
+    buffer += decoder.decode(chunk, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      const frame = parseJsonLine(line);
+      if (frame) yield frame;
     }
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
-      // Best-effort cleanup during teardown.
-    }
-  } finally {
-    child.stdin.destroy();
-    child.stdout.destroy();
-    child.stderr.destroy();
   }
+  const frame = parseJsonLine(buffer + decoder.decode());
+  if (frame) yield frame;
+}
+
+export function spawnCliProcess(binary: string, args: readonly string[], options: CliProcessOptions): ChildProcessWithoutNullStreams {
+  const { botId = "main" } = options;
+  return spawn(binary, args, {
+    cwd: options.cwd, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"],
+    env: botId === "main" ? options.env && { ...process.env, ...options.env } : options.env ?? {},
+  });
+}
+
+export function killProcessTree(child: ChildProcessWithoutNullStreams, reportError?: (error: unknown) => void): void {
+  if (terminatingChildren.has(child)) return;
+  terminatingChildren.add(child);
+  const group = child.pid !== undefined && process.platform !== "win32" ? -child.pid : undefined;
+  const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ESRCH";
+  const send = (signal: NodeJS.Signals) => {
+    if (group !== undefined) {
+      try { process.kill(group, signal); return; } catch { /* Fall back to the leader if the group is unavailable. */ }
+    }
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    try { child.kill(signal); } catch (error) { if (!missing(error)) reportError?.(error); }
+  };
+  const deadline = setTimeout(() => {
+    child.removeListener("close", cancelIfExited);
+    send("SIGKILL");
+    child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
+  }, TERMINATION_GRACE_MS);
+  const cancelIfExited = () => {
+    // The leader can close while other processes in the group are still running.
+    if (group !== undefined) {
+      try { process.kill(group, 0); return; } catch (error) { if (!missing(error)) return; }
+    }
+    clearTimeout(deadline);
+  };
+  child.once("close", cancelIfExited);
+  send("SIGTERM");
 }
 
 class JsonLineProcess {
   readonly child: ChildProcessWithoutNullStreams;
-  private readonly hasProcessGroup = process.platform !== "win32";
   private readonly queue: JsonObject[] = [];
   private waiter: ((frame: JsonObject | null) => void) | null = null;
   private decoder = new TextDecoder("utf-8");
@@ -107,14 +156,9 @@ class JsonLineProcess {
   constructor(
     readonly binary: string,
     readonly args: readonly string[],
-    options: { readonly cwd?: string; readonly env?: NodeJS.ProcessEnv },
+    options: CliProcessOptions,
   ) {
-    this.child = spawn(binary, args, {
-      cwd: options.cwd,
-      detached: this.hasProcessGroup,
-      stdio: ["pipe", "pipe", "pipe"],
-      ...(options.env ? { env: { ...process.env, ...options.env } } : {}),
-    });
+    this.child = spawnCliProcess(binary, args, options);
     this.child.stdout.on("data", (chunk: Buffer) => this.handleStdout(chunk));
     this.child.stderr.on("data", (chunk: Buffer) => {
       const tail = chunk.subarray(-STDERR_TAIL_BYTES);
@@ -198,16 +242,15 @@ class JsonLineProcess {
   dispose(): void {
     if (this.stopping || this.closed) return;
     this.stopping = true;
-    killProcessTree(this.child, this.hasProcessGroup);
+    killProcessTree(this.child);
     const wake = this.waiter;
     this.waiter = null;
     wake?.(null);
   }
 
   private pushLine(line: string): void {
-    if (!line.trimStart().startsWith("{")) return;
-    let parsed: JsonObject | undefined;
-    try { parsed = asObject(JSON.parse(line)); } catch { return; }
+    if (this.stopping) return;
+    const parsed = parseJsonLine(line);
     if (!parsed) return;
     if (this.waiter) {
       const wake = this.waiter;
@@ -238,8 +281,9 @@ class JsonLineProcess {
 }
 
 interface PoolEntry {
-  readonly chatId: string;
+  readonly slot: string;
   readonly generation: number;
+  readonly sessionKey: string;
   readonly spec: PersistentSessionSpec;
   readonly proc: JsonLineProcess;
   busy: boolean;
@@ -252,7 +296,21 @@ interface PoolEntry {
   // Codex app-server handshake state.
   codexReady?: Promise<string>;
   codexThreadId?: string;
+  codexEffortSent?: boolean;
   nextRpcId: number;
+}
+
+function sessionKey(spec: SessionSpec): string {
+  const { provider } = spec;
+  const effort = provider === "claude" || provider === "claude-carbon" || provider === "agy"
+    ? resolveEffectiveEffort(provider, spec.effort ?? "").applied : "";
+  return JSON.stringify([spec.botId ?? "main", provider, spec.model ?? "", resolve(spec.cwd ?? process.cwd()),
+    spec.prefixHash ?? "", spec.mcpConfigHash ?? "", spec.permissionScopeHash ?? "", spec.binary,
+    spec.argvPrefix ?? [], spec.launchSignature ?? "", effort, spec.key ?? ""]);
+}
+
+function chatSlot(chatId: string, botId = "main"): string {
+  return JSON.stringify([botId, chatId]);
 }
 
 function codexToolEvent(method: string, item: JsonObject, secrets?: readonly string[]): ModelStreamChunk | undefined {
@@ -309,14 +367,16 @@ export class PersistentCliPool {
   }
 
   warm(chatId: string, spec: PersistentSessionSpec): void {
-    const existing = this.entries.get(chatId);
-    if (existing && existing.spec.key === spec.key && existing.proc.alive) {
+    const slot = chatSlot(chatId, spec.botId);
+    const key = sessionKey(spec);
+    const existing = this.entries.get(slot);
+    if (existing && existing.sessionKey === key && existing.proc.alive) {
       this.touchIdle(existing);
       return;
     }
     if (existing?.busy) return;
-    if (existing) this.evict(chatId);
-    const entry = this.spawnEntry(chatId, spec);
+    if (existing) this.evict(slot);
+    const entry = this.spawnEntry(slot, key, spec);
     if (spec.kind === "codex-app-server") {
       entry.codexReady = this.initCodex(entry);
       void entry.codexReady.catch(() => {
@@ -327,30 +387,31 @@ export class PersistentCliPool {
     this.touchIdle(entry);
   }
 
-  closeChat(chatId: string): void {
-    this.evict(chatId);
+  closeChat(chatId: string, botId?: string): void {
+    this.evict(chatSlot(chatId, botId));
   }
 
   closeAll(): void {
-    for (const chatId of [...this.entries.keys()]) {
-      this.evict(chatId);
-    }
+    for (const slot of [...this.entries.keys()]) this.evict(slot);
   }
 
   async *stream(chatId: string, spec: PersistentSessionSpec, request: PersistentStreamRequest, signal?: AbortSignal): AsyncIterable<ModelStreamChunk> {
     signal?.throwIfAborted();
+    const slot = chatSlot(chatId, spec.botId);
+    const key = sessionKey(spec);
+    const effort = spec.kind === "codex-app-server" ? resolveEffectiveEffort("codex", request.effort ?? "").applied : "";
     for (let attempt = 0; attempt < 2; attempt++) {
-      const existing = this.entries.get(chatId);
+      const existing = this.entries.get(slot);
       // The capped history can have the expected length even after a different provider completed a turn.
       const historyMatches = existing && request.history.length === existing.expectedHistoryLen
         && (request.previousTurnId === undefined || request.previousTurnId === existing.lastTurnId);
-      const canReuse = existing && existing.spec.key === spec.key && existing.proc.alive && !existing.busy
-        && (existing.turnsCompleted === 0 || historyMatches);
+      const canReuse = existing && existing.sessionKey === key && existing.proc.alive && !existing.busy
+        && (existing.turnsCompleted === 0 || historyMatches) && (effort !== "" || !existing.codexEffortSent);
       if (existing && !canReuse) {
         if (existing.busy) throw new Error(spec.provider + ": session is already running a turn for chat " + chatId);
-        this.evict(chatId);
+        this.evict(slot);
       }
-      const entry = canReuse ? existing! : this.spawnEntry(chatId, spec);
+      const entry = canReuse ? existing! : this.spawnEntry(slot, key, spec);
       this.clearIdle(entry);
       entry.busy = true;
       entry.lastUsedAt = Date.now();
@@ -359,7 +420,7 @@ export class PersistentCliPool {
       let completed = false;
       try {
         const gen = spec.kind === "codex-app-server"
-          ? this.runCodexTurn(entry, spec, request, signal)
+          ? this.runCodexTurn(entry, spec, request, effort, signal)
           : this.runNdjsonTurn(entry, spec, request, signal);
         for await (const chunk of gen) {
           this.assertCurrent(entry);
@@ -394,30 +455,30 @@ export class PersistentCliPool {
     }
   }
 
-  private spawnEntry(chatId: string, spec: PersistentSessionSpec): PoolEntry {
-    this.evictOverflow(chatId);
-    const args = spec.kind === "codex-app-server" ? ["app-server"] : spec.args;
-    const proc = new JsonLineProcess(spec.binary, args, { cwd: spec.cwd, env: spec.env });
+  private spawnEntry(slot: string, key: string, spec: PersistentSessionSpec): PoolEntry {
+    this.evictOverflow();
+    const protocolArgs = spec.kind === "codex-app-server" ? ["app-server"] : spec.args;
+    const proc = new JsonLineProcess(spec.binary, [...(spec.argvPrefix ?? []), ...protocolArgs], spec);
     const entry: PoolEntry = {
-      chatId, generation: ++this.nextGeneration, spec, proc, busy: false, turnsCompleted: 0, expectedHistoryLen: 0,
+      slot, sessionKey: key, generation: ++this.nextGeneration, spec, proc, busy: false, turnsCompleted: 0, expectedHistoryLen: 0,
       lastUsedAt: Date.now(), lastModel: "", idleTimer: null, nextRpcId: 1,
     };
-    this.entries.set(chatId, entry);
+    this.entries.set(slot, entry);
     proc.onClose(() => {
       if (!entry.busy) this.evictIfCurrent(entry);
     });
     return entry;
   }
 
-  private evictOverflow(incomingChatId: string): void {
+  private evictOverflow(): void {
     while (this.entries.size >= this.maxSessions) {
       let oldest: PoolEntry | undefined;
       for (const candidate of this.entries.values()) {
-        if (candidate.chatId === incomingChatId || candidate.busy) continue;
+        if (candidate.busy) continue;
         if (!oldest || candidate.lastUsedAt < oldest.lastUsedAt) oldest = candidate;
       }
       if (!oldest) break;
-      this.evict(oldest.chatId);
+      this.evict(oldest.slot);
     }
   }
 
@@ -437,7 +498,7 @@ export class PersistentCliPool {
   }
 
   private isCurrent(entry: PoolEntry): boolean {
-    return this.entries.get(entry.chatId)?.generation === entry.generation;
+    return this.entries.get(entry.slot)?.generation === entry.generation;
   }
 
   private assertCurrent(entry: PoolEntry): void {
@@ -445,14 +506,14 @@ export class PersistentCliPool {
   }
 
   private evictIfCurrent(entry: PoolEntry): void {
-    if (this.isCurrent(entry)) this.evict(entry.chatId);
+    if (this.isCurrent(entry)) this.evict(entry.slot);
   }
 
-  private evict(chatId: string): void {
-    const entry = this.entries.get(chatId);
+  private evict(slot: string): void {
+    const entry = this.entries.get(slot);
     if (!entry) return;
     // Invalidate the generation before disposing wakes a pending handshake or turn.
-    this.entries.delete(chatId);
+    this.entries.delete(slot);
     this.clearIdle(entry);
     entry.proc.dispose();
   }
@@ -569,6 +630,7 @@ export class PersistentCliPool {
     entry: PoolEntry,
     spec: CodexAppServerSpec,
     request: ModelStreamRequest,
+    effort: ModelEffort,
     signal?: AbortSignal,
   ): AsyncIterable<ModelStreamChunk> {
     if (!entry.codexThreadId) {
@@ -599,8 +661,10 @@ export class PersistentCliPool {
       params: {
         threadId,
         input: [{ type: "text", text: body }],
+        ...(effort ? { effort } : {}),
       },
     }));
+    if (effort) entry.codexEffortSent = true;
 
     let turnId = "";
     let hasReply = false;

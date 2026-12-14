@@ -5,10 +5,12 @@ import { tmpdir } from "node:os";
 import { loadConfig } from "../../src/core/config.ts";
 import { openDatabase, saveEpisode } from "../../src/core/db.ts";
 import { HcClient, type HcTerminal } from "../../src/core/hc-client.ts";
+import { resolveEffectiveEffort } from "../../src/core/model-effort.ts";
 import { buildOrcaBoardSnapshot } from "../../src/core/orca-board.ts";
 import { BrainEngine, DeterministicStreamModelProvider, FileSystemPromptFilesProvider, FtsMemoryRecallProvider } from "../../src/chat/brain.ts";
 import { HerdrLocalChannelAdapter, InboundHub } from "../../src/chat/channel.ts";
 import { SqliteChatStore } from "../../src/chat/contracts.ts";
+import type { ModelCatalog } from "../../src/chat/model-providers.ts";
 import { ChatServer } from "../../src/chat/server.ts";
 import { ThreadManager } from "../../src/worker/thread-manager.ts";
 
@@ -201,40 +203,42 @@ describe("Stage 6 Track E: Orca Board API (/v1/orca/board & /v1/orca/items/actio
     expect((await select({ provider: "codex" }, { "x-bot-token": started.token })).status).toBe(401);
     const initial = await fetch(base + "/v1/models", { headers: token });
     expect(initial.status).toBe(200);
-    const catalog = await initial.json() as {
-      ok: boolean; active: { provider: string; model: string };
-      providers: Array<{ id: string; label: string; models: string[]; installed: boolean }>;
-    };
-    expect(catalog.ok).toBe(true);
-    expect(catalog.active).toEqual({ provider: "deterministic", model: "" });
-    expect(catalog.providers.map(({ id }) => id)).toEqual(["auto", "gateway", "claude", "claude-carbon", "codex", "agy", "deterministic"]);
+    const { ok, ...catalog } = await initial.json() as ModelCatalog & { ok: boolean };
+    expect(ok).toBe(true);
+    expect(catalog.active).toEqual({ provider: "deterministic", model: "", effort: "" });
+    expect(catalog.providers.map(({ id }) => id)).toEqual(["auto", "gateway", "claude", "claude-carbon", "codex", "agy", "gemini", "deterministic"]);
     expect(catalog.providers.every((p) => p.label && Array.isArray(p.models) && typeof p.installed === "boolean")).toBe(true);
     expect(catalog.providers.find(({ id }) => id === "deterministic")?.installed).toBe(true);
 
     expect((await select({ provider: "unknown" })).status).toBe(400);
     expect((await select({ provider: "agy", model: "x".repeat(129) })).status).toBe(400);
     expect(readFileSync(toml, "utf8")).toBe(source);
-    const active = { provider: "codex", model: "custom-codex" };
+    const active = { provider: "codex", model: "custom-codex", effort: "max" } as const;
+    const effective_effort = resolveEffectiveEffort(active.provider, active.effort);
     const result = await select(active);
     expect(result.status).toBe(200);
-    expect(await result.json()).toEqual({ ok: true, active });
-    const current = { active, providers: catalog.providers };
+    expect(await result.json()).toEqual({ ok: true, bot_id: "main", active, effective_effort });
+    const current = { ...catalog, active, effective_effort };
     expect(await (await fetch(base + "/v1/models", { headers: token })).json()).toEqual({ ok: true, ...current });
     const board = await (await fetch(base + "/v1/orca/board", { headers: token })).json() as { model_config: unknown };
     expect(board.model_config).toEqual(current);
-    const rows = () => db.query("SELECT chat_id, provider, model, status FROM bot_thread_sessions ORDER BY chat_id").all();
+    const rows = () => db.query("SELECT chat_id, provider, model, effort, status FROM bot_thread_sessions ORDER BY chat_id").all();
     expect(rows()).toEqual([
       { chat_id: "default", ...active, status: "running" },
       { chat_id: "thread-wal", ...active, status: "stopped" },
     ]);
     expect(notices).toEqual(["default"]);
-    expect(loadConfig(env).bot.model).toEqual({ ...active, strict_mcp: false, timeout_ms: 9000, session_idle_ms: 600_000 });
+    const modelSettings = { strict_mcp: false, timeout_ms: 9000, session_idle_ms: 600_000 };
+    const remembered = { claude: "sonnet", codex: "custom-codex" };
+    expect(loadConfig(env).bot.model).toEqual({ ...active, ...modelSettings, by_agent: remembered });
     expect(readFileSync(toml, "utf8")).toContain(otherSettings);
     expect(statSync(toml).mode & 0o777).toBe(0o600);
 
-    const reset = { provider: "agy", model: "" };
-    expect(await (await select({ provider: reset.provider })).json()).toEqual({ ok: true, active: reset });
-    expect(loadConfig(env).bot.model).toEqual({ ...reset, strict_mcp: false, timeout_ms: 9000, session_idle_ms: 600_000 });
+    const reset = { provider: "agy", model: "", effort: "max" } as const;
+    expect(await (await select({ provider: reset.provider })).json()).toEqual({
+      ok: true, bot_id: "main", active: reset, effective_effort: resolveEffectiveEffort(reset.provider, reset.effort),
+    });
+    expect(loadConfig(env).bot.model).toEqual({ ...reset, ...modelSettings, by_agent: { ...remembered, agy: "" } });
     const savedRows = rows();
     const invalid = '[model]\nprovider = "';
     writeFileSync(toml, invalid);
@@ -247,8 +251,10 @@ describe("Stage 6 Track E: Orca Board API (/v1/orca/board & /v1/orca/items/actio
     expect((await (await fetch(base + "/v1/models", { headers: token })).json()).active).toEqual(reset);
 
     writeFileSync(toml, source);
-    const deterministic = { provider: "deterministic", model: "" };
-    expect(await (await select(deterministic)).json()).toEqual({ ok: true, active: deterministic });
+    const deterministic = { provider: "deterministic", model: "", effort: "" } as const;
+    expect(await (await select(deterministic)).json()).toEqual({
+      ok: true, bot_id: "main", active: deterministic, effective_effort: resolveEffectiveEffort(deterministic.provider, deterministic.effort),
+    });
     expect(rows()).toEqual(savedRows);
   });
 
@@ -325,12 +331,21 @@ describe("Stage 6 Track E: Orca Board API (/v1/orca/board & /v1/orca/items/actio
       };
     };
     const snapshotThreads = () => buildOrcaBoardSnapshot(db, config).bots.flatMap(({ threads }) => threads);
-    const chatId = "thread-wal";
+    const chatId = "thread-reviewer-wal";
     const itemId = "archived-thread-item";
     const workId = "archived-thread-work";
     const close = { chat_id: chatId };
 
-    // The non-prefixed chat belongs to the reviewer via its session row.
+    // Seed a non-prefixed chat owned by reviewer with a completed turn.
+    const seedNow = Date.now();
+    db.run(
+      "INSERT INTO chats(chat_id, bot_id, channel, scope_repo, created_at, updated_at) VALUES (?, 'reviewer', 'herdr_local', 'herdr-bot', ?, ?)",
+      chatId, seedNow - 120_000, seedNow - 20_000,
+    );
+    db.run(
+      "INSERT INTO chat_turns(turn_id, chat_id, client_msg_id, user_text, status, reply_md, started_at, completed_at) VALUES (?, ?, 'msg-rev-1', 'Investigate SQLite WAL lock', 'succeeded', 'WAL fixed.', ?, ?)",
+      "turn-rev-1", chatId, seedNow - 25_000, seedNow - 20_000,
+    );
     const opened = await post("/v1/threads/open", { ...close, bot_id: "reviewer" });
     expect(opened.status).toBe(200);
     const { session_id } = await opened.json();

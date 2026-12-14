@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readSync, realpathSync,
   renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
@@ -6,6 +6,10 @@ import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { ChatLedger, ensureWorkerStorage } from "../core/db.ts";
 import { redactText } from "../core/redact.ts";
+import {
+  assertAttemptDirectory, readWorkerAnswer, stageWorkerEvent,
+  type StageWorkerEventResult, type WorkerAnswerWire, type WorkerEventWire, type WorkerEventWireInput,
+} from "./attempt-protocol.ts";
 import { fileIdentity, readWorkerAttempt, type WorkerDispatcher } from "./dispatcher.ts";
 import { terminalFingerprint } from "./instance-guard.ts";
 
@@ -143,13 +147,81 @@ export function consumeWorkerReply(db: Database, value: z.input<typeof consumeIn
   return consumed.reply;
 }
 
+export function stageWorkerProtocolEvent(
+  input: WorkerEventWireInput,
+  env: NodeJS.ProcessEnv = process.env,
+  secrets: readonly string[] = [],
+): StageWorkerEventResult {
+  const configured = attemptPath.parse(env.HC_BOT_ATTEMPT_DIR);
+  return stageWorkerEvent(configured, null, input, secrets);
+}
+
+export function readWorkerProtocolAnswer(
+  eventId: string,
+  env: NodeJS.ProcessEnv = process.env,
+  secrets: readonly string[] = [],
+): WorkerAnswerWire | null {
+  const configured = attemptPath.parse(env.HC_BOT_ATTEMPT_DIR);
+  return readWorkerAnswer(configured, null, eventId, secrets);
+}
+
+export interface LegacyReplyForRun {
+  readonly filePath: string;
+  readonly fileIdentity: string;
+  readonly event: WorkerEventWire;
+}
+
+export function readLegacyReplyForRun(
+  attemptDir: string,
+  expectedIdentity: string,
+  secrets: readonly string[] = [],
+): LegacyReplyForRun | null {
+  assertAttemptDirectory(attemptDir, expectedIdentity);
+  const filePath = join(attemptDir, "reply.json");
+  const staged = readStagedReply(filePath);
+  if (!staged) return null;
+  assertAttemptDirectory(attemptDir, expectedIdentity);
+  const clean = (value: string) => redactText(value, secrets);
+  const hash = createHash("sha256").update(staged.identity, "utf8").digest("hex").slice(0, 16);
+  const choices = staged.reply.choices?.map(clean);
+  const event: WorkerEventWire = Object.freeze({
+    protocol_version: 1,
+    event_id: `legacy_${hash}`,
+    seq: 1,
+    kind: choices && choices.length > 0 ? "question" : "done",
+    text: clean(staged.reply.text).slice(0, 60_000),
+    ...(choices && choices.length > 0 ? { choices: Object.freeze(choices) } : {}),
+    ...(staged.reply.diff_summary !== undefined ? { diff_summary: clean(staged.reply.diff_summary).slice(0, 32_000) } : {}),
+  });
+  return Object.freeze({ filePath, fileIdentity: staged.identity, event });
+}
+
+export function consumeLegacyReplyFile(
+  attemptDir: string,
+  expectedIdentity: string,
+  expectedFileIdentity: string,
+): boolean {
+  assertAttemptDirectory(attemptDir, expectedIdentity);
+  const filePath = join(attemptDir, "reply.json");
+  const current = lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+  if (!current || !current.isFile() || current.isSymbolicLink() || current.nlink !== 1n) return false;
+  if (fileIdentity(current) !== expectedFileIdentity) return false;
+  assertAttemptDirectory(attemptDir, expectedIdentity);
+  unlinkIfPresent(filePath);
+  return true;
+}
+
 export async function pollWorkerReplies(db: Database, dispatcher: Pick<WorkerDispatcher, "replyCandidates">, options: {
   readonly notify: (chatId: string, message: string) => Promise<boolean>;
   readonly secrets?: readonly string[];
   readonly onError: (error: unknown) => void;
 }): Promise<void> {
+  const hasRuns = Boolean(db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_run_dispatches'").get());
   for (const attempt of dispatcher.replyCandidates()) {
     try {
+      if (hasRuns && db.query("SELECT 1 FROM bot_run_dispatches WHERE work_id = ? LIMIT 1").get(attempt.work_id)) {
+        continue;
+      }
       if (lstatSync(join(attempt.attempt_path, "reply.json"), { throwIfNoEntry: false })) {
         consumeWorkerReply(db, { workId: attempt.work_id, terminalId: attempt.terminal_id, secrets: options.secrets });
       }
