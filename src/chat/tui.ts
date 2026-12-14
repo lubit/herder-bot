@@ -109,8 +109,18 @@ async function latestSeq(db: Database, api: DaemonRequest, chatId: string): Prom
   return null;
 }
 
+function parseActiveModel(raw: unknown): ModelCatalog["active"] | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const candidate = raw as { readonly provider?: unknown; readonly model?: unknown };
+  if (typeof candidate.provider !== "string" || !candidate.provider.trim()) return null;
+  return {
+    provider: candidate.provider.trim(),
+    model: typeof candidate.model === "string" ? candidate.model.trim() : "",
+  };
+}
+
 function connectEvents(endpoint: EndpointFile, Socket: typeof WebSocket, chatId: string, cursor: number,
-  onEvent: (event: ChatEventRecord) => void) {
+  onEvent: (event: ChatEventRecord) => void, onModelSync?: (active: ModelCatalog["active"]) => void) {
   const { promise: ready, resolve: settle } = Promise.withResolvers<boolean>();
   const { promise: closed, resolve: disconnected } = Promise.withResolvers<void>();
   let socket: WebSocket | undefined;
@@ -137,12 +147,17 @@ function connectEvents(endpoint: EndpointFile, Socket: typeof WebSocket, chatId:
     socket.addEventListener("message", ({ data }) => {
       // Frames from a superseded or timed-out socket cannot advance the new subscription.
       if (!socket || typeof data !== "string") return;
-      let frame: (ChatEventRecord & { type?: string }) | null;
+      let frame: (ChatEventRecord & { type?: string; active_model?: unknown }) | null;
       try { frame = JSON.parse(data); } catch { return; }
       if (frame?.type === "auth_ok") {
         authenticated = true;
         clearTimeout(timer);
+        const synced = parseActiveModel(frame.active_model);
+        if (synced) onModelSync?.(synced);
         settle(true);
+      } else if (frame?.type === "subscribed" && authenticated) {
+        const synced = parseActiveModel(frame.active_model);
+        if (synced) onModelSync?.(synced);
       } else if (frame?.type === "event" && authenticated) {
         onEvent(frame);
       } else if (frame?.type === "error" && !authenticated) {
@@ -164,24 +179,40 @@ function cleanPayload(payload: ChatEventRecord["payload"], clean: (text: string)
 function createTurnRenderer(output: Writable, terminal: boolean, styler: ReturnType<typeof createStyler>,
   spinner: ReturnType<typeof createSpinner>, selection: ModelCatalog["active"], showThinking: boolean) {
   const markdown = createMarkdownStreamer(output, { color: styler.color });
+  const activeTools = new Map<string, string>();
   let block: "thinking" | "reply" | undefined;
   let hasNewline = false;
   let replied = false;
+  let timerInitialized = false;
   let label = formatPhaseLabel({ phase: "starting" }, selection.provider, selection.model);
   let phase: ChatEventRecord["payload"] = { phase: "starting" };
-  let tool: string | undefined;
   let cancelling = false;
-  const spinnerLabel = () => formatPhaseLabel(phase, selection.provider, selection.model, tool);
+  const activeToolLabel = () => {
+    if (activeTools.size === 0) return undefined;
+    const names = [...activeTools.values()];
+    const latest = names[names.length - 1]!;
+    return names.length > 1 ? `${latest} (+${names.length - 1})` : latest;
+  };
+  const spinnerLabel = () => formatPhaseLabel(phase, selection.provider, selection.model, activeToolLabel());
   const renderSpinner = () => {
     label = spinnerLabel();
     if (block || cancelling) return;
     if (spinner.isActive()) spinner.update(label);
-    else spinner.start(label);
+    else {
+      spinner.start(label, { resetTimer: !timerInitialized });
+      timerInitialized = true;
+    }
   };
   const finishBlock = () => {
     if (block === "reply") markdown.flush();
     if (block && !hasNewline) output.write("\n");
     block = undefined;
+  };
+  const enterThinkingSpinner = (nextPhase?: ChatEventRecord["payload"]) => {
+    phase = nextPhase ?? { ...phase, phase: "thinking" };
+    if (cancelling) return;
+    if (block === "reply") finishBlock();
+    renderSpinner();
   };
   const reply = (text: string) => {
     spinner.stop();
@@ -201,7 +232,7 @@ function createTurnRenderer(output: Writable, terminal: boolean, styler: ReturnT
       const wasSpinning = spinner.isActive();
       finish();
       output.write(line + "\n");
-      if (wasSpinning && !cancelling) spinner.start(label);
+      if (wasSpinning && !cancelling) spinner.start(label, { resetTimer: false });
     },
     cancelling() {
       cancelling = true;
@@ -212,13 +243,16 @@ function createTurnRenderer(output: Writable, terminal: boolean, styler: ReturnT
       const text = typeof payload.text === "string" ? payload.text : "";
       switch (kind) {
         case "turn_status":
-          phase = payload;
-          renderSpinner();
+          if (!showThinking && payload.phase === "thinking") {
+            enterThinkingSpinner(payload);
+          } else {
+            phase = payload;
+            renderSpinner();
+          }
           break;
         case "thinking_delta":
           if (!showThinking) {
-            phase = { ...phase, phase: "thinking" };
-            renderSpinner();
+            enterThinkingSpinner({ ...phase, phase: "thinking" });
           } else if (text) {
             spinner.stop();
             if (block !== "thinking") {
@@ -230,19 +264,32 @@ function createTurnRenderer(output: Writable, terminal: boolean, styler: ReturnT
             hasNewline = text.endsWith("\n");
           }
           break;
-        case "tool_event":
+        case "tool_event": {
           finish();
           output.write(formatToolEvent(payload, styler) + "\n");
+          const toolName = typeof payload.tool === "string" && payload.tool.trim() ? payload.tool.trim() : "tool";
+          const toolKey = typeof payload.id === "string" && payload.id.trim() ? payload.id.trim() : toolName;
           if (payload.state === "running") {
-            tool = typeof payload.tool === "string" ? payload.tool : undefined;
+            activeTools.set(toolKey, toolName);
             phase = { ...phase, phase: "tool" };
             renderSpinner();
-          } else tool = undefined;
+          } else {
+            activeTools.delete(toolKey);
+            if (activeTools.size > 0) {
+              phase = { ...phase, phase: "tool" };
+              renderSpinner();
+            } else if (!cancelling) {
+              phase = { ...phase, phase: "thinking" };
+              renderSpinner();
+            }
+          }
           break;
+        }
         case "delta":
           if (text) reply(text);
           break;
         case "turn_done": {
+          activeTools.clear();
           if (!replied && typeof payload.reply_md === "string" && payload.reply_md) reply(payload.reply_md);
           finish();
           if (typeof payload.error === "string") output.write("Error: " + payload.error + "\n");
@@ -404,9 +451,12 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
   const writeLine = (line: string) => { output.write(clean(line) + "\n"); };
   const status = (state: "idle" | "working") => { output.write(formatOsc7501(state)); };
   let chatId = options.chatId?.trim() || "default";
+  let explicitOverride = Boolean(options.provider?.trim());
   let activeProvider = options.provider?.trim() || "";
   let activeModel = options.model?.trim() || "";
-  let showThinking = true;
+  let daemonActive: ModelCatalog["active"] = { provider: defaults.provider, model: defaults.model };
+  let noticeOverride: ModelCatalog["active"] | null = null;
+  let showThinking = false;
   let turnsExecuted = 0;
   let commandsExecuted = 0;
   let usedDaemon = false;
@@ -417,10 +467,11 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
   let processing = false;
   let exiting = false;
 
-  const selection = (fallback: ModelCatalog["active"] = defaults) => ({
-    provider: activeProvider || fallback.provider,
-    model: activeProvider ? activeModel : activeModel || fallback.model,
-  });
+  const selection = (fallback: ModelCatalog["active"] = daemonActive): ModelCatalog["active"] => (
+    explicitOverride && activeProvider
+      ? { provider: activeProvider, model: activeModel }
+      : noticeOverride ?? fallback
+  );
   const errorLine = (error: unknown) => "Error: " + (error instanceof Error ? error.message : String(error));
 
   const bindTurn = (turn: ActiveTurn, id: string) => {
@@ -443,9 +494,18 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
     const { kind, payload } = event;
     const turn = activeTurn;
     if (kind === "system_notice" || kind === "worker_card") {
-      if (kind === "system_notice" && typeof payload.provider === "string") {
-        activeProvider = payload.provider.trim();
-        activeModel = typeof payload.model === "string" ? payload.model.trim() : "";
+      if (kind === "system_notice" && typeof payload.provider === "string" && payload.provider.trim()) {
+        const synced = {
+          provider: payload.provider.trim(),
+          model: typeof payload.model === "string" ? payload.model.trim() : "",
+        };
+        daemonActive = synced;
+        if (explicitOverride) {
+          activeProvider = synced.provider;
+          activeModel = synced.model;
+        } else {
+          noticeOverride = synced;
+        }
       }
       const line = formatAsyncNotice({ kind, payload: cleanPayload(payload, clean) }, styler);
       if (turn && !turn.done) {
@@ -492,8 +552,17 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
       return;
     }
     if (session.events?.isOpen() && session.events.send({ type: "subscribe", chat_id: chatId, after_seq: session.cursor })) return;
-    session.events = connectEvents(session.endpoint, options.webSocketImpl ?? WebSocket, chatId, session.cursor,
-      (event) => receiveRemote(session, event));
+    session.events = connectEvents(
+      session.endpoint,
+      options.webSocketImpl ?? WebSocket,
+      chatId,
+      session.cursor,
+      (event) => receiveRemote(session, event),
+      (synced) => {
+        daemonActive = synced;
+        noticeOverride = null;
+      },
+    );
     await session.events.ready;
   };
 
@@ -516,7 +585,7 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
       if (!turn.id) throw new Error("botd submission could not be confirmed", { cause });
     }
     usedDaemon = true;
-    const deadline = Date.now() + (options.turnTimeoutMs ?? 60_000);
+    const deadline = Date.now() + (options.turnTimeoutMs ?? defaults.timeout_ms + 5_000);
     if (!turn.done && events?.isOpen()) {
       const { promise, resolve } = Promise.withResolvers<void>();
       const timeout = setTimeout(resolve, Math.max(0, deadline - Date.now()));
@@ -558,6 +627,7 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
       memoryRecall: new FtsMemoryRecallProvider(db),
     });
     const initialDaemon = await refreshDaemon();
+    if (initialDaemon && terminal) await subscribe(initialDaemon);
     status("idle");
     writeLine([bot.name + " TUI", "Thread " + chatId, engineLabel(selection()), initialDaemon ? "daemon" : "local",
       "Needs you " + bot.needsYouCount,
@@ -574,9 +644,13 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
     }
 
     const sendTurn = async (line: string) => {
+      const usedNoticeOverride = !explicitOverride && noticeOverride !== null;
+      const override = explicitOverride && activeProvider
+        ? { provider: activeProvider, model: activeModel }
+        : noticeOverride;
       const request = SendChatRequestSchema.parse({
         chat_id: chatId, client_msg_id: "tui-" + randomUUID(), text: line, channel: "herdr_local", scope_repo: repoSlug,
-        provider: activeProvider || undefined, model: activeModel || undefined,
+        ...(override ? { provider: override.provider, ...(override.model ? { model: override.model } : {}) } : {}),
       });
       const renderer = createTurnRenderer(output, terminal, styler, spinner, selection(), showThinking);
       const turn: ActiveTurn = { request, renderer, completion: Promise.withResolvers(), notices: [], cancelling: false, done: false };
@@ -588,12 +662,14 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
         if (daemon?.cursor === null) await subscribe(daemon);
         if (turn.cancelling) return;
         if (daemon && daemon.cursor !== null) {
+          if (usedNoticeOverride) noticeOverride = null;
           await sendDaemon(daemon, turn);
         } else {
           turn.cancel = (id) => { local.cancelTurn(chatId, id); };
           const unsubscribe = adapter.subscribe(({ event }) => receive(event));
           try {
-            const enqueued = local.enqueueTurn(request);
+            const localSel = selection();
+            const enqueued = local.enqueueTurn({ ...request, provider: localSel.provider, model: localSel.model });
             bindTurn(turn, enqueued.turn.turn_id);
             await enqueued.done;
           } finally { unsubscribe(); }
@@ -643,24 +719,34 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
         if (!arg) {
           const catalog = daemon ? await daemon.api<ModelCatalog>("/v1/models", 5_000) : registry.catalog();
           usedDaemon ||= daemon !== undefined;
+          if (daemon && catalog?.active?.provider) daemonActive = catalog.active;
           return formatCatalog(catalog, selection(catalog.active));
         }
         const [, provider, model] = /^(\S+)(?:\s+(.+))?$/u.exec(arg) ?? [];
         const parsed = ModelSelectionSchema.safeParse({ provider, model });
         if (!parsed.success) throw new Error("Usage: /model <provider> [model]. Run /model for available engines.");
+        let nextActive: ModelCatalog["active"] = parsed.data;
         if (daemon) {
-          const result = await daemon.api<{ ok?: boolean }>("/v1/models/select", 5_000, parsed.data);
+          const result = await daemon.api<{ ok?: boolean; active?: ModelCatalog["active"] }>("/v1/models/select", 5_000, {
+            ...parsed.data,
+            source_chat_id: chatId,
+          });
           if (result?.ok !== true) throw new Error("Invalid botd model selection response");
           usedDaemon = true;
-        } else writeModelSelection(bot.botDir, parsed.data);
-        registry.select(parsed.data);
-        ({ provider: activeProvider, model: activeModel } = parsed.data);
+          nextActive = parseActiveModel(result.active) ?? parsed.data;
+        } else writeModelSelection(config.botDir, parsed.data);
+        registry.select(ModelSelectionSchema.parse(nextActive));
+        daemonActive = nextActive;
+        explicitOverride = false;
+        activeProvider = "";
+        activeModel = "";
+        noticeOverride = null;
         // The deterministic test provider is available to the REPL but is not a launchable PTY provider.
-        if (activeProvider !== "deterministic") {
+        if (nextActive.provider !== "deterministic") {
           db.run("UPDATE bot_thread_sessions SET provider = ?, model = ?, updated_at = ? WHERE chat_id = ?",
-            activeProvider, activeModel, Date.now(), chatId);
+            nextActive.provider, nextActive.model, Date.now(), chatId);
         }
-        return "已切换引擎为 " + engineLabel(parsed.data);
+        return "已切换引擎为 " + engineLabel(nextActive);
       },
       "/dispatch": async (arg) => {
         const worker = await controlPlane.dispatchWorker({ chat_id: chatId, ...dispatchArgs(arg, bot.botDir, cwd) });
@@ -721,7 +807,6 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
       });
       rl.prompt();
     }
-    if (initialDaemon && terminal) await subscribe(initialDaemon);
     for await (const raw of { [Symbol.asyncIterator]: () => lines }) {
       if (exiting) break;
       if (handledStops.delete(++handled)) {

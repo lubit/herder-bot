@@ -109,13 +109,23 @@ describe("GPUI Mod bot-chat & TUI-First Layout E2E static check", () => {
     const mainSrc = readFileSync(join(MOD_DIR, "main.js"), "utf8");
     expect(mainSrc).toContain('"app.palette"');
     expect(mainSrc).not.toContain("layout.set");
+    expect(mainSrc).not.toContain("selectedProvider");
+    expect(mainSrc).not.toContain("selectedModel");
+    expect(mainSrc).toContain("readSharedModelConfig");
+    expect(mainSrc).toContain("writeSharedModelConfig");
 
     const wsSrc = readFileSync(join(MOD_DIR, "workspace-state.js"), "utf8");
     expect(wsSrc).toContain("/v1/threads/open");
     expect(wsSrc).toContain("/v1/threads/stop");
     expect(wsSrc).toContain("/v1/projects/sync");
+    expect(wsSrc).toContain("bot.model_config");
+    expect(wsSrc).toContain("bot.provider_models");
     expect(wsSrc).toContain("existing.content?.terminal !== addr");
     expect(wsSrc).toContain('run("pane.focus", { terminal: addr })');
+
+    const launcherSrc = readFileSync(join(MOD_DIR, "launcher-view.js"), "utf8");
+    expect(launcherSrc).toContain("pickDefaultModelForProvider");
+    expect(launcherSrc).not.toContain('onSelectProviderModel(p.id, "", cx)');
 
     const inspSrc = readFileSync(join(MOD_DIR, "inspector-board.js"), "utf8");
     expect(inspSrc).toContain('"insp-tab-soul"');

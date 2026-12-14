@@ -3,12 +3,13 @@ import { lstat, open, opendir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import type { ResolvedGatewayConfig } from "../core/config.ts";
+import { extractProxySecrets, type ResolvedGatewayConfig } from "../core/config.ts";
 import { redactText } from "../core/redact.ts";
 import type { MemoryMcpService } from "../memory/mcp-server.ts";
 import { BoardUpsertSchema, type ControlPlane } from "../worker/control-plane.ts";
 import { workerAgent } from "../worker/instance-guard.ts";
 import type { ModelProvider, ModelStreamChunk, ModelStreamRequest } from "./contracts.ts";
+import { fetchViaExplicitProxy } from "./proxy-fetch.ts";
 
 export interface GatewayToolContext {
   readonly botDir?: string;
@@ -408,10 +409,128 @@ async function* anthropicRound(frames: AsyncIterable<JsonObject>, model: string)
   return { assistant: { role: "assistant", content }, calls, hasReply };
 }
 
+type OpenAiTextChunk = Extract<ModelStreamChunk, { kind: "delta" | "thinking_delta" }>;
+type MarkdownMarker = { readonly char: "`" | "~"; length: number };
+
+class OpenAiContentSplitter {
+  private pending = "";
+  private thinking = false;
+  // Markdown permits up to three spaces before a fence. -1 means the line prefix has ended.
+  private indent = 0;
+  private marker?: MarkdownMarker;
+  private fence?: MarkdownMarker;
+  private fenceCandidate?: MarkdownMarker;
+  private inlineTicks = 0;
+  private escaped = false;
+  private afterCr = false;
+
+  *push(part: string, done = false): Iterable<OpenAiTextChunk> {
+    const input = this.pending + part;
+    this.pending = "";
+    let start = 0;
+    let index = 0;
+    while (index < input.length) {
+      const char = input[index]!;
+      const tag = this.thinking ? "</think>" : "<think>";
+      const canOpen = this.indent >= 0 && !this.marker && !this.fence && this.inlineTicks === 0;
+      if (char === "<" && (this.thinking || canOpen)) {
+        if (input.startsWith(tag, index)) {
+          if (index > start) yield this.chunk(input.slice(start, index));
+          this.thinking = !this.thinking;
+          this.indent = -1;
+          this.afterCr = false;
+          index += tag.length;
+          start = index;
+          continue;
+        }
+        if (!done && input.length - index < tag.length && tag.startsWith(input.slice(index))) {
+          this.pending = input.slice(index);
+          break;
+        }
+      }
+      if (!this.thinking) this.trackMarkdown(char);
+      index++;
+    }
+    if (index > start) yield this.chunk(input.slice(start, index));
+  }
+
+  private chunk(text: string): OpenAiTextChunk {
+    return { kind: this.thinking ? "thinking_delta" : "delta", text };
+  }
+
+  private trackMarkdown(char: string): void {
+    if (this.marker?.char === char) {
+      this.marker.length++;
+      return;
+    }
+    this.finishMarker();
+    const afterCr = this.afterCr;
+    this.afterCr = char === "\r";
+    if (char === "\r" || char === "\n") {
+      if (char === "\n" && afterCr) return;
+      if (this.fenceCandidate) {
+        this.fence = this.fence ? undefined : this.fenceCandidate;
+        this.inlineTicks = 0;
+      } else if (this.indent >= 0) {
+        this.inlineTicks = 0;
+      }
+      this.fenceCandidate = undefined;
+      this.indent = 0;
+      this.escaped = false;
+      return;
+    }
+
+    if (this.fenceCandidate) {
+      // Closing fences allow only trailing whitespace. An opening backtick fence's info string cannot contain backticks.
+      const invalid = this.fence ? char !== " " && char !== "\t" : this.fenceCandidate.char === "`" && char === "`";
+      if (invalid) this.fenceCandidate = undefined;
+    }
+    if (char === "`" || char === "~") {
+      const fenceMarker = this.indent >= 0 && (!this.fence || this.fence.char === char);
+      const inlineMarker = !this.fence && char === "`" && (!this.escaped || this.inlineTicks > 0);
+      if (fenceMarker || inlineMarker) {
+        this.marker = { char, length: 1 };
+        return;
+      }
+    }
+    this.escaped = char === "\\" && !this.escaped && !this.fence && this.inlineTicks === 0;
+    this.indent = char === " " && this.indent >= 0 && this.indent < 3 ? this.indent + 1 : -1;
+  }
+
+  private finishMarker(): void {
+    const marker = this.marker;
+    if (!marker) return;
+    this.marker = undefined;
+    if (this.indent >= 0 && marker.length >= 3 && (this.fence ? marker.length >= this.fence.length : !this.inlineTicks)) {
+      this.fenceCandidate = marker;
+    }
+    if (!this.fence && marker.char === "`") {
+      if (!this.inlineTicks) this.inlineTicks = marker.length;
+      else if (this.inlineTicks === marker.length) this.inlineTicks = 0;
+    }
+    this.indent = -1;
+    this.escaped = false;
+  }
+}
+
 async function* openAiRound(frames: AsyncIterable<JsonObject>): AsyncGenerator<ModelStreamChunk, GatewayRound> {
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
+  const content = new OpenAiContentSplitter();
   let reportedModel = false;
+  let reasoningSource: "native" | "tag" | undefined;
   let text = "";
+  function* output(chunks: Iterable<OpenAiTextChunk>): Iterable<OpenAiTextChunk> {
+    for (const chunk of chunks) {
+      if (chunk.kind === "delta") {
+        text += chunk.text;
+        yield chunk;
+      } else {
+        // A gateway can send both encodings. Keep the first one that supplied reasoning in this round.
+        reasoningSource ??= "tag";
+        if (reasoningSource === "tag") yield chunk;
+      }
+    }
+  }
   for await (const frame of frames) {
     responseError(frame);
     const model = asText(frame.model);
@@ -423,12 +542,11 @@ async function* openAiRound(frames: AsyncIterable<JsonObject>): AsyncGenerator<M
     const message = asObject(choice?.delta) ?? asObject(choice?.message);
     if (!message) continue;
     const thinking = asText(message.reasoning_content) || asText(message.reasoning);
-    if (thinking) yield { kind: "thinking_delta", text: thinking };
-    const part = asText(message.content);
-    if (part) {
-      text += part;
-      yield { kind: "delta", text: part };
+    if (thinking && reasoningSource !== "tag") {
+      reasoningSource = "native";
+      yield { kind: "thinking_delta", text: thinking };
     }
+    yield* output(content.push(asText(message.content)));
     if (!Array.isArray(message.tool_calls)) continue;
     for (const [position, raw] of message.tool_calls.entries()) {
       const item = asObject(raw);
@@ -444,6 +562,7 @@ async function* openAiRound(frames: AsyncIterable<JsonObject>): AsyncGenerator<M
       toolCalls.set(index, call);
     }
   }
+  yield* output(content.push("", true));
   const calls = [...toolCalls].sort(([a], [b]) => a - b).map(([, call]) => {
     if (!call.id || !call.name) throw new Error("Incomplete OpenAI tool call");
     return call;
@@ -458,15 +577,25 @@ export class GatewayStreamModelProvider implements ModelProvider {
   readonly id = "gateway";
   private readonly tools: ReadonlyMap<string, GatewayTool>;
   private readonly secrets: readonly string[];
+  private readonly credentialPattern?: RegExp;
 
   constructor(private readonly options: GatewayStreamModelOptions) {
     const context = options.toolContext ?? {};
     this.tools = new Map(toolsFor(context).map((tool) => [tool.name, tool]));
-    this.secrets = [...new Set([...(options.secrets ?? []), ...(context.secrets ?? []), options.config.apiKey].filter(Boolean))];
+    const credentials = [options.config.apiKey, ...extractProxySecrets(options.config.proxy)].filter(Boolean);
+    this.secrets = [...new Set([...(options.secrets ?? []), ...(context.secrets ?? []), ...credentials])];
+    // Errors can echo credentials inside URLs or JSON strings, which the generic token matcher protects.
+    const literals = [...new Set(credentials.flatMap((secret) => [
+      stripVTControlCharacters(secret), JSON.stringify(secret).slice(1, -1),
+    ]))].filter(Boolean).toSorted((a, b) => b.length - a.length);
+    if (literals.length) {
+      const patterns = literals.map((secret) => secret.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+      this.credentialPattern = new RegExp(["\\[REDACTED\\]", ...patterns].join("|"), "g");
+    }
   }
 
   async *stream(request: ModelStreamRequest, signal?: AbortSignal): AsyncIterable<ModelStreamChunk> {
-    const { config, fetchImpl = fetch } = this.options;
+    const { config, fetchImpl } = this.options;
     const model = request.model || config.model;
     if (!model.trim()) throw new Error("gateway: set a model in bot.toml [gateway].model or use /model gateway <model>");
 
@@ -494,15 +623,17 @@ export class GatewayStreamModelProvider implements ModelProvider {
       for (let step = 0; step <= config.maxToolSteps; step++) {
         signal?.throwIfAborted();
         const withTools = step < config.maxToolSteps && tools.length > 0;
-        const requestInit: RequestInit & { proxy?: string } = {
+        const requestInit = {
           method: "POST", headers, signal, redirect: "error",
           ...(config.proxy ? { proxy: config.proxy } : {}),
           body: JSON.stringify({ model, stream: true, messages,
             ...(anthropic ? { max_tokens: 4096, system: request.frozenPrefix } : {}),
             ...(withTools ? { tools } : {}),
           }),
-        };
-        const response = await fetchImpl(url.toString(), requestInit);
+        } satisfies RequestInit & { proxy?: string };
+        const response = !fetchImpl && config.proxy && config.proxySource === "config"
+          ? await fetchViaExplicitProxy(url.toString(), { ...requestInit, proxy: config.proxy })
+          : await (fetchImpl ?? fetch)(url.toString(), requestInit);
         if (!response.ok) {
           const detail = await readError(response, signal);
           throw new Error("HTTP " + response.status + (detail ? " · " + detail : ""));
@@ -522,9 +653,9 @@ export class GatewayStreamModelProvider implements ModelProvider {
   }
 
   private clean(text: string): string {
-    const redacted = redactText(stripVTControlCharacters(text), this.secrets);
-    const { apiKey } = this.options.config;
-    return (apiKey ? redacted.replaceAll(apiKey, "[REDACTED]") : redacted).slice(0, MAX_TOOL_CHARS);
+    const plain = stripVTControlCharacters(text);
+    const masked = this.credentialPattern ? plain.replace(this.credentialPattern, "[REDACTED]") : plain;
+    return redactText(masked, this.secrets).slice(0, MAX_TOOL_CHARS);
   }
 
   private async *runTools(calls: readonly ToolCall[], format: Format, chatId: string, signal?: AbortSignal):

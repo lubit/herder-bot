@@ -146,13 +146,19 @@ describe("Stage 6 Track E: Orca Board API (/v1/orca/board & /v1/orca/items/actio
   }
 
   it("authenticates model discovery and selection, persists the defaults, and exposes them on the board", async () => {
-    const { started, config, env } = await startSeededServer();
+    const { started, config, env, db, adapter } = await startSeededServer();
     const base = "http://127.0.0.1:" + started.port;
     const token = { Authorization: "Bearer " + started.token };
     const toml = join(config.botDir, "bot.toml");
     const otherSettings = '[spaces.private]\nmemory = "off"\n\n[dlp]\nsecrets = ["literal-test-secret"]\n';
     const source = '[model] # defaults\nprovider = "claude"\nmodel = "sonnet"\nstrict_mcp = false\ntimeout_ms = 9000\n\n' + otherSettings;
     writeFileSync(toml, source);
+    for (const [chatId, status] of [["default", "running"], ["thread-wal", "stopped"]]) {
+      db.run(`INSERT INTO bot_thread_sessions (chat_id, provider, model, native_session_id, status, created_at, updated_at)
+        VALUES (?, 'claude', 'sonnet', ?, ?, 1, 1)`, chatId!, chatId!, status!);
+    }
+    const notices: string[] = [];
+    cleanups.push(adapter.subscribe(({ event }) => { if (event.kind === "system_notice") notices.push(event.chat_id); }));
 
     const select = (input: Record<string, unknown>, authorization: Record<string, string> = token) => fetch(base + "/v1/models/select", {
       method: "POST", headers: { "Content-Type": "application/json", ...authorization }, body: JSON.stringify(input),
@@ -182,6 +188,12 @@ describe("Stage 6 Track E: Orca Board API (/v1/orca/board & /v1/orca/items/actio
     expect(await (await fetch(base + "/v1/models", { headers: token })).json()).toEqual({ ok: true, ...current });
     const board = await (await fetch(base + "/v1/orca/board", { headers: token })).json() as { model_config: unknown };
     expect(board.model_config).toEqual(current);
+    const rows = () => db.query("SELECT chat_id, provider, model, status FROM bot_thread_sessions ORDER BY chat_id").all();
+    expect(rows()).toEqual([
+      { chat_id: "default", ...active, status: "running" },
+      { chat_id: "thread-wal", ...active, status: "stopped" },
+    ]);
+    expect(notices).toEqual(["default"]);
     expect(loadConfig(env).bot.model).toEqual({ ...active, strict_mcp: false, timeout_ms: 9000, session_idle_ms: 600_000 });
     expect(readFileSync(toml, "utf8")).toContain(otherSettings);
     expect(statSync(toml).mode & 0o777).toBe(0o600);
@@ -189,6 +201,21 @@ describe("Stage 6 Track E: Orca Board API (/v1/orca/board & /v1/orca/items/actio
     const reset = { provider: "agy", model: "" };
     expect(await (await select({ provider: reset.provider })).json()).toEqual({ ok: true, active: reset });
     expect(loadConfig(env).bot.model).toEqual({ ...reset, strict_mcp: false, timeout_ms: 9000, session_idle_ms: 600_000 });
+    const savedRows = rows();
+    const invalid = '[model]\nprovider = "';
+    writeFileSync(toml, invalid);
+    const failed = await select({ provider: "gateway", model: "new", source_chat_id: "default" });
+    expect(failed.status).toBe(500);
+    expect(await failed.json()).toEqual({ ok: false, error: "model_config_write_failed" });
+    expect(readFileSync(toml, "utf8")).toBe(invalid);
+    expect(rows()).toEqual(savedRows);
+    expect(notices).toEqual(["default", "default"]);
+    expect((await (await fetch(base + "/v1/models", { headers: token })).json()).active).toEqual(reset);
+
+    writeFileSync(toml, source);
+    const deterministic = { provider: "deterministic", model: "" };
+    expect(await (await select(deterministic)).json()).toEqual({ ok: true, active: deterministic });
+    expect(rows()).toEqual(savedRows);
   });
 
   it("requires auth and returns full 4-state board, bot tree, skills, episodes, and files from GET /v1/orca/board", async () => {

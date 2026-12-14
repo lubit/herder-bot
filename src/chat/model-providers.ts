@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { accessSync, constants, existsSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
@@ -281,7 +281,10 @@ function streamJsonParser(provider: string): ModelFrameParser {
     if (frame.type === "system" && frame.subtype === "init") return { chunks: modelMetadata(provider, frame.model) };
     if (frame.type === "stream_event") {
       const event = jsonObject(frame.event);
-      if (event?.type === "message_start") partial = "";
+      if (event?.type === "message_start") {
+        partial = "";
+        emittedThinking = false;
+      }
       if (event?.type === "content_block_start") return { chunks: startTool(jsonObject(event.content_block)) };
       const content = jsonObject(event?.delta);
       if (event?.type !== "content_block_delta") return;
@@ -308,8 +311,10 @@ function streamJsonParser(provider: string): ModelFrameParser {
           return entry?.type === "thinking" ? asText(entry.thinking) : "";
         }).join("")
         : "";
+      const reasoning = thinkingDelta(thinking);
       const tools = Array.isArray(content) ? content.flatMap((block) => startTool(jsonObject(block))) : [];
-      return { chunks: [...modelMetadata(provider, message?.model ?? frame.model), ...thinkingDelta(thinking), ...delta(missing), ...tools] };
+      emittedThinking = false;
+      return { chunks: [...modelMetadata(provider, message?.model ?? frame.model), ...reasoning, ...delta(missing), ...tools] };
     }
     if (frame.type === "user") {
       const content = jsonObject(frame.message)?.content;
@@ -485,6 +490,7 @@ function carbonEnv(env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 
 export interface ProviderRegistryOptions extends Omit<CliModelOptions, "binary"> {
   readonly modelProvider?: ModelProvider;
+  readonly modelConfigPath?: string;
   readonly gateway?: ResolvedGatewayConfig | null;
   readonly mcpConfigPath?: string;
   readonly toolContext?: GatewayToolContext;
@@ -515,8 +521,13 @@ export type TurnModel = ModelCatalog["active"] & {
   readonly timeoutMs: number;
 };
 
+const modelFileSelectionSchema = modelConfigSchema.pick({ provider: true, model: true });
+
 export class ProviderRegistry {
   private active: ModelCatalog["active"];
+  private readonly modelConfigPath?: string;
+  private diskSelection: ModelSelection;
+  private modelFileVersion?: string;
   private readonly deterministic = new DeterministicStreamModelProvider();
   private readonly gateway: ModelProvider;
   private readonly pool?: PersistentCliPool;
@@ -528,6 +539,10 @@ export class ProviderRegistry {
   ) {
     const provider = options.modelProvider?.id ?? config.provider;
     this.active = { provider, model: provider === config.provider ? config.model : "" };
+    this.diskSelection = { provider: config.provider, model: config.model };
+    if (!options.modelProvider && !(options.env ?? process.env).HERDR_BOT_MODEL?.trim()) {
+      this.modelConfigPath = options.modelConfigPath;
+    }
     if (options.persistent) {
       this.pool = new PersistentCliPool({
         idleTtlMs: options.sessionIdleMs ?? config.session_idle_ms,
@@ -545,6 +560,7 @@ export class ProviderRegistry {
   }
 
   catalog(): ModelCatalog {
+    this.refreshModelSelection();
     const installed = {
       gateway: Boolean(this.options.gateway), deterministic: true,
       claude: this.hasCli("claude"), "claude-carbon": this.hasCli("claude-carbon"),
@@ -561,16 +577,41 @@ export class ProviderRegistry {
   }
 
   select(selection: ModelSelection): ModelSelection {
+    this.refreshModelSelection();
     const active = { ...selection };
     this.active = active;
     return active;
   }
 
   forTurn(input: Pick<SendChatRequest, "provider" | "model">): TurnModel {
+    this.refreshModelSelection();
     const provider = input.provider ?? this.active.provider;
     const model = input.model ?? (provider === this.active.provider ? this.active.model : "");
     const adapter = this.adapter(provider);
     return { provider, model, adapter, timeoutMs: this.config.timeout_ms };
+  }
+
+  private refreshModelSelection(): void {
+    if (!this.modelConfigPath) return;
+    try {
+      const stat = statSync(this.modelConfigPath, { throwIfNoEntry: false });
+      if (!stat?.isFile()) {
+        this.modelFileVersion = undefined;
+        return;
+      }
+      const version = stat.ino + ":" + stat.mtimeMs + ":" + stat.ctimeMs;
+      if (version === this.modelFileVersion) return;
+      const source = readFileSync(this.modelConfigPath, "utf8");
+      this.modelFileVersion = version;
+      const config = Bun.TOML.parse(source) as { model?: unknown };
+      const { provider, model } = modelFileSelectionSchema.parse(config.model === undefined ? {} : config.model);
+      if (provider !== this.diskSelection.provider || model !== this.diskSelection.model) {
+        this.diskSelection = { provider, model };
+        this.active = this.diskSelection;
+      }
+    } catch {
+      // A partial or invalid external edit must leave the last valid selection active.
+    }
   }
 
   private adapter(provider: string): ModelProvider | undefined {
@@ -596,6 +637,7 @@ export class ProviderRegistry {
 
   warm(input: WarmSessionInput): void {
     if (!this.pool) return;
+    this.refreshModelSelection();
     const requested = input.provider ?? this.active.provider;
     const model = input.model ?? (requested === this.active.provider ? this.active.model : "");
     let cliId: CliProviderId | undefined;
@@ -742,7 +784,8 @@ export function createProviderRegistry(config: BotConfig, options?: CreateProvid
   const env = options?.env ?? process.env;
   const secrets = collectRuntimeSecrets(config, env);
   return new ProviderRegistry(resolveModelConfig(config.bot.model, env), {
-    ...options, secrets, gateway: resolveGatewayConfig(config.bot.gateway, env),
+    ...options, env, secrets, gateway: resolveGatewayConfig(config.bot.gateway, env),
+    modelConfigPath: join(config.botDir, "bot.toml"),
     mcpConfigPath: options?.mcpConfigPath ?? join(config.botDir, ".mcp.json"),
     toolContext: {
       botDir: config.botDir, cwd: options?.cwd ?? config.botDir, secrets,

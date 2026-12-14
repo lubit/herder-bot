@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { searchMemory } from "../memory/search.ts";
 import type { InboundHub } from "./channel.ts";
+import type { PersistentStreamRequest } from "./cli-session-pool.ts";
 import {
   SendChatRequestSchema,
   type ChatEventRecord,
@@ -18,7 +19,6 @@ import {
   type MemoryRecallQuery,
   type MemorySnippet,
   type ModelProvider,
-  type ModelStreamRequest,
   type PromptFilesProvider,
   type SendChatInput,
   type SendChatRequest,
@@ -347,14 +347,16 @@ export class BrainEngine {
     void this.hub.deliver({ channel, chat_id, event }).catch(() => undefined);
   }
 
-  private buildHistory(chatId: string, excludeTurnId: string): readonly ConversationMessage[] {
-    const messages: ConversationMessage[] = [];
+  private buildHistory(chatId: string, excludeTurnId: string) {
+    const history: ConversationMessage[] = [];
+    let previousTurnId: string | undefined;
     for (const turn of this.store.listTurns(chatId, 20)) {
       if (turn.turn_id !== excludeTurnId && turn.status === "succeeded" && turn.reply_md !== null) {
-        messages.push({ role: "user", content: turn.user_text }, { role: "assistant", content: turn.reply_md });
+        history.push({ role: "user", content: turn.user_text }, { role: "assistant", content: turn.reply_md });
+        previousTurnId = turn.turn_id;
       }
     }
-    return messages;
+    return { history, previousTurnId };
   }
 
   private async recallMemory(task: PendingTurn): Promise<readonly MemorySnippet[]> {
@@ -395,6 +397,7 @@ export class BrainEngine {
     let recalledCount = 0;
     let thinkingMs: number | undefined;
     const thinkingParts: string[] = [];
+    const runningTools = new Map<string, number>();
     let pendingThinking = "";
     let thinkingTimer: ReturnType<typeof setTimeout> | undefined;
     let outcome: TurnOutcome;
@@ -426,11 +429,11 @@ export class BrainEngine {
         const recalledMemories = await this.recallMemory(task);
         signal.throwIfAborted();
         recalledCount = recalledMemories.length;
-        const request: ModelStreamRequest = {
+        const request: PersistentStreamRequest = {
           chatId: turn.chat_id, turnId: turn.turn_id, frozenPrefix: prefix.content,
           prefixHash: prefix.hash, frozenMemoryEpoch: prefix.epoch, model: selection.model,
           dynamicContext: buildDynamicContextText(contextRefs, recalledMemories),
-          history: this.buildHistory(turn.chat_id, turn.turn_id),
+          ...this.buildHistory(turn.chat_id, turn.turn_id),
           userText: turn.user_text, contextRefs, recalledMemories,
         };
         currentPhase = "starting";
@@ -441,7 +444,7 @@ export class BrainEngine {
           switch (chunk.kind) {
             case "thinking_delta":
               if (!chunk.text) break;
-              if (currentPhase === "starting" || currentPhase === "tool") {
+              if (currentPhase !== "thinking") {
                 currentPhase = "thinking";
                 emitStatus();
               }
@@ -450,20 +453,35 @@ export class BrainEngine {
                 try { flushThinking(); } catch (error) { controller.abort(error); }
               }, THINKING_BATCH_MS);
               break;
-            case "tool_event":
+            case "tool_event": {
               flushThinking();
               signal.throwIfAborted();
-              if (chunk.payload.state === "running" && currentPhase !== "tool") {
-                currentPhase = "tool";
-                emitStatus();
+              const { id, tool, state } = chunk.payload;
+              const key = id ? "id:" + id : "tool:" + tool;
+              const count = runningTools.get(key) ?? 0;
+              if (state === "running") {
+                runningTools.set(key, id ? 1 : count + 1);
+                if (currentPhase !== "tool") {
+                  currentPhase = "tool";
+                  emitStatus();
+                }
               }
               this.emitEvent(task, "tool_event", { ...chunk.payload });
+              if (state !== "running" && count > 0) {
+                if (count === 1) runningTools.delete(key);
+                else runningTools.set(key, count - 1);
+                if (runningTools.size === 0 && currentPhase === "tool") {
+                  currentPhase = "thinking";
+                  emitStatus();
+                }
+              }
               break;
+            }
             case "delta": {
               if (!chunk.text) break;
+              flushThinking();
+              signal.throwIfAborted();
               if (currentPhase !== "streaming") {
-                flushThinking();
-                signal.throwIfAborted();
                 const firstReply = thinkingMs === undefined ? Math.max(0, Date.now() - startedAt) : undefined;
                 if (firstReply !== undefined) thinkingMs = firstReply;
                 currentPhase = "streaming";

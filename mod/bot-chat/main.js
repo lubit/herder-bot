@@ -8,12 +8,14 @@ import { renderInspectorBoard } from "./inspector-board.js";
 import { renderLauncherPanel } from "./launcher-view.js";
 import { renderSidebarView } from "./sidebar-tree.js";
 import {
-  CONNECTION_STATE_KEY, closeChatInWorkspace, collectSpaceProjects, createNewChatEntry,
-  fetchModels, fetchOrcaBoard, findLayoutNode, indexBoardChats, isBotModeActive,
-  mountBotTerminal, normalizeModelConfig, openThreadTerminal, patchThreadMeta,
-  postOrcaItemAction, postSelectModel, postWorkerKeep, readThreadMetaMap,
-  readWorkspaceState, resolveThreadRuntime, showBotLauncher, stopThreadTerminal,
-  switchToSpaceMode, syncProjectsToDaemon, syncWorkspaceTitlesFromBoard, upsertChatInWorkspace,
+  CONNECTION_STATE_KEY, beginModelSelectMutation, clearThreadMetaModelCache,
+  closeChatInWorkspace, collectSpaceProjects, createNewChatEntry, fetchModels,
+  fetchOrcaBoard, findLayoutNode, indexBoardChats, isBotModeActive, mountBotTerminal,
+  openThreadTerminal, patchThreadMeta, postOrcaItemAction, postSelectModel,
+  postWorkerKeep, readModelSelectSeq, readProviderModelsMap, readSharedModelConfig,
+  readThreadMetaMap, readWorkspaceState, resolveThreadRuntime, showBotLauncher,
+  stopThreadTerminal, switchToSpaceMode, syncProjectsToDaemon,
+  syncWorkspaceTitlesFromBoard, upsertChatInWorkspace, writeSharedModelConfig,
 } from "./workspace-state.js";
 
 export default class BotChatView extends View {
@@ -26,11 +28,10 @@ export default class BotChatView extends View {
     this.size = this.role === "sidebar" ? { width: 276, height: 260 } : { width: 420, height: 640 };
 
     Object.assign(this, {
-      connectionState: "disconnected", endpoint: null, boardData: null,
-      modelConfig: normalizeModelConfig(null), selectedProvider: null, selectedModel: null,
+      connectionState: "disconnected", endpoint: null, boardData: null, pendingSelect: null,
       expandedBots: {}, inspectorTab: "home", closedLimit: 5, actionNote: "",
       lastSyncedProjectsJson: "", lastObservedSpaceId: null, lastObservedBotMode: false,
-      focusHandle: cx.focus_handle(),
+      lastTabsBotMode: false, focusHandle: cx.focus_handle(),
     });
 
     if (this.role === "tabs") this.tabScroll = ScrollHandle.new();
@@ -40,9 +41,8 @@ export default class BotChatView extends View {
       for (;;) {
         const cmd = await nextCommand();
         if (cmd === "focus" && this.role === "sidebar") {
-          const ws = readWorkspaceState();
-          const cur = ws.openChats.find((c) => c.chatId === ws.activeChatId) ?? { chatId: ws.activeChatId, title: "Home Chat", botId: "main" };
-          this.activateThread(cur, { autoLaunch: true, resume: true }, taskCx);
+          this.refreshBoard(taskCx);
+          this.activateThread(this.activeChatEntry(readWorkspaceState()), { autoLaunch: true, resume: true }, taskCx);
         } else if (cmd === "new_thread" && this.role === "sidebar") {
           this.handleCreateNewThread(taskCx);
         } else if (cmd === "refresh_board" && this.role !== "tabs") {
@@ -112,9 +112,19 @@ export default class BotChatView extends View {
   }
 
   reconcileActiveTerminalMount(cx) {
-    if (window()?.visible === false || !isBotModeActive()) return;
+    if (window()?.visible === false) return;
+    const botMode = isBotModeActive();
+    if (!botMode) {
+      this.lastTabsBotMode = false;
+      return;
+    }
+    if (!this.lastTabsBotMode) {
+      this.lastTabsBotMode = true;
+      this.refreshBoard(cx);
+      this.refreshModels(cx);
+    }
     const ws = readWorkspaceState();
-    const rt = resolveThreadRuntime(ws.activeChatId, terminals(), readThreadMetaMap(), indexBoardChats(this.boardData));
+    const rt = resolveThreadRuntime(ws.activeChatId, terminals(), readThreadMetaMap(), indexBoardChats(this.boardData), readSharedModelConfig());
     const curLayout = layout();
     const mainStack = findLayoutNode(curLayout, "main-stack");
     const botTerm = findLayoutNode(curLayout, "bot-term");
@@ -141,12 +151,13 @@ export default class BotChatView extends View {
   }
 
   refreshBoard(cx) {
+    const expectedSeq = readModelSelectSeq();
     cx.spawn(async (taskCx) => {
       const { ep, ok, data } = await fetchOrcaBoard(this.endpoint, this.closedLimit);
       if (ep) this.endpoint = ep;
       if (ok && data?.ok) {
         this.boardData = data;
-        if (data.model_config) this.modelConfig = normalizeModelConfig(data.model_config);
+        if (data.model_config) writeSharedModelConfig(data.model_config, { source: "fetch", expectedSeq });
         if (this.role === "sidebar") {
           syncWorkspaceTitlesFromBoard(data);
           this.maybeSyncProjects(taskCx);
@@ -160,28 +171,44 @@ export default class BotChatView extends View {
   }
 
   refreshModels(cx) {
+    const expectedSeq = readModelSelectSeq();
     cx.spawn(async (taskCx) => {
       const { ep, ok, data } = await fetchModels(this.endpoint);
       if (ep) this.endpoint = ep;
-      if (ok && data?.ok) this.modelConfig = normalizeModelConfig(data);
+      if (ok && data?.ok) writeSharedModelConfig(data, { source: "fetch", expectedSeq });
       taskCx.notify();
     });
   }
 
   selectProviderModel(provider, model, cx) {
-    this.selectedProvider = provider;
-    this.selectedModel = model;
-    const cur = normalizeModelConfig(this.modelConfig);
-    this.modelConfig = { ...cur, active: { provider, model } };
+    const selectSeq = beginModelSelectMutation();
+    const cur = readSharedModelConfig().config;
+    writeSharedModelConfig({ ...cur, active: { provider, model } }, { source: "select", selectSeq });
     cx.notify();
-    cx.spawn(async (taskCx) => {
+    const task = (async () => {
       const res = await postSelectModel(this.endpoint, provider, model);
       if (res.ep) this.endpoint = res.ep;
       if (res.ok && res.data?.active) {
-        this.modelConfig = normalizeModelConfig({ ...this.modelConfig, active: res.data.active });
+        writeSharedModelConfig({ ...readSharedModelConfig().config, active: res.data.active }, { source: "select", selectSeq });
+        run("bot-chat.refresh_board");
+        return true;
       }
-      taskCx.notify();
+      return false;
+    })();
+    this.pendingSelect = task;
+    cx.spawn(async (taskCx) => {
+      try {
+        const ok = await task;
+        if (!ok && selectSeq === readModelSelectSeq()) this.refreshModels(taskCx);
+      } finally {
+        if (this.pendingSelect === task) this.pendingSelect = null;
+        taskCx.notify();
+      }
     });
+  }
+
+  activeChatEntry(ws) {
+    return ws.openChats.find((c) => c.chatId === ws.activeChatId) ?? { chatId: ws.activeChatId, title: "Home Chat", botId: "main" };
   }
 
   activateThread(entry, opts, cx) {
@@ -189,52 +216,45 @@ export default class BotChatView extends View {
     const ws = upsertChatInWorkspace(entry);
     if (this.overlayId) closeOverlay(this.overlayId);
     const metaMap = readThreadMetaMap();
-    const rt = resolveThreadRuntime(chatId, terminals(), metaMap, indexBoardChats(this.boardData));
+    const rt = resolveThreadRuntime(chatId, terminals(), metaMap, indexBoardChats(this.boardData), readSharedModelConfig());
 
     if (!opts?.forceOpen && rt.isLive && rt.terminalId) {
       this.mountAndFocus(chatId, rt.terminalId, cx, true);
+      this.refreshBoard(cx);
       cx.notify();
       return;
     }
 
     showBotLauncher();
-    if (opts?.autoLaunch === false) {
-      cx.notify();
-      return;
-    }
+    if (opts?.autoLaunch === false) { cx.notify(); return; }
     const existingMeta = metaMap[chatId];
-    if (existingMeta?.starting && Date.now() - (existingMeta.updatedAt || 0) < 12000) {
-      cx.notify();
-      return;
-    }
+    if (existingMeta?.starting && Date.now() - (existingMeta.updatedAt || 0) < 12000) { cx.notify(); return; }
 
-    const activeCfg = normalizeModelConfig(this.modelConfig).active;
-    const provider = opts?.provider || rt.provider || activeCfg.provider;
-    const model = opts?.model !== undefined ? opts.model : (rt.model ?? (provider === activeCfg.provider ? activeCfg.model : ""));
     const activeSpace = (spaces() ?? []).find((s) => s.active && !s.machine) ?? null;
     const chatEntry = ws.openChats.find((c) => c.chatId === chatId);
     const scopeRepo = entry?.scopeRepo || chatEntry?.scopeRepo || activeSpace?.name || undefined;
 
     this.maybeSyncProjects(cx);
-    patchThreadMeta(chatId, { starting: true, stopped: false, error: null, provider, model });
+    patchThreadMeta(chatId, { starting: true, stopped: false, error: null });
     cx.notify();
 
     cx.spawn(async (taskCx) => {
+      if (this.pendingSelect) await this.pendingSelect.catch(() => undefined);
+      const sm = readSharedModelConfig();
+      const explicitPayload = opts?.explicitModel && sm.loaded
+        ? { provider: sm.config.active.provider, ...(sm.config.active.model ? { model: sm.config.active.model } : {}) }
+        : {};
       const res = await openThreadTerminal(this.endpoint, {
-        chat_id: chatId,
-        bot_id: entry?.botId || chatEntry?.botId || "main",
-        provider,
-        ...(model ? { model } : {}),
+        chat_id: chatId, bot_id: entry?.botId || chatEntry?.botId || "main", ...explicitPayload,
         title: entry?.title || chatEntry?.title || (chatId === "default" ? "Home Chat" : chatId),
-        ...(scopeRepo ? { scope_repo: scopeRepo } : {}),
-        resume: opts?.resume !== false,
+        ...(scopeRepo ? { scope_repo: scopeRepo } : {}), resume: opts?.resume !== false,
       });
       if (res.ep) this.endpoint = res.ep;
       if (res.ok && res.data?.terminal_id) {
         const termId = String(res.data.terminal_id);
         patchThreadMeta(chatId, {
           starting: false, stopped: false, error: null, terminalId: termId,
-          provider: res.data.provider || provider, model: res.data.model ?? model,
+          ...(res.data.provider ? { provider: res.data.provider, model: res.data.model ?? "" } : {}),
           sessionId: res.data.session_id || null, status: "running", mountedAt: Date.now(),
         });
         this.setConnectionState("connected");
@@ -254,24 +274,19 @@ export default class BotChatView extends View {
   handleCreateNewThread(cx) {
     const activeSpace = (spaces() ?? []).find((s) => s.active && !s.machine) ?? null;
     const ws = createNewChatEntry("main", activeSpace?.name ?? null);
-    const created = ws.openChats.find((c) => c.chatId === ws.activeChatId) ?? { chatId: ws.activeChatId, title: "New Thread", botId: "main" };
-    this.activateThread(created, { autoLaunch: true, resume: false }, cx);
+    this.activateThread(this.activeChatEntry(ws), { autoLaunch: true, resume: false }, cx);
   }
 
   handleCloseTab(chatId, cx) {
     const prev = readWorkspaceState();
     const next = closeChatInWorkspace(chatId);
     if (prev.activeChatId === chatId && isBotModeActive()) {
-      const target = next.openChats.find((c) => c.chatId === next.activeChatId) ?? { chatId: next.activeChatId, title: "Home Chat", botId: "main" };
-      this.activateThread(target, { autoLaunch: false }, cx);
-    } else {
-      cx.notify();
-    }
+      this.activateThread(this.activeChatEntry(next), { autoLaunch: false }, cx);
+    } else cx.notify();
   }
 
   handleStopActive(cx) {
-    const ws = readWorkspaceState();
-    const chatId = ws.activeChatId;
+    const chatId = readWorkspaceState().activeChatId;
     patchThreadMeta(chatId, { starting: false, stopped: true, terminalId: null, status: "stopped", error: null });
     showBotLauncher();
     cx.notify();
@@ -286,7 +301,8 @@ export default class BotChatView extends View {
   handleRestartActive(cx) {
     const ws = readWorkspaceState();
     const chatId = ws.activeChatId;
-    const cur = ws.openChats.find((c) => c.chatId === chatId) ?? { chatId, title: "Home Chat", botId: "main" };
+    const cur = this.activeChatEntry(ws);
+    clearThreadMetaModelCache();
     patchThreadMeta(chatId, { starting: true, stopped: false, terminalId: null, error: null });
     showBotLauncher();
     cx.notify();
@@ -334,10 +350,7 @@ export default class BotChatView extends View {
           onSelectChat: (chat, eCx) => this.activateThread(chat, { autoLaunch: true, resume: true }, eCx),
           onCloseChat: (chatId, eCx) => this.handleCloseTab(chatId, eCx),
           onNewChat: (eCx) => this.handleCreateNewThread(eCx),
-          onStartActive: (eCx) => {
-            const cur = ws.openChats.find((c) => c.chatId === ws.activeChatId) ?? { chatId: ws.activeChatId, title: "Home Chat", botId: "main" };
-            this.activateThread(cur, { autoLaunch: true, forceOpen: true, resume: true }, eCx);
-          },
+          onStartActive: (eCx) => this.activateThread(this.activeChatEntry(ws), { autoLaunch: true, forceOpen: true, resume: true }, eCx),
           onStopActive: (eCx) => this.handleStopActive(eCx),
           onRestartActive: (eCx) => this.handleRestartActive(eCx),
           onBackToSpace: () => switchToSpaceMode(),
@@ -373,21 +386,15 @@ export default class BotChatView extends View {
       );
     }
 
-    const activeChat = ws.openChats.find((c) => c.chatId === ws.activeChatId) ?? { chatId: ws.activeChatId, title: "Home Chat", botId: "main" };
-    const runtime = resolveThreadRuntime(ws.activeChatId, terminals(), readThreadMetaMap(), indexBoardChats(this.boardData));
+    const activeChat = this.activeChatEntry(ws);
+    const sharedModel = readSharedModelConfig();
+    const runtime = resolveThreadRuntime(ws.activeChatId, terminals(), readThreadMetaMap(), indexBoardChats(this.boardData), sharedModel);
     const conn = typeof shared(CONNECTION_STATE_KEY) === "string" ? shared(CONNECTION_STATE_KEY) : this.connectionState;
     return root.bg(t.surface).child(
       renderLauncherPanel(
         {
-          connectionState: conn,
-          threadTitle: activeChat.title,
-          activeSpace,
-          inspectorOpen: isInspectorOpen(),
-          boardData: this.boardData,
-          modelConfig: this.modelConfig,
-          selectedProvider: this.selectedProvider,
-          selectedModel: this.selectedModel,
-          runtime,
+          connectionState: conn, threadTitle: activeChat.title, activeSpace, inspectorOpen: isInspectorOpen(),
+          boardData: this.boardData, modelConfigState: sharedModel, providerModels: readProviderModelsMap(), runtime,
         },
         t,
         {
@@ -395,8 +402,8 @@ export default class BotChatView extends View {
           onNewThread: (eCx) => this.handleCreateNewThread(eCx),
           onRefresh: (eCx) => { this.refreshBoard(eCx); this.refreshModels(eCx); },
           onSelectProviderModel: (prov, mod, eCx) => this.selectProviderModel(prov, mod, eCx),
-          onLaunch: ({ resume, provider, model }, eCx) =>
-            this.activateThread(activeChat, { autoLaunch: true, forceOpen: true, resume, provider, model }, eCx),
+          onLaunch: ({ resume, explicitModel }, eCx) =>
+            this.activateThread(activeChat, { autoLaunch: true, forceOpen: true, resume, explicitModel }, eCx),
         },
       ),
     );

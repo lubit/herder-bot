@@ -3,8 +3,8 @@ import { Button, h_flex } from "gpui-base";
 import { layout, panes, run, settings, shared, terminals, window } from "herdr";
 import { connectionDotColor, threadDotColor } from "./cards.js";
 import {
-  CONNECTION_STATE_KEY, findLayoutNode, indexBoardChats, readThreadMetaMap,
-  resolveThreadRuntime, switchToSpaceMode,
+  CONNECTION_STATE_KEY, findLayoutNode, indexBoardChats, readSharedModelConfig,
+  readThreadMetaMap, resolveThreadRuntime, switchToSpaceMode,
 } from "./workspace-state.js";
 
 const TAB_HEIGHT = 35;
@@ -14,11 +14,12 @@ export function renderBotTabsView(view, ws, activeSpace, t, handlers) {
   const liveTerms = terminals();
   const metaMap = readThreadMetaMap();
   const boardChats = indexBoardChats(view.boardData);
+  const sharedModel = readSharedModelConfig();
   const runtimes = {};
   for (const chat of ws.openChats) {
-    runtimes[chat.chatId] = resolveThreadRuntime(chat.chatId, liveTerms, metaMap, boardChats);
+    runtimes[chat.chatId] = resolveThreadRuntime(chat.chatId, liveTerms, metaMap, boardChats, sharedModel);
   }
-  const activeRuntime = runtimes[ws.activeChatId] ?? resolveThreadRuntime(ws.activeChatId, liveTerms, metaMap, boardChats);
+  const activeRuntime = runtimes[ws.activeChatId] ?? resolveThreadRuntime(ws.activeChatId, liveTerms, metaMap, boardChats, sharedModel);
 
   return renderBotTabsBar(
     {

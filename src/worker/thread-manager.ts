@@ -50,7 +50,7 @@ export interface ThreadManagerOptions {
   readonly stateDir: string;
   readonly defaultModel: () => { readonly provider: string; readonly model: string };
   readonly secrets?: readonly string[];
-  readonly onSelectModel?: (selection: { readonly provider: Provider; readonly model: string }) => void;
+  readonly onSelectModel?: (selection: { readonly provider: Provider; readonly model: string }, chatId: string) => void;
   readonly publishNotice?: (chatId: string, message: string, meta?: { readonly provider: string; readonly model: string }) => void;
   readonly onOpenSession?: (info: { readonly chatId: string; readonly provider: Provider; readonly model: string; readonly reset: boolean }) => void;
   readonly onStopSession?: (chatId: string) => void;
@@ -107,23 +107,26 @@ export class ThreadManager {
     return this.serial(request.chat_id, () => this.open(request));
   }
 
+  private defaultSelection(): { provider: Provider; model: string } {
+    const { provider, model } = this.options.defaultModel();
+    const configured = providerSchema.safeParse(provider);
+    return configured.success ? { provider: configured.data, model } : { provider: "auto", model: "" };
+  }
+
   private async open(request: z.output<typeof ThreadOpenSchema>) {
     const chatId = request.chat_id;
     const previous = this.session(chatId);
     const bot = request.bot_id ?? previous?.bot_id ?? "main";
-    const defaults = this.options.defaultModel();
-    const configured = providerSchema.safeParse(defaults.provider);
-    const provider = request.provider ?? previous?.provider ?? (configured.success ? configured.data : "auto");
-    const model = request.model ?? (previous?.provider === provider ? previous.model : defaults.provider === provider ? defaults.model : "");
     const resume = request.resume && previous?.bot_id === bot;
     const starting: ThreadSession = {
-      chat_id: chatId, bot_id: bot, provider, model,
+      chat_id: chatId, bot_id: bot, ...this.defaultSelection(),
       native_session_id: (resume && previous.native_session_id) || randomUUID(),
       terminal_id: null, terminal_name: "bot-" + randomUUID().replaceAll("-", "").slice(0, 28),
       instance_id: null, host_id: null, core_session_id: null, status: "starting",
     };
 
     let current = previous ?? starting;
+    let reused = false;
     try {
       this.db.transaction(() => {
         this.store.ensureChat({ chat_id: chatId, scope_repo: request.scope_repo });
@@ -133,44 +136,55 @@ export class ThreadManager {
       const directory = this.prepareBot(bot);
       const oldTerminal = previous ? await this.findTerminal(previous) : null;
       if (resume && oldTerminal?.state === "live") {
-        const running = this.bind({ ...previous, provider, model }, oldTerminal);
-        const changed = previous.provider !== provider || previous.model !== model;
-        if (changed) this.options.onSelectModel?.({ provider, model });
-        this.save(running);
-        current = running;
-        if (changed) {
-          const notice = this.cleanNotice("已切换引擎为 " + provider + (model ? " · " + model : ""));
-          this.options.publishNotice?.(chatId, notice, { provider, model });
-          this.options.onOpenSession?.({ chatId, provider, model, reset: true });
+        current = this.bind(previous, oldTerminal);
+        reused = true;
+      } else {
+        if (oldTerminal?.state === "live") await this.kill(oldTerminal);
+        current = starting;
+        if (!request.resume) this.store.rotateFrozenMemoryEpoch?.(chatId);
+        const core = await this.hc.coreSession();
+        current = { ...current, ...this.defaultSelection(), host_id: core.hostId, core_session_id: core.coreSessionId };
+        this.save(current);
+        const terminal = await this.hc.runTerminal([
+          "--bg", "--outlive-parent", "--no-parent", "--no-notify", "--name", current.terminal_name!, "--cwd", directory,
+          "--label", botLabel + "=" + bot, "--label", chatLabel + "=" + chatId, "--", ...this.command(chatId, directory),
+        ]);
+        if (!sameCore(current, await this.hc.coreSession()) || !ownsTerminal(current, terminal)) {
+          throw new Error("Core returned a different Bot terminal");
         }
-        return this.openResult(running, true);
+        current = this.bind(current, terminal);
+        if (terminal.state !== "live") throw new Error("Bot terminal exited during startup");
       }
-      if (oldTerminal?.state === "live") await this.kill(oldTerminal);
-
-      current = starting;
-      if (!request.resume) this.store.rotateFrozenMemoryEpoch?.(chatId);
-      const core = await this.hc.coreSession();
-      current = { ...current, host_id: core.hostId, core_session_id: core.coreSessionId };
-      const argv = this.command(current, directory);
-      this.save(current);
-      const terminal = await this.hc.runTerminal([
-        "--bg", "--outlive-parent", "--no-parent", "--no-notify", "--name", current.terminal_name!, "--cwd", directory,
-        "--label", botLabel + "=" + bot, "--label", chatLabel + "=" + chatId, "--", ...argv,
-      ]);
-      if (!sameCore(current, await this.hc.coreSession()) || !ownsTerminal(current, terminal)) {
-        throw new Error("Core returned a different Bot terminal");
-      }
-      current = this.bind(current, terminal);
-      if (terminal.state !== "live") throw new Error("Bot terminal exited during startup");
-      this.save(current);
-      if (request.provider !== undefined || request.model !== undefined) this.options.onSelectModel?.({ provider, model });
-      this.options.onOpenSession?.({ chatId, provider, model, reset: !request.resume });
-      return this.openResult(current, false);
     } catch (error) {
       const message = this.errorMessage(error);
-      this.save({ ...current, status: "failed" }, message);
+      this.save({ ...current, ...this.defaultSelection(), status: "failed" }, message);
       throw new Error(message, { cause: error });
     }
+
+    // Core calls can yield while another terminal saves a new global selection.
+    const defaults = this.defaultSelection();
+    const saved = this.session(chatId);
+    const provider = request.provider ?? defaults.provider;
+    const model = request.model ?? (provider === defaults.provider ? defaults.model : "");
+    const selection = { provider, model };
+    const changed = saved?.provider !== provider || saved.model !== model;
+    const explicit = request.provider !== undefined || request.model !== undefined;
+    if (explicit) {
+      try {
+        this.options.onSelectModel?.(selection, chatId);
+      } catch (error) {
+        this.save({ ...current, ...this.defaultSelection() });
+        throw new Error(this.errorMessage(error), { cause: error });
+      }
+    }
+    const running = { ...current, ...selection };
+    this.save(running);
+    if ((reused && changed) || (explicit && (defaults.provider !== provider || defaults.model !== model))) {
+      const notice = this.cleanNotice("已切换引擎为 " + provider + (model ? " · " + model : ""));
+      this.options.publishNotice?.(chatId, notice, selection);
+    }
+    if (!reused || changed) this.options.onOpenSession?.({ chatId, provider, model, reset: !request.resume });
+    return this.openResult(running, reused);
   }
 
   stopThread(input: z.input<typeof ThreadStopSchema>) {
@@ -181,12 +195,13 @@ export class ThreadManager {
         try {
           const terminal = await this.findTerminal(row);
           if (terminal?.state === "live") await this.kill(terminal);
-          const bound = terminal ? this.bind(row, terminal) : row;
+          const current = this.session(chatId) ?? row;
+          const bound = terminal ? this.bind(current, terminal) : current;
           this.save({ ...bound, status: "stopped", terminal_id: null, terminal_name: null, instance_id: null });
           this.options.onStopSession?.(chatId);
         } catch (error) {
           const message = this.errorMessage(error);
-          this.save(row, message);
+          this.save(this.session(chatId) ?? row, message);
           throw new Error(message, { cause: error });
         }
       }
@@ -258,12 +273,11 @@ export class ThreadManager {
     return directory;
   }
 
-  private command(row: ThreadSession, directory: string): string[] {
+  private command(chatId: string, directory: string): string[] {
     const configDir = dirname(dirname(directory));
     return [
       "/usr/bin/env", "HERDR_BOT_CONFIG_DIR=" + configDir, "HERDR_BOT_STATE_DIR=" + this.options.stateDir,
-      process.execPath, "run", cliPath, "tui", "--chat=" + row.chat_id, "--provider=" + row.provider,
-      ...(row.model ? ["--model=" + modelName.parse(row.model)] : []),
+      process.execPath, "run", cliPath, "tui", "--chat=" + chatId,
     ];
   }
 

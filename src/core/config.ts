@@ -53,6 +53,7 @@ export interface ResolvedGatewayConfig {
   readonly apiKey: string;
   readonly authHeader: "x-api-key" | "bearer";
   readonly proxy?: string;
+  readonly proxySource?: "config" | "env";
   readonly model: string;
   readonly models: readonly string[];
   readonly maxToolSteps: number;
@@ -111,9 +112,30 @@ function normalizeProxyUrl(raw: string | undefined): string | undefined {
   }
 }
 
+export function extractProxySecrets(proxyUrl: string | undefined): readonly string[] {
+  if (!proxyUrl) return [];
+  let url: URL;
+  try { url = new URL(proxyUrl); } catch { return []; }
+  const { username, password } = url;
+  if (!username && !password) return [];
+
+  const decode = (value: string): string => {
+    try { return decodeURIComponent(value); } catch { return value; }
+  };
+  const user = decode(username);
+  const pass = decode(password);
+  const rawCredentials = username + ":" + password;
+  const credentials = user + ":" + pass;
+  return [...new Set([
+    username, user, password, pass, rawCredentials, credentials,
+    Buffer.from(rawCredentials).toString("base64"), Buffer.from(credentials).toString("base64"),
+  ].filter(Boolean))];
+}
+
 export function resolveGatewayConfig(config: GatewayConfig | undefined, env: NodeJS.ProcessEnv = process.env): ResolvedGatewayConfig | null {
   const envProxy = normalizeProxyUrl(env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy);
-  const configuredProxy = normalizeProxyUrl(config?.proxy);
+  // An invalid explicit proxy is reported when the gateway is used, so it cannot silently fall back.
+  const configuredProxy = config?.proxy.trim();
   const resolveSource = (rawUrl: string, format: ResolvedGatewayConfig["format"], apiKey: string,
     model: string, authHeader?: ResolvedGatewayConfig["authHeader"]): ResolvedGatewayConfig | null => {
     let url: URL;
@@ -125,11 +147,11 @@ export function resolveGatewayConfig(config: GatewayConfig | undefined, env: Nod
     const models = [...new Set((config?.models ?? []).map((name) => name.trim()).filter(Boolean))];
     const selected = model.trim();
     if (selected && !models.includes(selected)) models.unshift(selected);
-    const proxy = isLoopback ? undefined : (configuredProxy ?? envProxy);
+    const proxy = isLoopback ? undefined : (configuredProxy || envProxy);
     return {
       format, baseUrl: rawUrl.replace(/\/+$/u, ""), apiKey, model, models,
       authHeader: authHeader ?? (format === "openai" ? "bearer" : "x-api-key"),
-      ...(proxy ? { proxy } : {}),
+      ...(proxy ? { proxy, proxySource: configuredProxy ? "config" : "env" } : {}),
       maxToolSteps: config?.max_tool_steps ?? 8,
     };
   };
@@ -162,8 +184,10 @@ export function resolveGatewayConfig(config: GatewayConfig | undefined, env: Nod
 }
 
 export function collectRuntimeSecrets(config: BotConfig, env: NodeJS.ProcessEnv = process.env): readonly string[] {
-  const gatewayKey = resolveGatewayConfig(config.bot.gateway, env)?.apiKey;
-  return [...new Set([...config.bot.dlp.secrets, ...(gatewayKey ? [gatewayKey] : [])])];
+  const gateway = resolveGatewayConfig(config.bot.gateway, env);
+  return [...new Set([
+    ...config.bot.dlp.secrets, ...(gateway?.apiKey ? [gateway.apiKey] : []), ...extractProxySecrets(gateway?.proxy),
+  ])];
 }
 
 export function writeModelSelection(botDir: string, selection: ModelSelection): void {

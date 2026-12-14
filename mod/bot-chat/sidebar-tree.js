@@ -3,7 +3,8 @@ import { h_flex, v_flex } from "gpui-base";
 import { keys, layout, run, terminals, window } from "herdr";
 import { connectionDotColor, formatPaletteShortcut, formatRelativeTime, threadDotColor } from "./cards.js";
 import {
-  findLayoutNode, indexBoardChats, isLiveTerminal, readThreadMetaMap, resolveThreadRuntime,
+  findLayoutNode, indexBoardChats, isLiveTerminal, readSharedModelConfig,
+  readThreadMetaMap, resolveThreadRuntime,
 } from "./workspace-state.js";
 import { isInspectorOpen, openWorkerTerminal, toggleInspector } from "./bot-tabs.js";
 
@@ -28,6 +29,7 @@ export function renderSidebarView(view, ws, botMode, t, handlers) {
       boardData: view.boardData,
       boardChats: indexBoardChats(view.boardData),
       threadMeta: readThreadMetaMap(),
+      sharedModel: readSharedModelConfig(),
       expandedBots: view.expandedBots,
       activeChatId: ws.activeChatId,
       workMode: botMode ? "bot" : "space",
@@ -163,7 +165,7 @@ function renderBotBranch(bot, state, t, handlers) {
   const homeChatId = String(bot.home_chat?.chat_id || "default");
   const inBotMode = state.workMode === "bot";
   const isHomeActive = inBotMode && state.activeChatId === homeChatId;
-  const homeRt = resolveThreadRuntime(homeChatId, state.terminals, state.threadMeta, state.boardChats);
+  const homeRt = resolveThreadRuntime(homeChatId, state.terminals, state.threadMeta, state.boardChats, state.sharedModel);
   const homeDot = homeRt.isLive || homeRt.status === "starting" || homeRt.status === "failed"
     ? threadDotColor(homeRt.status, homeRt.isLive, t)
     : connectionDotColor(state.connectionState, t);
@@ -260,7 +262,7 @@ function renderBotBranch(bot, state, t, handlers) {
               const rel = formatRelativeTime(th.updated_at);
               const label = th.scope_repo ? `#${th.scope_repo} · ${th.title}` : th.title;
               const isActive = inBotMode && state.activeChatId === th.chat_id;
-              const rt = resolveThreadRuntime(th.chat_id, state.terminals, state.threadMeta, state.boardChats);
+              const rt = resolveThreadRuntime(th.chat_id, state.terminals, state.threadMeta, state.boardChats, state.sharedModel);
               const showDot = rt.isLive || rt.status === "starting" || rt.status === "failed" || th.last_turn_status === "running";
               const dotCol = showDot ? threadDotColor(rt.status === "stopped" ? "working" : rt.status, rt.isLive, t) : t.dim;
               return h_flex()

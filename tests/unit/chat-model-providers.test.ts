@@ -5,11 +5,11 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   AgyStreamJsonModelProvider, BrainEngine, ClaudeStreamJsonModelProvider, CodexExecJsonModelProvider,
-  ProviderRegistry,
+  createProviderRegistry, DeterministicStreamModelProvider, ProviderRegistry,
 } from "../../src/chat/brain.ts";
 import { InboundHub } from "../../src/chat/channel.ts";
 import { InMemoryChatStore, type ModelProvider, type ModelStreamChunk, type ModelStreamRequest } from "../../src/chat/contracts.ts";
-import { modelConfigSchema } from "../../src/core/config.ts";
+import { loadConfig, modelConfigSchema, writeModelSelection } from "../../src/core/config.ts";
 
 const request: ModelStreamRequest = {
   chatId: "test", turnId: "turn", model: "chosen-model", frozenPrefix: "Fixed instructions", prefixHash: "hash",
@@ -128,6 +128,29 @@ it("falls back to Claude assistant thinking blocks when the CLI emits no thinkin
   expect(await collect(new ClaudeStreamJsonModelProvider({ binary }))).toEqual([
     { kind: "meta", provider: "claude", model: "claude-actual" },
     { kind: "thinking_delta", text: "检查完成" }, { kind: "delta", text: "结果" },
+  ]);
+});
+
+it("deduplicates Claude partial thinking per assistant message and emits later snapshots", async () => {
+  const binary = mockCli(String.raw`
+    const tool = { type: "tool_use", id: "read", name: "Read" };
+    emit({ type: "stream_event", event: { type: "message_start", message: { id: "first" } } });
+    emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "先检查" } } });
+    emit({ type: "assistant", message: { id: "first", content: [{ type: "thinking", thinking: "先检查" }, tool] } });
+    emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "read" }] } });
+    emit({ type: "assistant", message: { id: "second", content: [{ type: "thinking", thinking: "已检查" }] } });
+    emit({ type: "assistant", message: { id: "third", content: [
+      { type: "thinking", thinking: "整理" }, { type: "text", text: "结果" },
+    ] } });
+    emit({ type: "result", result: "结果" });
+  `);
+  expect(await collect(new ClaudeStreamJsonModelProvider({ binary }))).toEqual([
+    { kind: "thinking_delta", text: "先检查" },
+    { kind: "tool_event", payload: { id: "read", tool: "Read", state: "running" } },
+    { kind: "tool_event", payload: { id: "read", tool: "Read", state: "done" } },
+    { kind: "thinking_delta", text: "已检查" },
+    { kind: "thinking_delta", text: "整理" },
+    { kind: "delta", text: "结果" },
   ]);
 });
 
@@ -373,7 +396,7 @@ it("publishes actual provider metadata and records first-reply timing once acros
   expect(phases.map(({ phase, provider }) => [phase, provider])).toEqual([
     ["recalling", "auto"], ["starting", "auto"], ["starting", "gateway"],
     ["thinking", "gateway"], ["tool", "gateway"], ["thinking", "gateway"], ["streaming", "gateway"],
-    ["tool", "gateway"], ["streaming", "gateway"],
+    ["tool", "gateway"], ["thinking", "gateway"], ["streaming", "gateway"],
   ]);
   const firstTool = transcript.findIndex(({ kind }) => kind === "tool_event");
   expect(transcript.slice(firstTool - 2, firstTool).map(({ kind }) => kind)).toEqual(["thinking_delta", "turn_status"]);
@@ -390,6 +413,43 @@ it("lists Antigravity models and keeps automatic model selection as the default"
   expect(catalog.providers.find(({ id }) => id === "agy")?.models).toEqual([
     "gemini-4-neon-high", "claude-sonnet-5-5-medium", "claude-opus-5-5-high",
   ]);
+});
+
+it("reloads valid on-disk model selections and keeps the last selection through invalid edits", () => {
+  const env = { HERDR_BOT_CONFIG_DIR: join(root, "config"), HERDR_BOT_STATE_DIR: join(root, "state") };
+  const config = loadConfig(env);
+  const registry = createProviderRegistry(config, { env });
+  const toml = join(config.botDir, "bot.toml");
+  expect(registry.catalog().active).toEqual({ provider: "auto", model: "" });
+
+  const saved = { provider: "codex", model: "saved" } as const;
+  writeModelSelection(config.botDir, saved);
+  expect(registry.select(saved)).toEqual(saved);
+  writeFileSync(toml, '[model]\nprovider = "unsupported"\n');
+  expect(registry.catalog().active).toEqual(saved);
+  writeFileSync(toml, '[model]\nprovider = "');
+  expect(registry.catalog().active).toEqual(saved);
+  writeFileSync(toml, '[model]\nprovider = "codex"\nmodel = "saved"\n\n[gateway]\nmodel = "another"\n');
+  const localChoice = { provider: "claude", model: "local" } as const;
+  registry.select(localChoice);
+  writeFileSync(toml, readFileSync(toml, "utf8").replace("another", "new-gateway-model"));
+  expect(registry.catalog().active).toEqual(localChoice);
+
+  const external = { provider: "agy", model: "external" } as const;
+  writeModelSelection(config.botDir, external);
+  const { provider, model } = registry.forTurn({});
+  expect({ provider, model }).toEqual(external);
+  expect(registry.catalog().active).toEqual(external);
+});
+
+it("ignores external model selection edits with an environment override or injected provider", () => {
+  const env = { HERDR_BOT_CONFIG_DIR: join(root, "config"), HERDR_BOT_STATE_DIR: join(root, "state") };
+  const config = loadConfig(env);
+  const overridden = createProviderRegistry(config, { env: { ...env, HERDR_BOT_MODEL: "codex" } });
+  const injected = createProviderRegistry(config, { env, modelProvider: new DeterministicStreamModelProvider() });
+  writeModelSelection(config.botDir, { provider: "gateway", model: "external" });
+  expect(overridden.catalog().active).toEqual({ provider: "codex", model: "" });
+  expect(injected.catalog().active).toEqual({ provider: "deterministic", model: "" });
 });
 
 it("finishes Agy within 500ms and reaps it when a success result precedes stdout closure", async () => {

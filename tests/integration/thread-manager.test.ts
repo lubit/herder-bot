@@ -29,6 +29,7 @@ function threadFixture(root: string, options?: Partial<ThreadManagerOptions>) {
   const kills: string[] = [];
   const sent: { target: string; message: string }[] = [];
   let loseRunResponse = false;
+  let launchGate: Promise<void> | undefined;
   const hc = new HcClient(async (_, args) => {
     const json = (body: unknown) => ({ exitCode: 0, stdout: JSON.stringify(body), stderr: "" });
     switch (args[0]) {
@@ -40,6 +41,7 @@ function threadFixture(root: string, options?: Partial<ThreadManagerOptions>) {
           state: "live", created_ms: 1000 + launches.length, labels: labelArgs(args),
         };
         terminals.set(terminal.address, terminal);
+        if (launchGate) await launchGate;
         if (loseRunResponse) {
           loseRunResponse = false;
           return { exitCode: 1, stdout: "", stderr: "lost reply" };
@@ -69,6 +71,7 @@ function threadFixture(root: string, options?: Partial<ThreadManagerOptions>) {
     ...options,
   });
   return { config, db, store, threads, terminals, launches, kills, sent,
+    waitForLaunch(gate: Promise<void>) { launchGate = gate; },
     loseNextRunResponse() { loseRunResponse = true; } };
 }
 
@@ -86,8 +89,9 @@ async function withThreads(run: (fixture: ReturnType<typeof threadFixture> & { r
 }
 
 test("serializes opens, switches models in a live TUI, and rotates memory when starting fresh", async () => {
-  const selections: Parameters<NonNullable<ThreadManagerOptions["onSelectModel"]>>[0][] = [];
+  const selections: Parameters<NonNullable<ThreadManagerOptions["onSelectModel"]>>[] = [];
   const notices: [string, string][] = [];
+  const sessions: Parameters<NonNullable<ThreadManagerOptions["onOpenSession"]>>[0][] = [];
   await withThreads(async ({ config, db, store, threads, launches, kills }) => {
     const [first, same, other] = await Promise.all([
       threads.openThread({ chat_id: "qa:release", bot_id: "qa", title: "Release notes", scope_repo: "fixture" }),
@@ -109,7 +113,7 @@ test("serializes opens, switches models in a live TUI, and rotates memory when s
     expect(launch.slice(launch.indexOf("--") + 1)).toEqual([
       "/usr/bin/env", "HERDR_BOT_CONFIG_DIR=" + config.configDir, "HERDR_BOT_STATE_DIR=" + config.stateDir,
       process.execPath, "run", join(import.meta.dir, "../../bin/hc-bot.ts"), "tui",
-      "--chat=qa:release", "--provider=claude", "--model=sonnet",
+      "--chat=qa:release",
     ]);
     for (const file of ["CLAUDE.md", "AGENTS.md", "projects.md", ".mcp.json"]) {
       expect(statSync(join(botDir, file)).mode & 0o777).toBe(0o600);
@@ -129,13 +133,14 @@ test("serializes opens, switches models in a live TUI, and rotates memory when s
     expect(resumed.reused).toBe(false);
     expect(resumed.provider).toBe(first.provider);
     expect(resumed.model).toBe(first.model);
-    expect(launches.at(-1)!.slice(-3)).toEqual(["--chat=qa:release", "--provider=claude", "--model=sonnet"]);
+    expect(launches.at(-1)!.slice(-2)).toEqual(["tui", "--chat=qa:release"]);
 
     const switched = await threads.openThread({ chat_id: first.chat_id, provider: "gateway", model: "opus" });
     expect(switched).toEqual({ ...resumed, provider: "gateway", model: "opus", reused: true });
     expect(launches).toHaveLength(3);
-    expect(selections).toEqual([{ provider: "gateway", model: "opus" }]);
+    expect(selections).toEqual([[{ provider: "gateway", model: "opus" }, first.chat_id]]);
     expect(notices).toEqual([[first.chat_id, "已切换引擎为 gateway · opus"]]);
+    expect(sessions.at(-1)).toEqual({ chatId: first.chat_id, provider: "gateway", model: "opus", reset: false });
     expect(db.query("SELECT provider, model, terminal_id FROM bot_thread_sessions WHERE chat_id = ?").get(first.chat_id))
       .toEqual({ provider: "gateway", model: "opus", terminal_id: switched.terminal_id });
 
@@ -144,11 +149,84 @@ test("serializes opens, switches models in a live TUI, and rotates memory when s
     expect(fresh.reused).toBe(false);
     expect(fresh.terminal_id).not.toBe(switched.terminal_id);
     expect(fresh.session_id).not.toBe(first.session_id);
-    expect(launches.at(-1)!.slice(-3)).toEqual(["--chat=qa:release", "--provider=claude-carbon", "--model=sonnet"]);
+    expect(launches.at(-1)!.slice(-2)).toEqual(["tui", "--chat=qa:release"]);
     expect(store.getChat(first.chat_id)!.frozen_memory_epoch).toBe(epoch + 1);
     expect(kills).toEqual([first.terminal_name!, switched.terminal_name!]);
-    expect(selections).toEqual([{ provider: "gateway", model: "opus" }, { provider: "claude-carbon", model: "sonnet" }]);
-  }, { onSelectModel: (selection) => selections.push(selection), publishNotice: (chat, notice) => notices.push([chat, notice]) });
+    expect(selections).toEqual([[{ provider: "gateway", model: "opus" }, first.chat_id],
+      [{ provider: "claude-carbon", model: "sonnet" }, first.chat_id]]);
+    expect(sessions.at(-1)).toEqual({ chatId: first.chat_id, provider: "claude-carbon", model: "sonnet", reset: true });
+  }, {
+    onSelectModel: (...args) => selections.push(args),
+    publishNotice: (chat, notice) => notices.push([chat, notice]),
+    onOpenSession: (session) => sessions.push(session),
+  });
+});
+
+test("restores the global model in a live or stopped session without persisting stale thread values", async () => {
+  let active = { provider: "codex", model: "initial" };
+  const selections: unknown[] = [];
+  const notices: unknown[] = [];
+  await withThreads(async ({ db, threads, launches }) => {
+    const first = await threads.openThread({ chat_id: "default" });
+    active = { provider: "gateway", model: "saved" };
+    const reused = await threads.openThread({ chat_id: "default" });
+    expect(reused).toEqual({ ...first, ...active, reused: true });
+    expect(notices).toEqual([["default", "已切换引擎为 gateway · saved", active]]);
+    await threads.openThread({ chat_id: "default" });
+    expect(notices).toHaveLength(1);
+
+    await threads.stopThread({ chat_id: "default" });
+    active = { provider: "agy", model: "" };
+    const resumed = await threads.openThread({ chat_id: "default" });
+    const { provider, model, session_id, reused: reusedTerminal } = resumed;
+    expect({ provider, model, session_id, reused: reusedTerminal }).toEqual({ ...active, session_id: first.session_id, reused: false });
+    expect(db.query("SELECT provider, model FROM bot_thread_sessions").get()).toEqual(active);
+    expect(launches.at(-1)!.slice(-2)).toEqual(["tui", "--chat=default"]);
+    expect(selections).toEqual([]);
+  }, { defaultModel: () => active, onSelectModel: (selection) => selections.push(selection), publishNotice: (...args) => notices.push(args) });
+});
+
+test("takes the latest saved model when an ordinary open overlaps a Core launch", async () => {
+  let active = { provider: "claude", model: "previous" };
+  await withThreads(async ({ db, threads, launches, waitForLaunch }) => {
+    const gate = Promise.withResolvers<void>();
+    waitForLaunch(gate.promise);
+    const pending = threads.openThread({ chat_id: "default" });
+    try {
+      const deadline = Date.now() + 1_000;
+      while (launches.length === 0 && Date.now() < deadline) await Bun.sleep(5);
+      expect(launches).toHaveLength(1);
+      active = { provider: "gateway", model: "concurrent" };
+    } finally { gate.resolve(); }
+    const { provider, model } = await pending;
+    expect({ provider, model }).toEqual(active);
+    expect(db.query("SELECT provider, model FROM bot_thread_sessions").get()).toEqual(active);
+  }, { defaultModel: () => active });
+});
+
+test("persists model-only changes and keeps the terminal binding when persistence fails", async () => {
+  const selections: Parameters<NonNullable<ThreadManagerOptions["onSelectModel"]>>[] = [];
+  let active = { provider: "claude", model: "initial" };
+  await withThreads(async ({ db, threads, launches }) => {
+    const first = await threads.openThread({ chat_id: "default" });
+    const switched = await threads.openThread({ chat_id: "default", model: "updated" });
+    expect(switched).toEqual({ ...first, model: "updated", reused: true });
+    expect(selections).toEqual([[{ provider: "claude", model: "updated" }, "default"]]);
+
+    await expect(threads.openThread({ chat_id: "default", provider: "gateway", model: "invalid" })).rejects.toThrow("write failed");
+    expect(db.query("SELECT provider, model, terminal_id, status FROM bot_thread_sessions").get()).toEqual({
+      provider: "claude", model: "updated", terminal_id: first.terminal_id, status: "running",
+    });
+    expect(await threads.openThread({ chat_id: "default" })).toEqual(switched);
+    expect(launches).toHaveLength(1);
+  }, {
+    defaultModel: () => active,
+    onSelectModel: (selection, chatId) => {
+      if (selection.model === "invalid") throw new Error("write failed");
+      selections.push([selection, chatId]);
+      active = selection;
+    },
+  });
 });
 
 test("checks terminal identity before sending or stopping, even when Core reuses an address", async () => {

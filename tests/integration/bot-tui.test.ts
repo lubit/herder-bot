@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough, Readable, Writable } from "node:stream";
@@ -8,7 +8,7 @@ import { BrainEngine } from "../../src/chat/brain.ts";
 import { HerdrLocalChannelAdapter, InboundHub } from "../../src/chat/channel.ts";
 import { SqliteChatStore, type ModelProvider } from "../../src/chat/contracts.ts";
 import { ChatServer } from "../../src/chat/server.ts";
-import { createMarkdownStreamer } from "../../src/chat/tui-format.ts";
+import { createMarkdownStreamer, createSpinner, createStyler, formatTurnFooter } from "../../src/chat/tui-format.ts";
 import { formatOsc7501, runBotTui, type TuiOptions } from "../../src/chat/tui.ts";
 import { loadConfig, type BotConfig } from "../../src/core/config.ts";
 import { openDatabase, saveEpisode } from "../../src/core/db.ts";
@@ -296,32 +296,45 @@ describe("Stage 6 native Bot REPL", () => {
     if (!predicate()) throw new Error("Timed out waiting for condition");
   }
 
-  it("streams WS thinking, tool_event, spinner, coalesced Markdown, and footer in TTY mode while staying clean in non-TTY", async () => {
+  it("hides thinking by default with a thinking spinner, toggles via /thinking on|off, and stays clean in non-TTY", async () => {
     const provider: ModelProvider = {
       id: "gateway",
       async *stream() {
         yield { kind: "meta", provider: "gateway", model: "demo-model" };
         await Bun.sleep(20);
         yield { kind: "thinking_delta", text: "checking files" };
+        await Bun.sleep(30);
         yield { kind: "tool_event", payload: { id: "t1", tool: "read_file", summary: "README.md", state: "running" } };
         yield { kind: "tool_event", payload: { id: "t1", tool: "read_file", summary: "README.md", state: "done" } };
+        await Bun.sleep(20);
         yield { kind: "delta", text: "## Title\nUse `bun test`\n```ts\nconst x = 1;\n```\n" };
       },
     };
     await withLiveServer(provider, async () => {
-      // TTY mode: Braille spinner cleared before reply, ANSI Markdown runs, footer present.
+      // TTY mode: hidden thinking by default (with thinking spinner), /thinking on reveals it.
       let rawTty = "";
       const input = new PassThrough();
       const output = new Writable({ write(data, _, done) { rawTty += data.toString(); done(); } });
       const done = runBotTui({ env, cwd: root, repoSlug: "repo", input, output, terminal: true, provider: "gateway" });
       await waitFor(() => rawTty.includes("bot> "));
       input.write("hello\n");
-      await waitFor(() => stripVTControlCharacters(rawTty).includes("demo-model"));
-      input.write("/thinking off\n");
-      await waitFor(() => stripVTControlCharacters(rawTty).includes("Thinking: off"));
+      await waitFor(() => stripVTControlCharacters(rawTty).includes("[gateway · demo-model"));
+      const firstPlain = stripVTControlCharacters(rawTty);
+      expect(firstPlain).not.toContain("thinking>");
+      expect(firstPlain).not.toContain("checking files");
+      expect(firstPlain).toContain("正在思考");
+
+      input.write("/thinking on\n");
+      await waitFor(() => stripVTControlCharacters(rawTty).includes("Thinking: on"));
       const beforeSecond = rawTty.length;
       input.write("second\n");
       await waitFor(() => stripVTControlCharacters(rawTty.slice(beforeSecond)).includes("const x = 1;"));
+      const secondPlain = stripVTControlCharacters(rawTty.slice(beforeSecond));
+      expect(secondPlain).toContain("thinking>");
+      expect(secondPlain).toContain("checking files");
+
+      input.write("/thinking off\n");
+      await waitFor(() => stripVTControlCharacters(rawTty).includes("Thinking: off"));
       input.write("/exit\n");
       const res = await done;
       expect(res.usedDaemon).toBe(true);
@@ -332,22 +345,136 @@ describe("Stage 6 native Bot REPL", () => {
       expect(rawTty).toContain("\r\x1b[2K");
       expect(rawTty).toContain("\x1b[1;36m## Title\x1b[0m");
       const plain = stripVTControlCharacters(rawTty);
-      expect(plain).toContain("thinking>");
-      expect(plain).toContain("checking files");
       expect(plain).toContain("▸ read_file README.md");
       expect(plain).toContain("✓ read_file · README.md");
       expect(plain).toContain("[gateway · demo-model");
-      expect(stripVTControlCharacters(rawTty.slice(beforeSecond))).not.toContain("checking files");
 
-      // Non-TTY mode: no carriage return spinner garbage and no SGR escape sequences.
+      // Non-TTY mode: no carriage return spinner garbage, no SGR escape sequences, thinking hidden by default.
       const nonTty = terminal(["plain run", "/exit"], { provider: "gateway" });
       await nonTty.done;
       const withoutOsc = nonTty.text().replace(/\x1b\]7501;[^\x07]*\x07/gu, "");
       expect(withoutOsc).not.toContain("\r");
       expect(withoutOsc).not.toContain("\x1b[");
+      expect(withoutOsc).not.toContain("checking files");
       expect(withoutOsc).toContain("## Title");
       expect(withoutOsc).toContain("▸ read_file README.md");
     });
+  });
+
+  it("preserves partial reply before interleaved thinking, tracks concurrent tools, truncates narrow spinners, and formats thinking footer", async () => {
+    const provider: ModelProvider = {
+      id: "gateway",
+      async *stream() {
+        yield { kind: "meta", provider: "gateway", model: "kimi-k3.1-pro" };
+        yield { kind: "delta", text: "先看下文件" };
+        await Bun.sleep(20);
+        yield { kind: "thinking_delta", text: "隐藏的第二段思考" };
+        await Bun.sleep(30);
+        yield { kind: "tool_event", payload: { id: "t1", tool: "read_file", summary: "a.ts", state: "running" } };
+        yield { kind: "tool_event", payload: { id: "t2", tool: "grep_files", summary: "b.ts", state: "running" } };
+        await Bun.sleep(20);
+        yield { kind: "tool_event", payload: { id: "t1", tool: "read_file", summary: "a.ts", state: "done" } };
+        await Bun.sleep(20);
+        yield { kind: "tool_event", payload: { id: "t2", tool: "grep_files", summary: "b.ts", state: "done" } };
+        await Bun.sleep(30);
+        yield { kind: "delta", text: "最终结论" };
+      },
+    };
+    await withLiveServer(provider, async () => {
+      let raw = "";
+      const input = new PassThrough();
+      const output = new Writable({ write(data, _, done) { raw += data.toString(); done(); } });
+      const done = runBotTui({ env, cwd: root, repoSlug: "repo", input, output, terminal: true, provider: "gateway" });
+      await waitFor(() => raw.includes("bot> "));
+      input.write("check\n");
+      await waitFor(() => stripVTControlCharacters(raw).includes("最终结论"));
+      input.write("/exit\n");
+      await done;
+
+      // Partial reply must be ended with a newline before the spinner clears the next line.
+      expect(raw).toContain("先看下文件\n");
+      const plain = stripVTControlCharacters(raw);
+      expect(plain).not.toContain("隐藏的第二段思考");
+      expect(plain).toContain("grep_files (+1)");
+      const afterSecondToolDone = plain.slice(plain.indexOf("✓ grep_files"));
+      expect(afterSecondToolDone).toContain("正在思考");
+      expect(afterSecondToolDone).toContain("最终结论");
+    });
+
+    // Narrow TTY spinner truncation & footer thinking_ms formatting.
+    let narrowOut = "";
+    const narrowStream = Object.assign(
+      new Writable({ write(data, _, done) { narrowOut += data.toString(); done(); } }),
+      { columns: 24 },
+    );
+    const sp = createSpinner(narrowStream, { enabled: true, color: false, intervalMs: 500 });
+    sp.start("正在思考 · gateway/very-long-model-name-for-narrow-pane…");
+    sp.stop();
+    const firstFrame = narrowOut.split("\r\x1b[2K").find((part) => part.length > 0) ?? "";
+    expect(firstFrame).toContain("…");
+    expect(firstFrame.length).toBeLessThanOrEqual(24);
+
+    const styler = createStyler(false);
+    expect(formatTurnFooter({ provider: "gateway", model: "kimi-k3.1-pro", thinking_ms: 1500, duration_ms: 3200 }, styler))
+      .toBe("[gateway · kimi-k3.1-pro · 思考 1.5s · 3.2s]");
+    expect(formatTurnFooter({ provider: "gateway", model: "kimi-k3.1-pro", thinking_ms: 200, duration_ms: 800 }, styler))
+      .toBe("[gateway · kimi-k3.1-pro · 0.8s]");
+  });
+
+  it("follows daemon saved model across turns without restart and writes offline /model to main config.botDir", async () => {
+    const seenModels: string[] = [];
+    const provider: ModelProvider = {
+      id: "deterministic",
+      async *stream(req) {
+        seenModels.push(req.model ?? "");
+        yield { kind: "delta", text: "used:" + (req.model ?? "") };
+      },
+    };
+    await withLiveServer(provider, async ({ brain }) => {
+      brain.providers.select({ provider: "deterministic", model: "saved-v1" });
+      let raw = "";
+      const input = new PassThrough();
+      const output = new Writable({ write(data, _, done) { raw += data.toString(); done(); } });
+      const done = runBotTui({ env, cwd: root, repoSlug: "repo", input, output, terminal: true });
+      await waitFor(() => raw.includes("bot> "));
+      expect(stripVTControlCharacters(raw)).toContain("deterministic · saved-v1");
+      input.write("first\n");
+      await waitFor(() => stripVTControlCharacters(raw).includes("used:saved-v1"));
+
+      // Switch daemon active model externally without restarting the live TUI.
+      brain.providers.select({ provider: "deterministic", model: "saved-v2" });
+      input.write("second\n");
+      await waitFor(() => stripVTControlCharacters(raw).includes("used:saved-v2"));
+      input.write("/exit\n");
+      await done;
+      expect(seenModels).toEqual(["saved-v1", "saved-v2"]);
+    });
+
+    // Offline /model from a non-main bot thread persists to main config.botDir/bot.toml.
+    const qaDir = join(config.configDir, "bots", "qa");
+    mkdirSync(qaDir, { recursive: true });
+    writeFileSync(join(qaDir, "SOUL.md"), "# QA Bot\n");
+    const offline = terminal(["/model agy gemini-4-neon-high", "/exit"], { chatId: "qa:home" });
+    await offline.done;
+    const mainToml = readFileSync(join(config.botDir, "bot.toml"), "utf8");
+    expect(mainToml).toContain('provider = "agy"');
+    expect(mainToml).toContain('model = "gemini-4-neon-high"');
+
+    // Online /model sends source_chat_id to /v1/models/select to avoid echoing back to the sender.
+    endpoint();
+    const selectBodies: unknown[] = [];
+    const fetchImpl = (async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/health") return Response.json({ ok: true, pid: process.pid, generation: 1 });
+      if (url.pathname === "/v1/models/select") {
+        selectBodies.push(JSON.parse(String(init?.body)));
+        return Response.json({ ok: true, active: { provider: "gateway", model: "kimi-k3.1-pro" } });
+      }
+      return Response.json({ ok: false }, { status: 404 });
+    }) as typeof fetch;
+    const online = terminal(["/model gateway kimi-k3.1-pro", "/exit"], { chatId: "chat-abc", fetchImpl });
+    await online.done;
+    expect(selectBodies).toEqual([{ provider: "gateway", model: "kimi-k3.1-pro", source_chat_id: "chat-abc" }]);
   });
 
   it("delivers idle system_notice (syncing provider/model) and worker_card over WS, and handles /model and /dispatch", async () => {

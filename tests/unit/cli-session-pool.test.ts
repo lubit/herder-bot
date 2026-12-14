@@ -2,10 +2,10 @@ import { afterEach, beforeEach, expect, it } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BrainEngine, ProviderRegistry } from "../../src/chat/brain.ts";
+import { BrainEngine, ProviderRegistry, type ProviderRegistryOptions } from "../../src/chat/brain.ts";
 import { InboundHub } from "../../src/chat/channel.ts";
 import { InMemoryChatStore } from "../../src/chat/contracts.ts";
-import { modelConfigSchema } from "../../src/core/config.ts";
+import { gatewayConfigSchema, modelConfigSchema, resolveGatewayConfig } from "../../src/core/config.ts";
 
 let root: string;
 const registries: ProviderRegistry[] = [];
@@ -69,11 +69,14 @@ async function waitExited(pid: number, timeoutMs = 1500): Promise<void> {
   throw new Error("Process still alive: " + pid);
 }
 
-function makeRegistry(provider: "claude" | "codex" | "agy", binary: string, extra?: { sessionIdleMs?: number; maxSessions?: number }) {
+function makeRegistry(provider: "claude" | "codex" | "agy", binary: string, extra?: Pick<
+  ProviderRegistryOptions, "sessionIdleMs" | "maxSessions" | "gateway" | "fetchImpl"
+>) {
   const registry = new ProviderRegistry(modelConfigSchema.parse({ provider }), {
     persistent: true,
-    sessionIdleMs: extra?.sessionIdleMs ?? 60_000,
-    maxSessions: extra?.maxSessions ?? 8,
+    sessionIdleMs: 60_000,
+    maxSessions: 8,
+    ...extra,
     detectExecutable: (cmd) => (cmd === provider ? binary : undefined),
   });
   registries.push(registry);
@@ -131,6 +134,45 @@ it("reuses a single warm Claude stream-json process across turns without resendi
   registry.closeChat("c1");
   await waitExited(pid4);
 });
+
+for (const earlierTurns of [0, 18]) {
+  it("rebuilds the CLI history after a gateway turn with " + earlierTurns + " earlier turns", async () => {
+    const { binary, logPath } = makeMockBinary("claude", `
+      for await (const msg of readLines()) {
+        log({ event: "turn", text: msg.message.content[0].text });
+        emit({ type: "result", result: "cli:" + process.pid });
+      }
+    `);
+    const gateway = resolveGatewayConfig(gatewayConfigSchema.parse({
+      base_url: "http://127.0.0.1:8080", format: "openai", model: "fixture",
+    }), {});
+    const { registry, store, brain } = makeRegistry("claude", binary, {
+      gateway, fetchImpl: async () => Response.json({ choices: [{ message: { content: "gateway answer" } }] }),
+    });
+    store.ensureChat({ chat_id: "history" });
+    for (let i = 0; i < earlierTurns; i++) {
+      const { turn } = store.submitTurn({ chat_id: "history", client_msg_id: "earlier-" + i, user_text: "earlier prompt " + i });
+      store.updateTurnStatus(turn.turn_id, "succeeded", { reply_md: "earlier reply " + i });
+    }
+
+    const run = (text: string) => brain.runTurn({ chat_id: "history", client_msg_id: text, text });
+    const first = await run("first CLI question");
+    expect(first.status).toBe("succeeded");
+    registry.select({ provider: "gateway", model: "fixture" });
+    expect((await run("gateway question")).reply_md).toBe("gateway answer");
+    registry.select({ provider: "claude", model: "" });
+    const next = await run("next CLI question");
+    expect(next.status).toBe("succeeded");
+    expect(next.reply_md).not.toBe(first.reply_md);
+
+    const turns = readLog(logPath).filter(({ event }) => event === "turn");
+    expect(turns).toHaveLength(2);
+    expect(String(turns[1]?.text)).toContain("first CLI question");
+    expect(String(turns[1]?.text)).toContain("gateway question");
+    expect(String(turns[1]?.text)).toContain("gateway answer");
+    await waitExited(Number(turns[0]?.pid));
+  });
+}
 
 it("transparently respawns once with full history if an idle warm process crashes before the next turn", async () => {
   const marker = join(root, "crashed-once");

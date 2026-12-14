@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import type { Database } from "bun:sqlite";
 import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -89,13 +90,14 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
     memoryRecall?: MemoryRecallProvider;
     modelProvider?: ModelProvider;
     store?: ChatStore;
+    db?: Database;
     timeoutMs?: number;
     chunkDelayMs?: number;
     dynamicFiles?: { soul: string; memory: string; user: string };
   }) {
     const tempDir = mkdtempSync(join(tmpdir(), "herdr-bot-ws-test-"));
     const endpointPath = join(tempDir, "endpoint.json");
-    const store = options?.store ?? new InMemoryChatStore();
+    const store = options?.store ?? (options?.db ? new SqliteChatStore(options.db) : new InMemoryChatStore());
     const hub = new InboundHub();
     const localAdapter = new HerdrLocalChannelAdapter();
     hub.register(localAdapter);
@@ -127,7 +129,7 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
     const brain = new BrainEngine({
       store, hub, providerRegistry, promptFiles, memoryRecall: options?.memoryRecall ?? recallProvider,
     });
-    const server = new ChatServer({ store, hub, localAdapter, brain, endpointPath, generation: 1 });
+    const server = new ChatServer({ store, hub, localAdapter, brain, db: options?.db, botDir: tempDir, endpointPath, generation: 1 });
 
     cleanups.push(async () => {
       await server.stop();
@@ -321,6 +323,109 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
     client2.close();
   });
 
+  it("returns to thinking after streamed text and waits for all running tools before resuming thinking", async () => {
+    const waiting = Promise.withResolvers<void>();
+    const { server, brain } = createHarness({ modelProvider: {
+      id: "deterministic",
+      async *stream() {
+        yield { kind: "delta", text: "先检查。" };
+        yield { kind: "thinking_delta", text: "准备" };
+        yield { kind: "tool_event", payload: { tool: "Read", state: "running" } };
+        yield { kind: "tool_event", payload: { tool: "Read", state: "running" } };
+        yield { kind: "tool_event", payload: { id: "grep", tool: "Grep", state: "running" } };
+        yield { kind: "tool_event", payload: { id: "grep", tool: "Grep", state: "error" } };
+        yield { kind: "tool_event", payload: { tool: "Read", state: "done" } };
+        yield { kind: "tool_event", payload: { tool: "Read", state: "done" } };
+        await waiting.promise;
+        yield { kind: "delta", text: "已完成。" };
+        yield { kind: "thinking_delta", text: "收尾" };
+      },
+    } });
+    const { port, token } = await server.start();
+    const client = await connectWs("ws://127.0.0.1:" + port + "/v1/ws");
+    cleanups.push(() => client.close());
+    const chatId = "interleaved";
+    client.sendJson({ type: "auth", token, chat_id: chatId });
+    await client.waitFor((frame) => frame.type === "auth_ok");
+    const queued = brain.enqueueTurn({ chat_id: chatId, client_msg_id: "first", text: "Check tools" });
+    const phase = (m: Record<string, unknown>) => (m.payload as Record<string, unknown> | undefined)?.phase;
+    try {
+      const interleaved = await client.waitFor((m) => m.kind === "turn_status" && phase(m) === "thinking");
+      await client.waitFor((m) => m.kind === "turn_status" && phase(m) === "thinking" && Number(m.seq) > Number(interleaved.seq));
+      const events = client.messages.filter((m) => m.type === "event");
+      expect(events.map((m) => m.kind === "turn_status" ? phase(m) : m.kind)).toEqual([
+        "user_msg", "recalling", "starting", "streaming", "delta", "thinking", "thinking_delta", "tool",
+        "tool_event", "tool_event", "tool_event", "tool_event", "tool_event", "tool_event", "thinking",
+      ]);
+      const completion = events.at(-2)?.payload as Record<string, unknown>;
+      expect(completion).toEqual({ tool: "Read", state: "done" });
+      waiting.resolve();
+      const done = await client.waitFor((m) => m.kind === "turn_done");
+      const donePayload = done.payload as Record<string, unknown>;
+      expect(donePayload.reply_md).toBe("先检查。已完成。");
+      expect(donePayload.thinking_md).toBe("准备收尾");
+      expect(client.messages.slice(-5).map((m) => m.kind === "turn_status" ? phase(m) : m.kind))
+        .toEqual(["streaming", "delta", "thinking", "thinking_delta", "turn_done"]);
+      const timings = client.messages.filter((m) => m.kind === "turn_status")
+        .flatMap((m) => (m.payload as Record<string, unknown>).thinking_ms ?? []);
+      expect(timings).toEqual([donePayload.thinking_ms]);
+    } finally {
+      waiting.resolve();
+      await queued.done;
+    }
+  });
+
+  it("syncs the saved model on subscribe and broadcasts its selection once per chat except the source", async () => {
+    const db = openDatabase(":memory:");
+    cleanups.push(() => db.close());
+    const { server, store, tempDir } = createHarness({ db });
+    const { port, token } = await server.start();
+    const wsUrl = "ws://127.0.0.1:" + port + "/v1/ws";
+    for (const chatId of ["source", "both", "running-only"]) {
+      store.ensureChat({ chat_id: chatId });
+      db.run("INSERT INTO bot_thread_sessions (chat_id, provider, model, native_session_id, status, created_at, updated_at)"
+        + " VALUES (?, 'claude', '', ?, 'running', 1, 1)", chatId, chatId);
+    }
+    const ids = ["source", "both", "both", "ws-only"];
+    const clients = await Promise.all(ids.map(() => connectWs(wsUrl)));
+    const [source, primary, duplicate, wsOnly] = clients;
+    for (const [index, client] of clients.entries()) {
+      cleanups.push(() => client.close());
+      client.sendJson({ type: "auth", token, chat_id: ids[index] });
+    }
+    await Promise.all(clients.map((client) => client.waitFor((m) => m.type === "auth_ok")));
+    const active = { provider: "gateway", model: "saved" };
+    const saved = await fetch("http://127.0.0.1:" + port + "/v1/models/select", {
+      method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      body: JSON.stringify({ ...active, source_chat_id: "source" }),
+    });
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toEqual({ ok: true, active });
+    const [first, second, other] = await Promise.all([primary!, duplicate!, wsOnly!].map((client) =>
+      client.waitFor((m) => m.kind === "system_notice")));
+    const payload = { text: "已切换引擎为 gateway · saved", ...active };
+    expect(first?.payload).toEqual(payload);
+    expect(second).toEqual(first!);
+    expect(other?.payload).toEqual(payload);
+    expect(source!.messages.filter((m) => m.kind === "system_notice")).toEqual([]);
+    for (const chatId of ["both", "running-only", "ws-only"]) {
+      expect(store.listEventsAfter(chatId, 0).map((event) => event.payload)).toEqual([payload]);
+    }
+    expect(store.listEventsAfter("source", 0)).toEqual([]);
+    expect(Bun.TOML.parse(readFileSync(join(tempDir, "bot.toml"), "utf8"))).toEqual({ model: active });
+
+    const reconnected = await connectWs(wsUrl);
+    cleanups.push(() => reconnected.close());
+    reconnected.sendJson({ type: "auth", token, chat_id: "source" });
+    expect(await reconnected.waitFor((m) => m.type === "auth_ok")).toEqual({
+      type: "auth_ok", chat_id: "source", after_seq: 0, active_model: active,
+    });
+    reconnected.sendJson({ type: "subscribe", chat_id: "both", after_seq: first?.seq });
+    expect(await reconnected.waitFor((m) => m.type === "subscribed")).toEqual({
+      type: "subscribed", chat_id: "both", after_seq: first?.seq, active_model: active,
+    });
+  });
+
   it("switches chat on the same WebSocket and paginates >1000 missed events without gaps", async () => {
     const { server, store, brain } = createHarness();
     const info = await server.start();
@@ -346,7 +451,9 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
     client.sendJson({ type: "auth", token: info.token, chat_id: "previous-chat" });
     await client.waitFor((m) => m.type === "auth_ok");
     client.sendJson({ type: "subscribe", chat_id: chatId, after_seq: afterSeq });
-    expect(await client.waitFor((m) => m.type === "subscribed")).toEqual({ type: "subscribed", chat_id: chatId, after_seq: afterSeq });
+    expect(await client.waitFor((m) => m.type === "subscribed")).toEqual({
+      type: "subscribed", chat_id: chatId, after_seq: afterSeq, active_model: { provider: "deterministic", model: "" },
+    });
     await client.waitFor((m) => m.type === "event" && m.turn_id === "t-big" && m.kind === "turn_done");
 
     const events = client.messages.filter((m) => m.type === "event");

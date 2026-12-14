@@ -1,30 +1,22 @@
 import { home, layout, readTextFile, run, setShared, shared } from "herdr";
+import {
+  DEFAULT_MODEL_PROVIDERS, collectSpaceProjects as collectProjects,
+  findLayoutNode, formatProviderModel, normalizeModelConfig, pickDefaultModelForProvider,
+} from "./cards.js";
 
+export {
+  DEFAULT_MODEL_PROVIDERS, findLayoutNode, formatProviderModel,
+  normalizeModelConfig, pickDefaultModelForProvider,
+};
+export const collectSpaceProjects = (spaceList, paneList) => collectProjects(spaceList, paneList, home());
 export const WORKSPACE_KEY = "bot.workspace";
 export const ACTIVE_CHAT_KEY = "bot.active_chat";
 export const CONNECTION_STATE_KEY = "bot.connection_state";
 export const THREAD_META_KEY = "bot.thread_meta";
+export const MODEL_CONFIG_KEY = "bot.model_config";
+export const PROVIDER_MODELS_KEY = "bot.provider_models";
 export const DEFAULT_CHAT = { chatId: "default", title: "Home Chat", botId: "main" };
 export const BOT_STACK_NODES = new Set(["bot-term", "bot-launcher", "bot-main"]);
-
-export const DEFAULT_MODEL_PROVIDERS = [
-  { id: "auto", label: "Auto (网关优先)", installed: true, models: [] },
-  { id: "gateway", label: "Gateway API", installed: false, models: [] },
-  { id: "claude", label: "Claude Code", installed: true, models: ["sonnet", "opus", "haiku"] },
-  { id: "claude-carbon", label: "Claude Carbon", installed: false, models: ["sonnet", "opus", "haiku"] },
-  { id: "codex", label: "Codex", installed: true, models: ["gpt-5.4", "o3"] },
-  { id: "agy", label: "Antigravity", installed: true, models: ["gemini-4-neon-high", "claude-sonnet-5-5-medium", "claude-opus-5-5-high"] },
-];
-
-export function findLayoutNode(node, id) {
-  if (!node) return null;
-  if (node.id === id) return node;
-  for (const child of node.children ?? []) {
-    const hit = findLayoutNode(child, id);
-    if (hit) return hit;
-  }
-  return null;
-}
 
 function normalizeChatEntry(entry) {
   if (!entry || typeof entry !== "object") return null;
@@ -217,13 +209,24 @@ export function findLiveBotTerminal(chatId, liveTerminals, metaEntry, boardEntry
   return list.find((t) => isLiveTerminal(t) && t.address === knownAddr) ?? null;
 }
 
-export function resolveThreadRuntime(chatId, liveTerminals, metaMap, boardChatsMap) {
+export function resolveThreadRuntime(chatId, liveTerminals, metaMap, boardChatsMap, sharedModelState) {
   const meta = metaMap?.[chatId] ?? null;
   const board = boardChatsMap instanceof Map ? (boardChatsMap.get(chatId) ?? null) : null;
   const stopHold = Boolean(meta?.stopped && !meta?.starting && Date.now() - (meta.updatedAt || 0) < 5000);
   const liveTerm = stopHold ? null : findLiveBotTerminal(chatId, liveTerminals, meta, board);
-  const provider = meta?.provider || board?.provider || null;
-  const model = meta?.model ?? (board?.model || null);
+  const sharedModel = sharedModelState ?? readSharedModelConfig();
+  let provider = null;
+  let model = null;
+  if (sharedModel.loaded && sharedModel.config?.active?.provider) {
+    provider = sharedModel.config.active.provider;
+    model = sharedModel.config.active.model || "";
+  } else if (typeof board?.provider === "string" && board.provider.trim()) {
+    provider = board.provider.trim();
+    model = typeof board.model === "string" ? board.model.trim() : "";
+  } else if (typeof meta?.provider === "string" && meta.provider.trim()) {
+    provider = meta.provider.trim();
+    model = typeof meta.model === "string" ? meta.model.trim() : "";
+  }
   const graceActive = Boolean(!stopHold && meta?.terminalId && meta?.mountedAt && Date.now() - meta.mountedAt < 4000 && !meta?.stopped);
   const terminalId = liveTerm?.address || (graceActive ? meta.terminalId : null);
   const rawStatus = typeof liveTerm?.status === "string" ? liveTerm.status : (typeof liveTerm?.status?.state === "string" ? liveTerm.status.state : "");
@@ -263,58 +266,78 @@ export function syncWorkspaceTitlesFromBoard(boardData) {
   if (changed) writeWorkspaceState({ ...cur, openChats });
 }
 
-export function collectSpaceProjects(spaceList, paneList) {
-  const homeDir = home();
-  const ps = Array.isArray(paneList) ? paneList : [];
-  const seen = new Set();
-  const projects = [];
-  for (const sp of Array.isArray(spaceList) ? spaceList : []) {
-    if (!sp || sp.machine) continue;
-    const tabIds = new Set((sp.tabs ?? []).map((t) => t.id));
-    const livePane = ps.find((p) => tabIds.has(p.tab) && p.cwd);
-    const folder = String(livePane?.cwd || sp.folder || "").trim();
-    if (!folder || folder === homeDir || seen.has(folder)) continue;
-    seen.add(folder);
-    const branch = String(livePane?.branch || sp.branch || "").trim();
-    projects.push({
-      name: String(sp.name || folder.split("/").pop() || sp.id),
-      path: folder,
-      ...(branch ? { branch } : {}),
-      ...(sp.id ? { space_id: String(sp.id) } : {}),
-    });
+export function readProviderModelsMap() {
+  const raw = shared(PROVIDER_MODELS_KEY);
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+}
+
+export function rememberProviderModel(provider, model) {
+  const p = typeof provider === "string" ? provider.trim() : "";
+  const m = typeof model === "string" ? model.trim() : "";
+  if (!p || !m) return;
+  const cur = readProviderModelsMap();
+  if (cur[p] === m) return;
+  setShared(PROVIDER_MODELS_KEY, { ...cur, [p]: m });
+}
+
+export function clearThreadMetaModelCache() {
+  const cur = readThreadMetaMap();
+  let changed = false;
+  const next = {};
+  for (const [id, entry] of Object.entries(cur)) {
+    if (entry && typeof entry === "object" && ("provider" in entry || "model" in entry)) {
+      const { provider: _p, model: _m, ...rest } = entry;
+      next[id] = rest;
+      changed = true;
+    } else {
+      next[id] = entry;
+    }
   }
-  return projects;
+  if (changed) setShared(THREAD_META_KEY, next);
 }
 
-export function normalizeModelConfig(raw) {
-  const active = {
-    provider: typeof raw?.active?.provider === "string" && raw.active.provider ? raw.active.provider : "auto",
-    model: typeof raw?.active?.model === "string" ? raw.active.model : "",
-  };
-  const providers = Array.isArray(raw?.providers) && raw.providers.length > 0
-    ? raw.providers
-        .filter((p) => p?.id !== "deterministic")
-        .map((p) => ({
-          id: String(p.id ?? "auto"),
-          label: String(p.label ?? p.id ?? "Auto (网关优先)"),
-          installed: p.installed !== false,
-          models: Array.isArray(p.models) ? p.models.map(String) : [],
-        }))
-    : DEFAULT_MODEL_PROVIDERS;
-  return { active, providers: providers.length > 0 ? providers : DEFAULT_MODEL_PROVIDERS };
+export function readSharedModelConfig() {
+  const raw = shared(MODEL_CONFIG_KEY);
+  const loaded = Boolean(raw && typeof raw === "object" && raw.loaded === true);
+  const selectSeq = typeof raw?.selectSeq === "number" && Number.isFinite(raw.selectSeq) ? raw.selectSeq : 0;
+  return { loaded, selectSeq, config: normalizeModelConfig(raw) };
 }
 
-export function formatProviderModel(provider, model, providers) {
-  const mLabel = model && String(model).trim() ? String(model).trim() : "";
-  if (provider === "auto") return "Auto";
-  if (provider === "gateway") return mLabel ? `Gateway · ${mLabel}` : "Gateway";
-  if (provider === "claude-carbon") return mLabel ? `Carbon · ${mLabel}` : "Carbon · auto";
-  const list = Array.isArray(providers) && providers.length > 0 ? providers : DEFAULT_MODEL_PROVIDERS;
-  const info = list.find((p) => p.id === provider);
-  const rawLabel = info?.label ?? (provider || "auto");
-  const pLabel = provider === "claude" ? "Claude" : rawLabel;
-  if (mLabel) return `${pLabel} · ${mLabel}`;
-  return (info?.models?.length ?? 0) > 0 ? `${pLabel} · auto` : pLabel;
+export function readModelSelectSeq() {
+  return readSharedModelConfig().selectSeq;
+}
+
+export function beginModelSelectMutation() {
+  const cur = readSharedModelConfig();
+  const nextSeq = cur.selectSeq + 1;
+  setShared(MODEL_CONFIG_KEY, { ...cur.config, loaded: cur.loaded, selectSeq: nextSeq, updatedAt: Date.now() });
+  return nextSeq;
+}
+
+export function writeSharedModelConfig(raw, opts = {}) {
+  const cur = readSharedModelConfig();
+  const norm = normalizeModelConfig(raw);
+  const hasIncomingProviders = Array.isArray(raw?.providers) && raw.providers.length > 0;
+  const providers = hasIncomingProviders ? norm.providers : cur.config.providers;
+  if (opts.source === "select") {
+    const seq = typeof opts.selectSeq === "number" ? opts.selectSeq : cur.selectSeq;
+    if (seq < cur.selectSeq) return cur;
+    const next = { active: norm.active, providers, loaded: true, selectSeq: seq, updatedAt: Date.now() };
+    setShared(MODEL_CONFIG_KEY, next);
+    rememberProviderModel(norm.active.provider, norm.active.model);
+    clearThreadMetaModelCache();
+    return { loaded: true, selectSeq: seq, config: { active: next.active, providers: next.providers } };
+  }
+  const expectedSeq = typeof opts.expectedSeq === "number" ? opts.expectedSeq : cur.selectSeq;
+  const staleFetch = cur.selectSeq > expectedSeq;
+  const active = staleFetch ? cur.config.active : norm.active;
+  const activeChanged = !staleFetch && cur.loaded
+    && (cur.config.active.provider !== active.provider || cur.config.active.model !== active.model);
+  const next = { active, providers, loaded: true, selectSeq: cur.selectSeq, updatedAt: Date.now() };
+  setShared(MODEL_CONFIG_KEY, next);
+  if (!staleFetch) rememberProviderModel(active.provider, active.model);
+  if (activeChanged) clearThreadMetaModelCache();
+  return { loaded: true, selectSeq: cur.selectSeq, config: { active: next.active, providers: next.providers } };
 }
 
 export async function loadBotEndpoint() {

@@ -46,10 +46,57 @@ export function createStyler(color: boolean): Styler {
 }
 
 export interface Spinner {
-  start(label: string): void;
+  start(label: string, options?: { readonly resetTimer?: boolean }): void;
   update(label: string): void;
   stop(): void;
   isActive(): boolean;
+}
+
+function charDisplayWidth(codePoint: number): number {
+  if (
+    codePoint === 0
+    || (codePoint >= 0x0300 && codePoint <= 0x036f)
+    || (codePoint >= 0xfe00 && codePoint <= 0xfe0f)
+    || (codePoint >= 0x200b && codePoint <= 0x200f)
+  ) {
+    return 0;
+  }
+  if (
+    (codePoint >= 0x1100 && codePoint <= 0x115f)
+    || codePoint === 0x2329 || codePoint === 0x232a
+    || (codePoint >= 0x2e80 && codePoint <= 0x303e)
+    || (codePoint >= 0x3041 && codePoint <= 0x33ff)
+    || (codePoint >= 0x3400 && codePoint <= 0x4dbf)
+    || (codePoint >= 0x4e00 && codePoint <= 0xa4cf)
+    || (codePoint >= 0xac00 && codePoint <= 0xd7af)
+    || (codePoint >= 0xf900 && codePoint <= 0xfaff)
+    || (codePoint >= 0xfe10 && codePoint <= 0xfe6f)
+    || (codePoint >= 0xff00 && codePoint <= 0xff60)
+    || (codePoint >= 0xffe0 && codePoint <= 0xffe6)
+    || (codePoint >= 0x1f300 && codePoint <= 0x1faff)
+    || (codePoint >= 0x20000 && codePoint <= 0x3ffff)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+export function truncateDisplayWidth(text: string, maxCols: number): string {
+  if (maxCols <= 0) return "";
+  let total = 0;
+  for (const ch of text) total += charDisplayWidth(ch.codePointAt(0) ?? 0);
+  if (total <= maxCols) return text;
+  if (maxCols === 1) return "…";
+  const budget = maxCols - 1;
+  let width = 0;
+  let out = "";
+  for (const ch of text) {
+    const w = charDisplayWidth(ch.codePointAt(0) ?? 0);
+    if (width + w > budget) break;
+    out += ch;
+    width += w;
+  }
+  return `${out}…`;
 }
 
 export function createSpinner(
@@ -75,20 +122,30 @@ export function createSpinner(
   const render = () => {
     const frame = BRAILLE_FRAMES[frameIndex % BRAILLE_FRAMES.length]!;
     frameIndex += 1;
-    const elapsedSec = Math.max(0, (Date.now() - startedAt) / 1000);
-    const elapsed = elapsedSec >= 0.2 ? styler.dim(` ${elapsedSec.toFixed(1)}s`) : "";
-    const line = `${styler.cyan(frame)} ${styler.dim(terminalText(currentLabel))}${elapsed}`;
+    const elapsedSec = startedAt > 0 ? Math.max(0, (Date.now() - startedAt) / 1000) : 0;
+    const elapsedPlain = elapsedSec >= 0.2 ? ` ${elapsedSec.toFixed(1)}s` : "";
+    const elapsed = elapsedPlain ? styler.dim(elapsedPlain) : "";
+    let cleanLabel = terminalText(currentLabel);
+    const cols = (output as { readonly columns?: unknown }).columns;
+    if (typeof cols === "number" && Number.isFinite(cols) && cols > 10) {
+      // Reserve 2 cols for frame + space, elapsed width, and 1 col right guard against terminal wrap.
+      const maxLabelCols = Math.max(4, Math.floor(cols) - 3 - elapsedPlain.length);
+      cleanLabel = truncateDisplayWidth(cleanLabel, maxLabelCols);
+    }
+    const line = `${styler.cyan(frame)} ${styler.dim(cleanLabel)}${elapsed}`;
     output.write(`\r\x1b[2K${line}`);
   };
 
   return {
-    start(label: string) {
+    start(label: string, startOptions?: { readonly resetTimer?: boolean }) {
       currentLabel = label;
+      if (startedAt === 0 || startOptions?.resetTimer === true) {
+        startedAt = Date.now();
+      }
       if (timer !== null) {
         render();
         return;
       }
-      startedAt = Date.now();
       frameIndex = 0;
       render();
       timer = setInterval(render, intervalMs);
@@ -127,13 +184,13 @@ export function formatPhaseLabel(
   const memSuffix = recalledCount > 0 ? ` (记忆 ${recalledCount})` : "";
 
   if (phase === "recalling") return `检索记忆中…${memSuffix}`;
-  if (phase === "starting") return `连接 ${engine}…${memSuffix}`;
-  if (phase === "thinking") return `思考中 · ${engine}…${memSuffix}`;
+  if (phase === "starting") return `正在连接 ${engine}…${memSuffix}`;
+  if (phase === "thinking") return `正在思考 · ${engine}…${memSuffix}`;
   if (phase === "tool") {
     const toolLabel = activeTool ? `工具 ${terminalText(activeTool).trim()}` : "调用工具";
     return `${toolLabel} · ${engine}…${memSuffix}`;
   }
-  return `生成回复 · ${engine}…${memSuffix}`;
+  return `正在生成回复 · ${engine}…${memSuffix}`;
 }
 
 export interface MarkdownStreamer {
@@ -404,6 +461,9 @@ export function formatTurnFooter(payload: Readonly<Record<string, unknown>>, sty
   const model = asCleanText(payload.model);
   if (provider) parts.push(provider);
   if (model) parts.push(model);
+  if (typeof payload.thinking_ms === "number" && Number.isFinite(payload.thinking_ms) && payload.thinking_ms >= 500) {
+    parts.push(`思考 ${(payload.thinking_ms / 1000).toFixed(1)}s`);
+  }
   if (typeof payload.duration_ms === "number" && Number.isFinite(payload.duration_ms) && payload.duration_ms >= 0) {
     parts.push(`${(payload.duration_ms / 1000).toFixed(1)}s`);
   }

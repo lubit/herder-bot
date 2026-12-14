@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createProviderRegistry, GatewayStreamModelProvider, ProviderRegistry } from "../../src/chat/brain.ts";
 import type { ModelProvider, ModelStreamChunk, ModelStreamRequest } from "../../src/chat/contracts.ts";
-import { collectRuntimeSecrets, gatewayConfigSchema, loadConfig, resolveGatewayConfig, type ResolvedGatewayConfig } from "../../src/core/config.ts";
+import {
+  collectRuntimeSecrets, extractProxySecrets, gatewayConfigSchema, loadConfig, resolveGatewayConfig, type ResolvedGatewayConfig,
+} from "../../src/core/config.ts";
 import { openDatabase } from "../../src/core/db.ts";
 import { MemoryMcpService } from "../../src/memory/mcp-server.ts";
 import { ControlPlane } from "../../src/worker/control-plane.ts";
@@ -66,6 +68,10 @@ function anthropicTool(id: string, name: string, input: object = {}) {
 
 function openAiMessage(message: object): Response {
   return Response.json({ model: "openai-runtime", choices: [{ message }] });
+}
+
+function openAiDelta(delta: object, model?: string) {
+  return { model, choices: [{ delta }] };
 }
 
 function openAiTool(id: string, name: string, args: object = {}) {
@@ -143,15 +149,14 @@ test("streams Anthropic thinking and text, replays tool results, and accepts a J
 test("streams OpenAI reasoning and text, assembles tool calls by index, and stops at DONE", async () => {
   await withFixture(async (root) => {
     writeFileSync(join(root, "projects.md"), "Project catalog\n");
-    const delta = (delta: object, model?: string) => ({ model, choices: [{ delta }] });
     const { fetchImpl, requests } = mockFetch(sse(
-      delta({ reasoning_content: "检查项目" }, "openai-runtime"),
-      delta({ tool_calls: [{ index: 1, id: "list", function: { name: "list_", arguments: '{"path":' } }] }, "ignored-model"),
-      delta({ tool_calls: [{ index: 0, id: "projects", function: { name: "list_projects", arguments: "{}" } }] }),
-      delta({ tool_calls: [{ index: 1, function: { name: "dir", arguments: '"."}' } }] }),
+      openAiDelta({ reasoning_content: "检查项目" }, "openai-runtime"),
+      openAiDelta({ tool_calls: [{ index: 1, id: "list", function: { name: "list_", arguments: '{"path":' } }] }, "ignored-model"),
+      openAiDelta({ tool_calls: [{ index: 0, id: "projects", function: { name: "list_projects", arguments: "{}" } }] }),
+      openAiDelta({ tool_calls: [{ index: 1, function: { name: "dir", arguments: '"."}' } }] }),
       "[DONE]",
-      delta({ content: "ignored" }),
-    ), sse(delta({ reasoning: "找到结果" }), delta({ content: "已" }), delta({ content: "完成" }), "[DONE]"));
+      openAiDelta({ content: "ignored" }),
+    ), sse(openAiDelta({ reasoning: "找到结果" }), openAiDelta({ content: "已" }), openAiDelta({ content: "完成" }), "[DONE]"));
     const chunks = await collect(new GatewayStreamModelProvider({ config: openai, fetchImpl, toolContext: { botDir: root } }));
     expect(chunks).toEqual([
       { kind: "meta", provider: "gateway", model: "openai-runtime" },
@@ -179,6 +184,70 @@ test("streams OpenAI reasoning and text, assembles tool calls by index, and stop
       { role: "tool", tool_call_id: "list", content: "file\tprojects.md" },
     ]);
   });
+});
+
+test("streams split OpenAI think tags and replays only reply text after a tool call", async () => {
+  const tool = openAiTool("projects", "list_projects");
+  const { fetchImpl, requests } = mockFetch(sse(
+    ...["<th", "ink>先分析", "项目</thi", "nk>先查项目\n<", "think>检查索引</th"].map((content) => openAiDelta({ content })),
+    openAiDelta({ tool_calls: [tool] }), "[DONE]",
+  ), openAiMessage({ content: "<think>工具已返回</think>完成" }));
+
+  const chunks = await collect(new GatewayStreamModelProvider({ config: openai, fetchImpl }));
+  expect(chunks).toEqual([
+    { kind: "thinking_delta", text: "先分析" },
+    { kind: "thinking_delta", text: "项目" },
+    { kind: "delta", text: "先查项目\n" },
+    { kind: "thinking_delta", text: "检查索引" },
+    { kind: "thinking_delta", text: "</th" },
+    { kind: "tool_event", payload: { id: "projects", tool: "list_projects", summary: "{}", state: "running" } },
+    { kind: "tool_event", payload: { id: "projects", tool: "list_projects", summary: "{}", state: "done" } },
+    { kind: "meta", provider: "gateway", model: "openai-runtime" },
+    { kind: "thinking_delta", text: "工具已返回" },
+    { kind: "delta", text: "完成" },
+  ]);
+  expect(requests[1]!.body.messages.at(-2)).toEqual({ role: "assistant", content: "先查项目\n", tool_calls: [tool] });
+});
+
+test("preserves OpenAI think tag literals inside fragmented Markdown fences and inline code", async () => {
+  const literal = [
+    "举例说 <think>内联文本</think>",
+    "````html",
+    "<think>代码块</think>",
+    "```",
+    "<think>短围栏未闭合</think>",
+    "````",
+    "  ~~~html",
+    "<think>波浪线围栏</think>",
+    "~~~",
+    "跨行 ``",
+    "<think>行内代码</think> ``",
+    "",
+  ].join("\r\n");
+  const source = literal + "<think>单独的推理</think>答复\n<thi";
+  const { fetchImpl } = mockFetch(sse(...Array.from(source, (content) => openAiDelta({ content })), "[DONE]"));
+  const chunks = await collect(new GatewayStreamModelProvider({ config: openai, fetchImpl }));
+  const text = (kind: "delta" | "thinking_delta") => chunks.flatMap((chunk) => chunk.kind === kind ? [chunk.text] : []).join("");
+  expect(text("delta")).toBe(literal + "答复\n<thi");
+  expect(text("thinking_delta")).toBe("单独的推理");
+});
+
+test("uses a single OpenAI reasoning encoding per round when a gateway sends both", async () => {
+  const nativeFirst = mockFetch(sse(
+    openAiDelta({ reasoning_content: "原生", reasoning: "别名", content: "<th" }),
+    openAiDelta({ reasoning: "推理", content: "ink>重复" }),
+    openAiDelta({ content: "</think>正文" }), "[DONE]",
+  ));
+  const tagFirst = mockFetch(sse(
+    openAiDelta({ content: "<think>标签" }),
+    openAiDelta({ reasoning_content: "重复", content: "推理</think>正文" }), "[DONE]",
+  ));
+  for (const [fixture, first] of [[nativeFirst, "原生"], [tagFirst, "标签"]] as const) {
+    const chunks = await collect(new GatewayStreamModelProvider({ config: openai, fetchImpl: fixture.fetchImpl }));
+    expect(chunks).toEqual([
+      { kind: "thinking_delta", text: first }, { kind: "thinking_delta", text: "推理" }, { kind: "delta", text: "正文" },
+    ]);
+  }
 });
 
 test("accepts OpenAI JSON tool calls and requests the final reply without tools at the step limit", async () => {
@@ -307,11 +376,15 @@ test("resolves the configured gateway first and uses the specified credential pr
   });
 });
 
-test("validates protocols and permits keyless gateway URLs only on loopback", () => {
+test("validates gateway protocols and omits proxy settings for keyless loopback URLs", () => {
+  const env = { HTTPS_PROXY: "http://env-proxy.example:8080" };
   for (const host of ["127.0.0.1", "localhost", "[::1]"]) {
     const url = "http://" + host + ":1234";
     expect(resolveGatewayConfig(undefined, { HERDR_BOT_GATEWAY_URL: url + "/" })?.baseUrl).toBe(url);
-    expect(resolveGatewayConfig(gatewayConfigSchema.parse({ base_url: url }), {})?.apiKey).toBe("");
+    const local = resolveGatewayConfig(gatewayConfigSchema.parse({ base_url: url, proxy: "http://config-proxy.example:8080" }), env);
+    expect(local?.apiKey).toBe("");
+    expect(Object.hasOwn(local!, "proxy")).toBe(false);
+    expect(Object.hasOwn(local!, "proxySource")).toBe(false);
   }
   expect(resolveGatewayConfig(undefined, { HERDR_BOT_GATEWAY_URL: "https://localhost.example", HERDR_BOT_GATEWAY_API_KEY: " " })).toBeNull();
   expect(resolveGatewayConfig(undefined, { HERDR_BOT_GATEWAY_URL: "file:///sample", HERDR_BOT_GATEWAY_API_KEY: "key" })).toBeNull();
@@ -334,17 +407,21 @@ test("uses Anthropic credentials before OpenAI and requires the corresponding ke
   });
 });
 
-test("wires auto to the configured gateway and collects its credential for runtime redaction", async () => {
+test("wires auto to the configured gateway and collects its credentials for runtime redaction", async () => {
   await withFixture(async (root) => {
     const seeded = fixtureConfig(root);
     expect(seeded.bot.model.provider).toBe("auto");
     writeFileSync(join(seeded.botDir, "bot.toml"), [
       '[model]', 'provider = "claude"', '[dlp]', 'secrets = ["fixture-secret", "fixture-secret"]',
       '[gateway]', 'base_url = "https://gateway.example"', 'api_key_env = "GATEWAY_FIXTURE_KEY"', 'model = "gateway-model"',
+      'proxy = "http://fixture-proxy-user:fixture-proxy-pass@proxy.example:8080"',
     ].join("\n"));
     const config = fixtureConfig(root);
     const env = { HERDR_BOT_MODEL: "auto", GATEWAY_FIXTURE_KEY: " fixture-gateway-key " };
-    expect(collectRuntimeSecrets(config, env)).toEqual(["fixture-secret", "fixture-gateway-key"]);
+    expect(collectRuntimeSecrets(config, env)).toEqual([
+      "fixture-secret", "fixture-gateway-key", "fixture-proxy-user", "fixture-proxy-pass", "fixture-proxy-user:fixture-proxy-pass",
+      Buffer.from("fixture-proxy-user:fixture-proxy-pass").toString("base64"),
+    ]);
     const { fetchImpl, requests } = mockFetch(anthropicMessage({ type: "text", text: "网关答复" }));
     const registry = createProviderRegistry(config, { env, fetchImpl });
     const { adapter, model } = registry.forTurn({});
@@ -385,21 +462,19 @@ test("falls back to the first available CLI and reports when neither a gateway n
   });
 });
 
-test("resolves optional gateway proxy for remote hosts only and supports ANTHROPIC_DEFAULT_FABLE_MODEL_NAME", async () => {
-  const remote = resolveGatewayConfig(gatewayConfigSchema.parse({
+test("distinguishes explicit and inherited gateway proxies and supports ANTHROPIC_DEFAULT_FABLE_MODEL_NAME", () => {
+  const config = gatewayConfigSchema.parse({
     base_url: "https://aigc.example/v1/anthropic",
     api_key: "tok",
     auth_header: "bearer",
-    proxy: "http://127.0.0.1:7897",
+    proxy: " http://127.0.0.1:7897 ",
     model: "kimi-k3.1-pro",
-  }), {});
+  });
+  const env = { HTTPS_PROXY: "http://env-proxy.example:8080" };
+  const remote = resolveGatewayConfig(config, env);
   expect(remote?.proxy).toBe("http://127.0.0.1:7897");
-
-  const local = resolveGatewayConfig(gatewayConfigSchema.parse({
-    base_url: "http://127.0.0.1:8080",
-    proxy: "http://127.0.0.1:7897",
-  }), {});
-  expect(local?.proxy).toBeUndefined();
+  expect(remote?.proxySource).toBe("config");
+  expect(resolveGatewayConfig({ ...config, proxy: "  " }, env)?.proxySource).toBe("env");
 
   const fromEnv = resolveGatewayConfig(undefined, {
     ANTHROPIC_BASE_URL: "https://aigc.example/v1/anthropic",
@@ -413,24 +488,85 @@ test("resolves optional gateway proxy for remote hosts only and supports ANTHROP
     apiKey: "tok",
     authHeader: "bearer",
     proxy: "http://127.0.0.1:7897",
+    proxySource: "env",
     model: "kimi-k3.1-pro",
     models: ["kimi-k3.1-pro"],
     maxToolSteps: 8,
   });
+});
 
-  const seen: { proxy?: string; url: string; auth: string | null } = { url: "", auth: null };
-  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit & { proxy?: string }) => {
-    seen.url = String(input);
-    seen.proxy = init?.proxy;
-    seen.auth = new Headers(init?.headers).get("authorization");
-    return anthropicMessage({ type: "text", text: "ok" });
-  }) as typeof fetch;
-  const provider = new GatewayStreamModelProvider({ config: remote!, fetchImpl });
-  expect(await collect(provider, { ...request, model: "" })).toEqual([
+test("passes an explicitly configured proxy and the original request options to injected fetch", async () => {
+  const config: ResolvedGatewayConfig = { ...anthropic, proxy: "http://127.0.0.1:7897", proxySource: "config" };
+  const { fetchImpl, requests } = mockFetch(anthropicMessage({ type: "text", text: "ok" }));
+  const signal = new AbortController().signal;
+  const provider = new GatewayStreamModelProvider({ config, fetchImpl });
+  expect(await collect(provider, request, signal)).toEqual([
     { kind: "meta", provider: "gateway", model: "anthropic-runtime" },
     { kind: "delta", text: "ok" },
   ]);
-  expect(seen.url).toBe("https://aigc.example/v1/anthropic/v1/messages");
-  expect(seen.proxy).toBe("http://127.0.0.1:7897");
-  expect(seen.auth).toBe("Bearer tok");
+  expect(requests).toHaveLength(1);
+  const sent = requests[0]!;
+  expect(sent.url).toBe("https://gateway.example/prefix/v1/messages");
+  expect(sent.init).toEqual({
+    method: "POST", signal, redirect: "error", proxy: config.proxy,
+    headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": config.apiKey },
+    body: JSON.stringify(sent.body),
+  });
+});
+
+test("reports invalid explicit proxies at request time without falling back to an environment proxy", async () => {
+  for (const [proxy, message] of [
+    [" socks5://fixture-user:fixture-pass@proxy.example:1080 ", "gateway: Unsupported proxy URL protocol"],
+    [" malformed proxy URL ", "gateway: Invalid proxy URL"],
+  ] as const) {
+    const config = resolveGatewayConfig(gatewayConfigSchema.parse({
+      base_url: "https://gateway.invalid", api_key: anthropic.apiKey, model: anthropic.model, proxy,
+    }), { HTTPS_PROXY: "http://env-proxy.invalid:8080" });
+    expect(config?.proxy).toBe(proxy.trim());
+    expect(config?.proxySource).toBe("config");
+    const provider = new GatewayStreamModelProvider({ config: config! });
+    const failure = await collect(provider, request, AbortSignal.timeout(1_500)).then(() => "", (error: Error) => error.message);
+    expect(failure).toBe(message);
+  }
+});
+
+test("extracts raw, decoded, and Basic proxy credentials, including username-only URLs", () => {
+  const raw = "proxy%2Buser:proxy%40pass%3Aword%24";
+  const decoded = "proxy+user:proxy@pass:word$";
+  expect(extractProxySecrets("https://" + raw + "@proxy.example:8080")).toEqual([
+    "proxy%2Buser", "proxy+user", "proxy%40pass%3Aword%24", "proxy@pass:word$", raw, decoded,
+    Buffer.from(raw).toString("base64"), Buffer.from(decoded).toString("base64"),
+  ]);
+  expect(extractProxySecrets("http://proxy-token@proxy.example:8080")).toEqual([
+    "proxy-token", "proxy-token:", Buffer.from("proxy-token:").toString("base64"),
+  ]);
+  expect(extractProxySecrets("http://proxy.example:8080")).toEqual([]);
+  expect(extractProxySecrets("invalid proxy URL")).toEqual([]);
+  expect(extractProxySecrets(undefined)).toEqual([]);
+});
+
+test("masks proxy credentials echoed in gateway errors, including decoded URLs and Basic auth", async () => {
+  const raw = "proxy%2Buser:proxy%40pass%3Aword%24";
+  const decoded = "proxy+user:proxy@pass:word$";
+  for (const [userinfo, decodedUserinfo, credentials] of [
+    [raw, decoded, [raw, decoded, "proxy%2Buser", "proxy+user", "proxy%40pass%3Aword%24", "proxy@pass:word$",
+      Buffer.from(raw).toString("base64"), Buffer.from(decoded).toString("base64")]],
+    ["proxy-token", "proxy-token", ["proxy-token", Buffer.from("proxy-token:").toString("base64")]],
+  ] as const) {
+    const proxy = "http://" + userinfo + "@proxy.example:8080";
+    const decodedUrl = "http://" + decodedUserinfo + "@proxy.example:8080";
+    const detail = ["Failed to use " + proxy, "Decoded URL " + decodedUrl,
+      ...credentials.map((credential) => "https://echo.example/path/" + credential),
+      "Proxy-Authorization: Basic " + credentials.at(-1),
+    ].join("\n");
+    const { fetchImpl } = mockFetch(new Response(detail, { status: 502 }));
+    const provider = new GatewayStreamModelProvider({ config: { ...anthropic, proxy, proxySource: "config" }, fetchImpl });
+    const failure = await collect(provider).then(() => "", (error: Error) => error.message);
+    expect(failure).toBe([
+      "gateway: HTTP 502 · Failed to use http://[REDACTED]@proxy.example:8080",
+      "Decoded URL http://[REDACTED]@proxy.example:8080",
+      ...credentials.map(() => "https://echo.example/path/[REDACTED]"),
+      "Proxy-Authorization: Basic [REDACTED]",
+    ].join("\n"));
+  }
 });

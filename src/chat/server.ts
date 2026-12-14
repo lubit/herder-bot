@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync,
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { ModelSelectionSchema, writeModelSelection } from "../core/config.ts";
+import { ModelSelectionSchema, writeModelSelection, type ModelSelection } from "../core/config.ts";
 import { adoptCandidate } from "../evolution/autonomy.ts";
 import { buildBotSummary, computeEvolutionStats } from "../evolution/stats.ts";
 import { ProjectsSyncSchema, ThreadOpenSchema, ThreadStopSchema, type ThreadManager } from "../worker/thread-manager.ts";
@@ -30,6 +30,10 @@ import {
   type WorkerActionHandler,
   type WorkerKeepRequest,
 } from "./contracts.ts";
+
+const SelectModelRequestSchema = ModelSelectionSchema.extend({ source_chat_id: ThreadStopSchema.shape.chat_id.optional() });
+
+class ModelConfigWriteError extends Error {}
 
 interface WsConnData {
   authenticated: boolean;
@@ -285,13 +289,13 @@ export class ChatServer {
     const body = await req.json().catch(() => null);
     if (threadMutation && req.method === "POST") return this.handleThreadMutation(pathname, body);
     if (pathname === "/v1/models/select" && req.method === "POST") {
-      const parsed = ModelSelectionSchema.safeParse(body);
+      const parsed = SelectModelRequestSchema.safeParse(body);
       if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
+      const { provider, model, source_chat_id } = parsed.data;
       try {
-        if (this.botDir && existsSync(this.botDir)) writeModelSelection(this.botDir, parsed.data);
-        return jsonResponse({ ok: true, active: this.brain.providers.select(parsed.data) });
-      } catch {
-        return jsonResponse({ ok: false, error: "model_config_write_failed" }, 500);
+        return jsonResponse({ ok: true, active: this.selectModel({ provider, model }, source_chat_id) });
+      } catch (error) {
+        return jsonResponse({ ok: false, error: error instanceof ModelConfigWriteError ? error.message : "model_sync_failed" }, 500);
       }
     }
     if (pathname === "/v1/chat/cancel" && req.method === "POST") {
@@ -351,6 +355,39 @@ export class ChatServer {
       return jsonResponse(out.body, out.statusCode);
     }
     return jsonResponse({ ok: false, error: "not_found" }, 404);
+  }
+
+  selectModel(selection: ModelSelection, sourceChatId?: string): ModelSelection {
+    try {
+      if (this.botDir) writeModelSelection(this.botDir, selection);
+    } catch (error) {
+      throw new ModelConfigWriteError("model_config_write_failed", { cause: error });
+    }
+    const active = this.brain.providers.select(selection);
+    const { provider, model } = active;
+    const chatIds = new Set<string>();
+    for (const { data } of this.wsClients) {
+      if (data.authenticated && data.chatId !== undefined) chatIds.add(data.chatId);
+    }
+    const label = model ? provider + " · " + model : provider;
+    const payload = { text: "已切换引擎为 " + label, provider, model };
+    const appendNotices = () => {
+      if (this.db) {
+        if (provider !== "deterministic") {
+          this.db.run("UPDATE bot_thread_sessions SET provider = ?, model = ?, updated_at = ?", provider, model, Date.now());
+        }
+        for (const { chat_id } of this.db.query<{ chat_id: string }>(
+          "SELECT chat_id FROM bot_thread_sessions WHERE status = 'running'",
+        ).all()) chatIds.add(chat_id);
+      }
+      if (sourceChatId !== undefined) chatIds.delete(sourceChatId);
+      return [...chatIds].map((chat_id) => this.store.appendEvent({ chat_id, kind: "system_notice", payload }));
+    };
+    const events = this.db ? this.db.transaction(appendNotices).immediate() : appendNotices();
+    for (const event of events) {
+      void this.localAdapter.deliver({ channel: this.localAdapter.id, chat_id: event.chat_id, event }).catch(() => undefined);
+    }
+    return active;
   }
 
   private async handleThreadMutation(pathname: string, body: unknown): Promise<Response> {
@@ -450,7 +487,7 @@ export class ChatServer {
   private subscribeWs(ws: Bun.ServerWebSocket<WsConnData>, type: "auth_ok" | "subscribed", chatId: string | undefined, afterSeq: number): void {
     ws.data.chatId = chatId;
     ws.data.lastSentSeq = afterSeq;
-    ws.send(JSON.stringify({ type, chat_id: chatId ?? null, after_seq: afterSeq }));
+    ws.send(JSON.stringify({ type, chat_id: chatId ?? null, after_seq: afterSeq, active_model: this.brain.providers.catalog().active }));
     const batchSize = 500;
     let cursor = afterSeq;
     for (;;) {

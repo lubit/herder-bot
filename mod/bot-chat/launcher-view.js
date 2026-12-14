@@ -1,7 +1,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Button } from "gpui-base";
 import { connectionDotColor, threadDotColor } from "./cards.js";
-import { formatProviderModel, normalizeModelConfig } from "./workspace-state.js";
+import { formatProviderModel, normalizeModelConfig, pickDefaultModelForProvider } from "./workspace-state.js";
 
 const HIGHLIGHTS = [
   ["✦ 网关优先与多后端热切", "默认网关 API 优先，无配置自动回退本机 CLI；终端内支持 /model 实时热切后端引擎与模型。"],
@@ -9,11 +9,9 @@ const HIGHLIGHTS = [
   ["✦ 沙箱 Worker 与看板闭环", "通过 /dispatch 派发独立 Worktree Worker，右侧 Board 统一承接 Needs you 审批与回执唤醒。"],
 ];
 
-function renderProviderSelector(modelConfig, selectedProvider, selectedModel, t, handlers) {
+function renderProviderSelector(modelConfig, activeProvId, curModel, providerModels, t, handlers) {
   const providers = modelConfig.providers;
-  const activeProvId = selectedProvider || modelConfig.active.provider;
   const viewing = providers.find((p) => p.id === activeProvId) ?? providers[0];
-  const curModel = selectedModel ?? (viewing?.id === modelConfig.active.provider ? modelConfig.active.model : "");
   const models = ["", ...(viewing?.models ?? []).filter((m) => m !== "")];
 
   return v_flex()
@@ -34,11 +32,11 @@ function renderProviderSelector(modelConfig, selectedProvider, selectedModel, t,
             .text_size(11.5).text_color(!p.installed ? t.dim : chosen ? t.accent : t.foreground)
             .when(p.installed, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
             .when(!p.installed, (el) => el.opacity(0.55))
-            .tooltip(p.installed ? `使用 ${p.label}` : unavailableTip)
+            .tooltip(p.installed ? (chosen ? `当前已选 ${p.label}` : `切换到 ${p.label}`) : unavailableTip)
             .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
             .on_click((_ev, cx) => {
-              if (!p.installed) return;
-              handlers.onSelectProviderModel(p.id, "", cx);
+              if (!p.installed || p.id === viewing?.id) return;
+              handlers.onSelectProviderModel(p.id, pickDefaultModelForProvider(p, providerModels), cx);
             })
             .child(div().w(6).h(6).rounded_full().flex_none().bg(p.installed ? (chosen ? t.done : t.muted) : t.idle))
             .child(p.installed ? p.label : `${p.label} ${unavailableSuffix}`);
@@ -58,7 +56,10 @@ function renderProviderSelector(modelConfig, selectedProvider, selectedModel, t,
               .border(1).border_color(isChosen ? t.solid : t.border)
               .hover((s) => s.bg(isChosen ? t.accent : t.hover))
               .disabled(!viewing.installed)
-              .on_click((_ev, cx) => handlers.onSelectProviderModel(viewing.id, m, cx))
+              .on_click((_ev, cx) => {
+                if (isChosen) return;
+                handlers.onSelectProviderModel(viewing.id, m, cx);
+              })
               .child(label);
           }),
         ),
@@ -75,10 +76,12 @@ function statusBadgeText(runtime, connectionState) {
 }
 
 export function renderLauncherPanel(state, t, handlers) {
-  const modelConfig = normalizeModelConfig(state.modelConfig);
+  const modelState = state.modelConfigState ?? { loaded: false, config: normalizeModelConfig(state.modelConfig) };
+  const modelConfig = normalizeModelConfig(modelState.config);
   const runtime = state.runtime ?? { status: "stopped", isLive: false, hasHistory: false, error: null };
-  const chosenProvider = state.selectedProvider || runtime.provider || modelConfig.active.provider;
-  const chosenModel = state.selectedModel ?? runtime.model ?? (chosenProvider === modelConfig.active.provider ? modelConfig.active.model : "");
+  const useActive = modelState.loaded || !runtime.provider;
+  const chosenProvider = useActive ? modelConfig.active.provider : runtime.provider;
+  const chosenModel = useActive ? modelConfig.active.model : (typeof runtime.model === "string" ? runtime.model : "");
   const engineLabel = formatProviderModel(chosenProvider, chosenModel, modelConfig.providers);
   const starting = runtime.status === "starting";
   const dot = runtime.isLive || starting
@@ -153,7 +156,7 @@ export function renderLauncherPanel(state, t, handlers) {
                   .child("herdr-botd 守护进程未连接。请确认已运行 `hc-bot daemon start`，然后点击下方启动。"),
               ),
             )
-            .child(renderProviderSelector(modelConfig, chosenProvider, chosenModel, t, handlers))
+            .child(renderProviderSelector(modelConfig, chosenProvider, chosenModel, state.providerModels, t, handlers))
             .child(
               h_flex().w_full().items_center().justify_between().gap(8)
                 .child(
@@ -165,7 +168,7 @@ export function renderLauncherPanel(state, t, handlers) {
                         .text_size(12).font_medium().text_color(t.solid_foreground)
                         .hover((s) => s.bg(t.accent).border_color(t.accent))
                         .disabled(starting)
-                        .on_click((_ev, cx) => handlers.onLaunch({ resume: true, provider: chosenProvider, model: chosenModel }, cx))
+                        .on_click((_ev, cx) => handlers.onLaunch({ resume: true, explicitModel: true }, cx))
                         .child(starting ? "正在启动 Bot CLI..." : runtime.hasHistory ? "▶ 启动 / 续接 Bot CLI" : "▶ 启动 Bot CLI"),
                     )
                     .when(Boolean(runtime.hasHistory && !starting), (el) =>
@@ -175,7 +178,7 @@ export function renderLauncherPanel(state, t, handlers) {
                           .bg(t.raised).border(1).border_color(t.border)
                           .text_size(11.5).text_color(t.foreground)
                           .hover((s) => s.bg(t.hover).border_color(t.accent))
-                          .on_click((_ev, cx) => handlers.onLaunch({ resume: false, provider: chosenProvider, model: chosenModel }, cx))
+                          .on_click((_ev, cx) => handlers.onLaunch({ resume: false, explicitModel: true }, cx))
                           .child("↻ 全新会话"),
                       ),
                     ),

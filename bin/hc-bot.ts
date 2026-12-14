@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { collectRuntimeSecrets, ensurePrivateDirectory, loadConfig, writeModelSelection } from "../src/core/config.ts";
+import { collectRuntimeSecrets, ensurePrivateDirectory, loadConfig } from "../src/core/config.ts";
 import { openDatabase } from "../src/core/db.ts";
 import { HcClient } from "../src/core/hc-client.ts";
 import { syncHerdrIntegration } from "../src/core/herdr-integration.ts";
@@ -99,11 +99,8 @@ async function runDaemonForeground(): Promise<void> {
   const threads = new ThreadManager(db, store, hc, {
     botDir: config.botDir, stateDir: config.stateDir, secrets,
     defaultModel: () => brain.providers.forTurn({}),
-    onSelectModel: (selection) => {
-      brain.providers.select(selection);
-      if (existsSync(config.botDir)) {
-        try { writeModelSelection(config.botDir, selection); } catch { /* ignore persistence errors during open */ }
-      }
+    onSelectModel: (selection, chatId) => {
+      server.selectModel(selection, chatId);
     },
     publishNotice: (chatId, message, meta) => {
       const event = store.appendEvent({
@@ -113,10 +110,10 @@ async function runDaemonForeground(): Promise<void> {
       });
       void hub.deliver({ channel: localAdapter.id, chat_id: chatId, event }).catch(() => undefined);
     },
-    onOpenSession: ({ chatId, provider, model, reset }) => {
+    onOpenSession: ({ chatId, reset }) => {
       if (reset) brain.providers.closeChat(chatId);
       void brain.getFrozenPrefix(chatId)
-        .then((prefix) => brain.providers.warm({ chatId, frozenPrefix: prefix.content, prefixHash: prefix.hash, provider, model }))
+        .then((prefix) => brain.providers.warm({ chatId, frozenPrefix: prefix.content, prefixHash: prefix.hash }))
         .catch(() => undefined);
     },
     onStopSession: (chatId) => brain.providers.closeChat(chatId),

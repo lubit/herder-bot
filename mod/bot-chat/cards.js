@@ -2,6 +2,88 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, Button } from "gpui-base";
 import { run } from "herdr";
 
+export const DEFAULT_MODEL_PROVIDERS = [
+  { id: "auto", label: "Auto (网关优先)", installed: true, models: [] },
+  { id: "gateway", label: "Gateway API", installed: false, models: [] },
+  { id: "claude", label: "Claude Code", installed: true, models: ["sonnet", "opus", "haiku"] },
+  { id: "claude-carbon", label: "Claude Carbon", installed: false, models: ["sonnet", "opus", "haiku"] },
+  { id: "codex", label: "Codex", installed: true, models: ["gpt-5.4", "o3"] },
+  { id: "agy", label: "Antigravity", installed: true, models: ["gemini-4-neon-high", "claude-sonnet-5-5-medium", "claude-opus-5-5-high"] },
+];
+
+export function findLayoutNode(node, id) {
+  if (!node) return null;
+  if (node.id === id) return node;
+  for (const child of node.children ?? []) {
+    const hit = findLayoutNode(child, id);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+export function normalizeModelConfig(raw) {
+  const active = {
+    provider: typeof raw?.active?.provider === "string" && raw.active.provider ? raw.active.provider : "auto",
+    model: typeof raw?.active?.model === "string" ? raw.active.model : "",
+  };
+  const providers = Array.isArray(raw?.providers) && raw.providers.length > 0
+    ? raw.providers
+        .filter((p) => p?.id !== "deterministic")
+        .map((p) => ({
+          id: String(p.id ?? "auto"),
+          label: String(p.label ?? p.id ?? "Auto (网关优先)"),
+          installed: p.installed !== false,
+          models: Array.isArray(p.models) ? p.models.map(String) : [],
+        }))
+    : DEFAULT_MODEL_PROVIDERS;
+  return { active, providers: providers.length > 0 ? providers : DEFAULT_MODEL_PROVIDERS };
+}
+
+export function pickDefaultModelForProvider(providerObj, providerModelsMap) {
+  const id = providerObj?.id;
+  if (!id) return "";
+  const list = Array.isArray(providerObj.models) ? providerObj.models : [];
+  const remembered = typeof providerModelsMap?.[id] === "string" ? providerModelsMap[id].trim() : "";
+  if (remembered && (list.length === 0 || list.includes(remembered))) return remembered;
+  if (id === "gateway" && list.length > 0) return list[0];
+  return "";
+}
+
+export function collectSpaceProjects(spaceList, paneList, homeDir = "") {
+  const ps = Array.isArray(paneList) ? paneList : [];
+  const seen = new Set();
+  const projects = [];
+  for (const sp of Array.isArray(spaceList) ? spaceList : []) {
+    if (!sp || sp.machine) continue;
+    const tabIds = new Set((sp.tabs ?? []).map((t) => t.id));
+    const livePane = ps.find((p) => tabIds.has(p.tab) && p.cwd);
+    const folder = String(livePane?.cwd || sp.folder || "").trim();
+    if (!folder || folder === homeDir || seen.has(folder)) continue;
+    seen.add(folder);
+    const branch = String(livePane?.branch || sp.branch || "").trim();
+    projects.push({
+      name: String(sp.name || folder.split("/").pop() || sp.id),
+      path: folder,
+      ...(branch ? { branch } : {}),
+      ...(sp.id ? { space_id: String(sp.id) } : {}),
+    });
+  }
+  return projects;
+}
+
+export function formatProviderModel(provider, model, providers) {
+  const mLabel = model && String(model).trim() ? String(model).trim() : "";
+  if (provider === "auto") return "Auto";
+  if (provider === "gateway") return mLabel ? `Gateway · ${mLabel}` : "Gateway";
+  if (provider === "claude-carbon") return mLabel ? `Carbon · ${mLabel}` : "Carbon · auto";
+  const list = Array.isArray(providers) && providers.length > 0 ? providers : DEFAULT_MODEL_PROVIDERS;
+  const info = list.find((p) => p.id === provider);
+  const rawLabel = info?.label ?? (provider || "auto");
+  const pLabel = provider === "claude" ? "Claude" : rawLabel;
+  if (mLabel) return `${pLabel} · ${mLabel}`;
+  return (info?.models?.length ?? 0) > 0 ? `${pLabel} · auto` : pLabel;
+}
+
 export function pct(val) {
   return `${Math.round(Number(val || 0) * 100)}%`;
 }

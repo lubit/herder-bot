@@ -12,6 +12,10 @@ export interface ParsedFrame {
 
 export type FrameParserFactory = () => (frame: JsonObject) => ParsedFrame | undefined;
 
+export interface PersistentStreamRequest extends ModelStreamRequest {
+  readonly previousTurnId?: string;
+}
+
 export interface NdjsonSessionSpec {
   readonly kind: "ndjson";
   readonly provider: string;
@@ -238,6 +242,8 @@ interface PoolEntry {
   readonly proc: JsonLineProcess;
   busy: boolean;
   turnsCompleted: number;
+  expectedHistoryLen: number;
+  lastTurnId?: string;
   lastUsedAt: number;
   lastModel: string;
   idleTimer: ReturnType<typeof setTimeout> | null;
@@ -328,11 +334,15 @@ export class PersistentCliPool {
     }
   }
 
-  async *stream(chatId: string, spec: PersistentSessionSpec, request: ModelStreamRequest, signal?: AbortSignal): AsyncIterable<ModelStreamChunk> {
+  async *stream(chatId: string, spec: PersistentSessionSpec, request: PersistentStreamRequest, signal?: AbortSignal): AsyncIterable<ModelStreamChunk> {
     signal?.throwIfAborted();
     for (let attempt = 0; attempt < 2; attempt++) {
       const existing = this.entries.get(chatId);
-      const canReuse = Boolean(existing && existing.spec.key === spec.key && existing.proc.alive && !existing.busy);
+      // The capped history can have the expected length even after a different provider completed a turn.
+      const historyMatches = existing && request.history.length === existing.expectedHistoryLen
+        && (request.previousTurnId === undefined || request.previousTurnId === existing.lastTurnId);
+      const canReuse = existing && existing.spec.key === spec.key && existing.proc.alive && !existing.busy
+        && (existing.turnsCompleted === 0 || historyMatches);
       if (existing && !canReuse) {
         if (existing.busy) throw new Error(spec.provider + ": session is already running a turn for chat " + chatId);
         this.evict(chatId);
@@ -355,6 +365,8 @@ export class PersistentCliPool {
         }
         completed = true;
         entry.turnsCompleted += 1;
+        entry.expectedHistoryLen = request.history.length + 2;
+        entry.lastTurnId = request.turnId;
         entry.lastUsedAt = Date.now();
         return;
       } catch (error) {
@@ -381,7 +393,8 @@ export class PersistentCliPool {
     const args = spec.kind === "codex-app-server" ? ["app-server"] : spec.args;
     const proc = new JsonLineProcess(spec.binary, args, { cwd: spec.cwd, env: spec.env });
     const entry: PoolEntry = {
-      chatId, spec, proc, busy: false, turnsCompleted: 0, lastUsedAt: Date.now(), lastModel: "", idleTimer: null, nextRpcId: 1,
+      chatId, spec, proc, busy: false, turnsCompleted: 0, expectedHistoryLen: 0,
+      lastUsedAt: Date.now(), lastModel: "", idleTimer: null, nextRpcId: 1,
     };
     this.entries.set(chatId, entry);
     proc.onClose(() => {
