@@ -171,7 +171,7 @@ export class BotRuntimeManager {
   recoverInterruptedTurns(): number {
     const rows = this.options.db.query<{ bot_id: string }>(
       "SELECT DISTINCT c.bot_id FROM chat_turns t JOIN chats c USING(chat_id)"
-      + " WHERE t.status = 'running' AND t.turn_kind = 'user'",
+      + " WHERE t.status IN ('queued', 'running') AND t.turn_kind = 'user'",
     ).all();
     let recovered = 0;
     for (const { bot_id } of rows) {

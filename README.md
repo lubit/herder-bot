@@ -43,6 +43,8 @@ export PATH="$HOME/.local/bin:$PATH"
 
 请让新终端的 `PATH` 也包含 `~/.local/bin`。
 
+已安装 Rust 工具链时，可以用 `bun run build:tui` 构建 `hc-bot-tui`。
+
 ### 2. 启动守护进程
 
 ```bash
@@ -58,7 +60,11 @@ hc-bot daemon status
 hc-bot tui
 ```
 
+输入和输出均为 TTY 且 daemon 在线时，`hc-bot tui` 优先启动 Rust TUI。`HERDR_BOT_TUI_BIN` 可指定二进制路径，默认依次查找 release 和 debug 构建产物。非 TTY、daemon 离线、缺少可执行文件或设置 `HERDR_BOT_LEGACY_TUI=1` 时，使用 TypeScript TUI。
+
 输入 `/model` 查看就绪的智能体。默认 `auto` 优先使用已配置的网关，其次尝试可用的 CLI。要指定后端，输入 `/agent <id>`，将 `<id>` 换成目录中的智能体 ID。然后输入「你好，请用一句话介绍你能帮我做什么」并按回车，回复会在当前终端流式显示。用 `/help` 查看命令，用 `/exit` 退出。
+
+Rust TUI 在助手开始回复时清除输入区上方的临时命令和思考摘要。`/thinking` 查看当前模式。`summary`（默认）展示临时摘要，`on` 将模型提供的思考内容保留在滚动历史中，`off` 隐藏思考内容。TypeScript TUI 支持 `on` 和 `off`。
 
 TUI 支持 `--chat <id>` 指定会话、`--repo <slug>` 指定仓库作用域、`--cwd <path>` 指定 TUI 的工作目录。启动时可用 `--provider <id>` 为当前 TUI 指定后端，并搭配 `--model <name>` 覆盖模型。显式启动参数作用于当前 TUI，持久化选择使用 `/model` 系列命令。
 
@@ -212,7 +218,7 @@ model = ""                            # 空字符串使用引擎默认模型
 effort = "medium"                     # 空字符串使用引擎默认档位
 strict_mcp = true                     # Claude 适配器启用严格 MCP 配置
 timeout_ms = 180000                    # 单轮模型请求超时
-session_idle_ms = 600000               # CLI 持久会话空闲回收时间
+session_idle_ms = 1800000              # CLI 持久会话空闲回收时间，默认 30 分钟
 
 [model.by_agent]                      # 每个智能体上次选择的模型
 claude = "sonnet"
@@ -293,7 +299,7 @@ secrets = []                          # 额外需要遮盖的字符串
 | `/agent <id>` | 切换智能体并恢复它的记忆模型，同 `/model agent <id>`。 |
 | `/effort <level\|default>` | 设置推理强度，同 `/model effort <level\|default>`。 |
 | `/dispatch [agent] <repo_or_path> <task...>` | 直接派发一个 Worker。 |
-| `/thinking [on\|off]` | 查看或开关推理预览。 |
+| `/thinking [summary\|on\|off]` | 查看或设置思考显示模式。`summary` 由 Rust TUI 支持。 |
 | `/stop` | 中断当前 TUI 回复。 |
 
 回复期间按 `Ctrl+C` 可以中断回复。有未发送内容时按一次清空输入。空闲且输入为空时，3 秒内按两次退出。

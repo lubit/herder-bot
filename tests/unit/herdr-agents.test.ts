@@ -367,15 +367,41 @@ describe("mtime + TTL cache behavior", () => {
     discoverHerdrAgents(opts);
     expect(probeCalls).toBe(2);
 
-    // Bump programs.json mtime -> cache invalidated immediately.
+    // Reload programs.json without rerunning the shell probe.
     mtimes[join(herdrHome, "programs.json")] = 201;
     discoverHerdrAgents(opts);
-    expect(probeCalls).toBe(3);
+    expect(readCalls).toBe(6);
+    expect(probeCalls).toBe(2);
 
     // Advance clock past 30s TTL -> cache expired.
     now += 30_001;
     discoverHerdrAgents(opts);
-    expect(probeCalls).toBe(4);
+    expect(probeCalls).toBe(3);
+  });
+
+  it("keeps the last valid launcher and signature when a .zshrc refresh times out", () => {
+    let mtime = 1;
+    let now = 10_000;
+    let probeCalls = 0;
+    const opts = {
+      homeDir: "/mock/slow-shell", now: () => now,
+      statMtime: (p: string) => p.endsWith("/.zshrc") ? mtime : null,
+      probeShell: () => {
+        probeCalls++;
+        if (probeCalls === 2) return undefined;
+        return { codex: { kind: "function" as const, definition: 'codex () { command codex-v' + mtime + ' "$@"; }' } };
+      },
+      detectExecutable: () => "/fixture/path/codex",
+    };
+    const first = discoverHerdrAgents(opts).launches.codex;
+    expect(first?.source).toBe("shell-function");
+    mtime++;
+    expect(discoverHerdrAgents(opts).launches.codex).toEqual(first);
+    expect(discoverHerdrAgents(opts).launches.codex).toEqual(first);
+    expect(probeCalls).toBe(2);
+    now += 30_001;
+    expect(discoverHerdrAgents(opts).launches.codex?.launchSignature).not.toBe(first?.launchSignature);
+    expect(probeCalls).toBe(3);
   });
 });
 

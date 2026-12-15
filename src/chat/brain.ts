@@ -24,6 +24,8 @@ import {
   type PromptFilesProvider,
   type SendChatInput,
   type SendChatRequest,
+  type SessionState,
+  type ThinkingSource,
 } from "./contracts.ts";
 
 import { ProviderRegistry, type TurnModel } from "./model-providers.ts";
@@ -257,7 +259,9 @@ export class BrainEngine {
   }
 
   async getFrozenPrefix(chatId: string, signal?: AbortSignal): Promise<FrozenPrefixSnapshot> {
-    const chat = this.store.ensureChat({ chat_id: chatId, bot_id: this.options.botId });
+    const botId = this.options.botId;
+    const chat = this.store.getChat(chatId) ?? this.store.ensureChat({ chat_id: chatId, bot_id: botId });
+    if (botId !== undefined && chat.bot_id !== botId) throw new Error("chats.bot_id is immutable");
     const cacheKey = `${chat.bot_id}:${chat.chat_id}:${chat.frozen_memory_epoch}`;
     const cached = this.frozenPrefixCache.get(cacheKey);
     if (cached) return cached;
@@ -383,7 +387,7 @@ export class BrainEngine {
 
   recoverInterruptedTurns(): number {
     const turns = this.options.db?.query<ChatTurnRecord>(
-      "SELECT t.* FROM chat_turns t JOIN chats c USING(chat_id) WHERE t.status = 'running' AND t.turn_kind = 'user' "
+      "SELECT t.* FROM chat_turns t JOIN chats c USING(chat_id) WHERE t.status IN ('queued', 'running') AND t.turn_kind = 'user' "
       + "AND (? IS NULL OR c.bot_id = ?)",
     ).all(this.options.botId ?? null, this.options.botId ?? null) ?? [];
     return this.interruptUsers(turns.filter((turn) => !this.pending.has(turn.turn_id)));
@@ -444,18 +448,18 @@ export class BrainEngine {
 
   private buildHistory(chatId: string, excludeTurnId: string) {
     const history: ConversationMessage[] = [];
-    let previousTurnId: string | undefined;
     const turns = this.options.db
-      ? this.options.db.query<ChatTurnRecord>("SELECT * FROM chat_turns WHERE chat_id = ? AND turn_kind = 'user' ORDER BY rowid DESC LIMIT 20")
-        .all(chatId).reverse()
-      : this.store.listTurns(chatId, Number.MAX_SAFE_INTEGER).filter((turn) => turn.turn_kind === "user").slice(-20);
+      ? this.options.db.query<ChatTurnRecord>(
+        "SELECT * FROM chat_turns WHERE chat_id = ? AND turn_id <> ? AND turn_kind = 'user' "
+        + "AND status = 'succeeded' AND reply_md IS NOT NULL ORDER BY rowid DESC LIMIT 20",
+      ).all(chatId, excludeTurnId).reverse()
+      : this.store.listTurns(chatId, Number.MAX_SAFE_INTEGER).filter((turn) =>
+        turn.turn_id !== excludeTurnId && turn.turn_kind === "user" && turn.status === "succeeded" && turn.reply_md !== null,
+      ).slice(-20);
     for (const turn of turns) {
-      if (turn.turn_id !== excludeTurnId && turn.status === "succeeded" && turn.reply_md !== null) {
-        history.push({ role: "user", content: turn.user_text }, { role: "assistant", content: turn.reply_md });
-        previousTurnId = turn.turn_id;
-      }
+      history.push({ role: "user", content: turn.user_text }, { role: "assistant", content: turn.reply_md! });
     }
-    return { history, previousTurnId };
+    return { history, previousTurnId: turns.at(-1)?.turn_id ?? null };
   }
 
   private async recallMemory(task: PendingTurn): Promise<readonly MemorySnippet[]> {
@@ -544,18 +548,24 @@ export class BrainEngine {
     let activeProvider = selection.provider;
     let model = selection.model;
     let currentPhase: "recalling" | "starting" | "thinking" | "tool" | "streaming" = "recalling";
+    let sessionState: SessionState | undefined;
+    let sessionReused = false;
+    let sessionReason: string | undefined;
     let prefix: FrozenPrefixSnapshot | undefined;
     let recalledCount = 0;
     let thinkingMs: number | undefined;
     const thinkingParts: string[] = [];
     const runningTools = new Map<string, number>();
     let pendingThinking = "";
+    let thinkingSource: ThinkingSource | undefined;
     let thinkingTimer: ReturnType<typeof setTimeout> | undefined;
     let outcome: TurnOutcome;
 
     const emitStatus = (firstReplyMs?: number) => this.emitEvent(task, "turn_status", {
       status: "running", phase: currentPhase, provider: activeProvider, model,
       ...(currentPhase === "recalling" ? {} : { recalled_count: recalledCount }),
+      ...(sessionState === undefined ? {} : { session_state: sessionState, session_reused: sessionReused }),
+      ...(sessionReason === undefined ? {} : { session_reason: sessionReason }),
       ...(firstReplyMs === undefined ? {} : { thinking_ms: firstReplyMs }),
     });
     const flushThinking = () => {
@@ -566,15 +576,15 @@ export class BrainEngine {
       pendingThinking = "";
       const index = thinkingParts.length;
       thinkingParts.push(text);
-      this.emitEvent(task, "thinking_delta", { text, index });
+      this.emitEvent(task, "thinking_delta", { text, index, ...(thinkingSource ? { source: thinkingSource } : {}) });
     };
 
     const timer = setTimeout(() => controller.abort(new Error("Turn timed out after " + timeoutMs + " ms")), timeoutMs);
     try {
       this.store.updateTurnStatus(turn.turn_id, "running", { started_at: startedAt });
       emitStatus();
-      const reply = await runUntilAbort(signal, async () => {
-        if (!adapter) throw new Error("Unsupported model provider: " + activeProvider);
+      if (!adapter) throw new Error("Unsupported model provider: " + activeProvider);
+      const request: PersistentStreamRequest = await runUntilAbort(signal, async () => {
         prefix = await this.getFrozenPrefix(turn.chat_id, signal);
         signal.throwIfAborted();
         const summary = turn.turn_kind === "run_summary";
@@ -582,26 +592,41 @@ export class BrainEngine {
         const recalledMemories = summary ? [] : await this.recallMemory(task);
         signal.throwIfAborted();
         recalledCount = recalledMemories.length;
-        const request: PersistentStreamRequest = {
+        return {
           chatId: turn.chat_id, turnId: turn.turn_id, frozenPrefix: prefix.content,
           prefixHash: prefix.hash, frozenMemoryEpoch: prefix.epoch, model: selection.model, effort: selection.effort,
           dynamicContext: buildDynamicContextText(contextRefs, recalledMemories),
-          ...(summary ? { history: [] } : this.buildHistory(turn.chat_id, turn.turn_id)),
+          ...(summary ? { history: [], previousTurnId: null } : this.buildHistory(turn.chat_id, turn.turn_id)),
           userText, contextRefs, recalledMemories,
           botContext: { botId: task.chat.bot_id, chatId: turn.chat_id, turnId: turn.turn_id, turnKind: turn.turn_kind, principal: "bot" },
         };
-        currentPhase = "starting";
+      });
+      signal.throwIfAborted();
+      currentPhase = "starting";
+      if (!adapter.persistentSession) {
+        sessionState = "stateless";
         emitStatus();
+      }
+      const streamReply = async () => {
         const parts: string[] = [];
         for await (const chunk of adapter.stream(request, signal)) {
           signal.throwIfAborted();
           switch (chunk.kind) {
+            case "session_status":
+              sessionState = chunk.state;
+              sessionReason = chunk.reason;
+              sessionReused = chunk.state === "reused";
+              currentPhase = chunk.state === "cold_start" || chunk.state === "restarting" ? "starting" : "thinking";
+              emitStatus();
+              break;
             case "thinking_delta":
-              if (!chunk.text) break;
               if (currentPhase !== "thinking") {
                 currentPhase = "thinking";
                 emitStatus();
               }
+              if (!chunk.text) break;
+              if (thinkingSource !== chunk.source) flushThinking();
+              thinkingSource = chunk.source;
               pendingThinking += chunk.text;
               thinkingTimer ??= setTimeout(() => {
                 try { flushThinking(); } catch (error) { controller.abort(error); }
@@ -650,7 +675,7 @@ export class BrainEngine {
               if ((chunk.provider && chunk.provider !== activeProvider) || chunk.model !== model) {
                 activeProvider = chunk.provider || activeProvider;
                 model = chunk.model;
-                emitStatus();
+                if (currentPhase !== "starting" || sessionState !== undefined) emitStatus();
               }
               break;
             default:
@@ -658,7 +683,9 @@ export class BrainEngine {
           }
         }
         return parts.join("");
-      }).finally(flushThinking);
+      };
+      // The CLI pool bounds its interrupt wait and retires the slot before the next queued turn runs.
+      const reply = await (adapter.persistentSession ? streamReply() : runUntilAbort(signal, streamReply)).finally(flushThinking);
       signal.throwIfAborted();
       outcome = { status: "succeeded", reply_md: reply };
     } catch (error) {

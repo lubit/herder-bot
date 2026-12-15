@@ -502,6 +502,35 @@ describe("Track 1C BotRuntimeManager isolation, auth matrix, summary adoption & 
     expect(emitted.some((ev) => ev.kind === "turn_done" && ev.turn_id === summaryTurnId && ev.payload.turn_kind === "run_summary")).toBe(true);
   });
 
+  it("recovers orphaned queued user turns once on daemon restart and leaves queued summaries for the supervisor", async () => {
+    const { root, configDir, baseEnv, mainConfig } = createWorkspace();
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    seedBot(configDir, "alpha", { toml: '[model]\nprovider = "deterministic"\n', soul: "# Alpha\n", memory: "" });
+    const seed = openDatabase(mainConfig.dbPath);
+    const initial = new SqliteChatStore(seed);
+    const chat_id = "alpha:restart";
+    initial.ensureChat({ chat_id, bot_id: "alpha" });
+    const user = initial.submitTurn({ chat_id, client_msg_id: "orphan", user_text: "queued before the restart" }).turn;
+    const summary = initial.submitTurn({ chat_id, client_msg_id: "summary", user_text: "queued summary", turn_kind: "run_summary" }).turn;
+    const lastSeq = initial.appendEvent({ chat_id, turn_id: user.turn_id, kind: "user_msg", payload: { text: user.user_text } }).seq;
+    seed.close();
+
+    const db = openDatabase(mainConfig.dbPath);
+    cleanups.push(() => db.close());
+    const store = new SqliteChatStore(db);
+    const hub = new InboundHub();
+    const runtimes = new BotRuntimeManager({ db, store, hub, env: baseEnv, baseConfig: mainConfig });
+    cleanups.push(() => runtimes.closeAll());
+    expect(runtimes.recoverInterruptedTurns()).toBe(1);
+    expect(runtimes.recoverInterruptedTurns()).toBe(0);
+    expect(store.getTurn(user.turn_id)).toMatchObject({ status: "interrupted", started_at: null });
+    expect(store.getTurn(user.turn_id)?.completed_at).toBeGreaterThan(0);
+    expect(store.getTurn(summary.turn_id)?.status).toBe("queued");
+    const replay = store.listEventsAfter(chat_id, lastSeq);
+    expect(replay).toHaveLength(1);
+    expect(replay[0]).toMatchObject({ turn_id: user.turn_id, kind: "turn_done", payload: { status: "interrupted", turn_kind: "user" } });
+  });
+
   it("redacts a 64 KiB continuous lowercase string in under 100ms without catastrophic backtracking", () => {
     const bulk = "a".repeat(65_536);
     const start = performance.now();

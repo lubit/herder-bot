@@ -225,8 +225,13 @@ export class ProviderRegistry {
     };
   }
 
-  catalog(): ModelCatalog {
+  activeSelection(): ModelSelection {
     this.refreshModelSelection();
+    return this.active;
+  }
+
+  catalog(): ModelCatalog {
+    const active = this.activeSelection();
     const discovery = this.discoverCli();
     const launches = new Map(CLI_PROVIDERS.map((id) => [id, this.detectCli(id, discovery)]));
     const injected = this.options.modelProvider?.id;
@@ -235,9 +240,9 @@ export class ProviderRegistry {
     const engineFor = (id: ModelProviderId): ModelProviderId =>
       isBuiltinCliAgentId(id) && id !== injected ? cliEngine({ id, launch: launches.get(id) }) : id;
     const autoEngine = injected === "auto" ? "auto" : hasGateway ? "gateway" : firstCli ? engineFor(firstCli) : "auto";
-    const { provider, effort } = this.active;
+    const { provider, effort } = active;
     return {
-      active: this.active,
+      active,
       effective_effort: this.effectiveEffort(provider === "auto" ? autoEngine : engineFor(provider), effort),
       providers: ModelProviderIdSchema.options.map((id) => {
         const launch = isBuiltinCliAgentId(id) ? launches.get(id) : undefined;
@@ -345,7 +350,7 @@ export class ProviderRegistry {
       const cli = this.options.gateway ? undefined : this.firstAvailableCli();
       const target = this.options.gateway ? this.gateway : cli?.launch ? this.cliAdapter(cli.id, cli.launch) : cli && injected;
       const gatewayModel = this.options.gateway?.model ?? "";
-      const adapter: ModelProvider = { id: "auto", async *stream(request, signal) {
+      const adapter: ModelProvider = { id: "auto", persistentSession: target?.persistentSession, async *stream(request, signal) {
         signal?.throwIfAborted();
         if (!target) throw new Error("auto: no available model provider. Configure a gateway or install Claude Code, Claude Carbon, Codex, Antigravity or Gemini CLI.");
         yield { kind: "meta", provider: target.id, model: request.model || (target.id === "gateway" ? gatewayModel : "") };
@@ -361,14 +366,14 @@ export class ProviderRegistry {
     return { adapter, engine: adapter.id };
   }
 
-  warm(input: WarmSessionInput): void {
+  warm(input: WarmSessionInput, onlyIfMissing = false): void {
     if (!this.pool) return;
     const { provider, model, effort } = this.turnSelection(input);
     if (provider === this.options.modelProvider?.id || provider === "gemini") return;
     const cli = provider === "auto" && !this.options.gateway ? this.firstAvailableCli()
       : isBuiltinCliAgentId(provider) ? { id: provider, launch: this.detectCli(provider, this.discoverCli()) } : undefined;
     if (!cli?.launch || cliEngine(cli) === "gemini") return;
-    this.pool.warm(input.chatId, this.sessionSpec(cli.id, cli.launch, model, effort, input.frozenPrefix, input.prefixHash));
+    this.pool.warm(input.chatId, this.sessionSpec(cli.id, cli.launch, model, effort, input.frozenPrefix, input.prefixHash), onlyIfMissing);
   }
 
   closeChat(chatId: string): void { this.pool?.closeChat(chatId, this.botId); }
@@ -395,11 +400,11 @@ export class ProviderRegistry {
     if (engine === "codex") return { kind: "codex-app-server", provider: engine, ...base, frozenPrefix, formatInput };
     if (engine === "agy") return {
       kind: "ndjson", provider: engine, ...base,
-      args: ["--input-format", "stream-json", ...agyStreamArgs(model, effort)], createParser: agyJsonParser,
+      args: ["--input-format", "stream-json", ...agyStreamArgs(model, effort)], createParser: () => agyJsonParser(options.secrets),
       formatInput: (req, first) => agyStreamJsonInput((first ? req.frozenPrefix + "\n\n" : "") + formatInput(req, first)),
     };
     return { kind: "ndjson", provider: engine, ...base,
-      args: claudeStreamArgs(model, frozenPrefix, options, effort), createParser: () => streamJsonParser(engine),
+      args: claudeStreamArgs(model, frozenPrefix, options, effort), createParser: () => streamJsonParser(engine, options.secrets),
       formatInput: (req, first) => streamJsonInput(formatInput(req, first)) };
   }
 
@@ -409,7 +414,7 @@ export class ProviderRegistry {
     if (engine === "gemini") return new GeminiStreamJsonModelProvider(options);
     const pool = this.pool;
     if (pool && id !== "gemini") return {
-      id: engine, stream: (request, signal) => pool.stream(request.chatId,
+      id: engine, persistentSession: true, stream: (request, signal) => pool.stream(request.chatId,
         this.sessionSpec(id, launch, request.model ?? "", request.effort ?? "", request.frozenPrefix, request.prefixHash), request, signal),
     };
     if (engine === "codex") return new CodexExecJsonModelProvider(options);

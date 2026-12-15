@@ -184,6 +184,16 @@ describe("geminiJsonParser", () => {
     });
   });
 
+  it("tags shell commands on both the tool_use and id-only tool_result frames", () => {
+    const parse = geminiJsonParser();
+    expect(parse({ type: "tool_use", tool_id: "shell", tool_name: "run_shell_command" })).toEqual({
+      chunks: [{ kind: "tool_event", payload: { id: "shell", tool: "run_shell_command", tool_kind: "command_execution", state: "running" } }],
+    });
+    expect(parse({ type: "tool_result", tool_id: "shell", status: "success" })).toEqual({
+      chunks: [{ kind: "tool_event", payload: { id: "shell", tool: "run_shell_command", tool_kind: "command_execution", state: "done" } }],
+    });
+  });
+
   it("ignores warnings & unknown frames, throws on fatal errors, and emits fallback result text when needed", () => {
     const parse = geminiJsonParser(["tok-999"]);
     expect(parse({ type: "unknown_future_event", foo: 1 })).toBeUndefined();

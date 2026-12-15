@@ -5,11 +5,14 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { EndpointAuthorizationMatrix, type EndpointAuthorization, type EndpointPrincipal, type ScopedBotTokens } from "../core/bot-context.ts";
-import type { BotId } from "../core/bot-registry.ts";
+import { BotIdSchema, type BotId } from "../core/bot-registry.ts";
 import type { ModelSelection, ModelSelectionPatchInput } from "../core/config.ts";
+import { redactJson, redactText } from "../core/redact.ts";
 import { UnknownBotError, type BotRuntimeManager } from "../daemon/bot-runtime-manager.ts";
 import { adoptCandidate } from "../evolution/autonomy.ts";
 import { buildBotSummary, computeEvolutionStats } from "../evolution/stats.ts";
+import { MemoryMcpService } from "../memory/mcp-server.ts";
+import { OrchestrationForbiddenError, WorkerDispatchSchema, type ControlPlane } from "../worker/control-plane.ts";
 import { SqliteRunStore } from "../worker/run-store.ts";
 import {
   CannotArchiveHomeChatError, ProjectsSyncSchema, ThreadBotMismatchError,
@@ -33,6 +36,23 @@ const EMPTY_STATS = Object.freeze({
 });
 const EMPTY_SUMMARY = Object.freeze({
   episodes_count: 0, active_skills_count: 0, pending_items: [], recent_episodes: [], recent_chats: [], stats: EMPTY_STATS,
+});
+
+const ChatEnsureSchema = ChatCancelRequestSchema.pick({ chat_id: true }).extend({
+  bot_id: BotIdSchema.optional(),
+  scope_repo: SendChatRequestSchema.shape.scope_repo,
+});
+const ChatTurnsQuerySchema = ChatEnsureSchema.pick({ chat_id: true }).extend({
+  limit: z.coerce.number().int().min(1).max(100).default(6),
+});
+const MemoryRecallQuerySchema = z.object({
+  repo_slug: z.string().min(1).max(256),
+  query: z.string().max(2048).default(""),
+  limit: z.coerce.number().int().min(1).max(50).default(8),
+  bot_id: BotIdSchema.optional(),
+});
+const WorkerDispatchBodySchema = WorkerDispatchSchema.omit({ external_id: true }).extend({
+  chat_id: WorkerDispatchSchema.shape.chat_id.removeDefault(),
 });
 
 interface WsConnData {
@@ -72,6 +92,7 @@ export interface ChatServerOptions {
   readonly configDir?: string;
   readonly memoryDir?: string;
   readonly secrets?: readonly string[];
+  readonly controlPlane?: Pick<ControlPlane, "dispatchWorker">;
   readonly workerActions?: WorkerActionHandler;
   readonly threads?: Pick<ThreadManager, "openThread" | "stopThread" | "syncProjects" | "notify">
     & Partial<Pick<ThreadManager, "closeThread" | "isStopping">>;
@@ -124,6 +145,7 @@ export class ChatServer {
   private readonly botDir?: string;
   private readonly memoryDir?: string;
   private readonly secrets?: readonly string[];
+  private readonly controlPlane?: ChatServerOptions["controlPlane"];
   private readonly workerActions?: WorkerActionHandler;
   private readonly threads?: ChatServerOptions["threads"];
   private readonly endpointPath: string;
@@ -154,6 +176,7 @@ export class ChatServer {
     this.botDir = options.botDir;
     this.memoryDir = options.memoryDir ?? options.runtimes?.memoryDir;
     this.secrets = options.secrets;
+    this.controlPlane = options.controlPlane;
     this.workerActions = options.workerActions;
     this.threads = options.threads;
     this.endpointPath = options.endpointPath ?? join(homedir(), ".local", "state", "herdr-bot", "endpoint.json");
@@ -191,6 +214,7 @@ export class ChatServer {
       port: this.requestedPort,
       fetch: (req, server) => this.handleHttp(req, server),
       websocket: {
+        idleTimeout: 0,
         open: (ws) => this.handleWsOpen(ws),
         message: (ws, message) => this.handleWsMessage(ws, message),
         close: (ws) => this.handleWsClose(ws),
@@ -315,11 +339,15 @@ export class ChatServer {
     this.registerRoute({ method: "GET", path: "/v1/summary", auth: "human", allowLegacyToken: true, handler: ({ url }) => this.handleSummary(url) });
     this.registerRoute({ method: "GET", path: "/v1/orca/board", auth: "human", allowLegacyToken: true, handler: ({ url }) => this.handleOrcaBoard(url) });
     this.registerRoute({ method: "GET", path: "/v1/chat/events", auth: "human", allowLegacyToken: true, handler: ({ url }) => this.handleEvents(url) });
+    this.registerRoute({ method: "GET", path: "/v1/chat/turns", auth: "human", handler: ({ url }) => this.handleChatTurns(url) });
+    this.registerRoute({ method: "GET", path: "/v1/memory/recall", auth: "human", handler: ({ url }) => this.handleMemoryRecall(url) });
   }
 
   private registerMutationRoutes(): void {
     this.registerRoute({ method: "POST", path: "/v1/chat/cancel", auth: "human", handler: ({ body }) => this.handleChatCancel(body) });
     this.registerRoute({ method: "POST", path: "/v1/chat/send", auth: "human", allowLegacyToken: true, handler: ({ body }) => this.handleChatSend(body) });
+    this.registerRoute({ method: "POST", path: "/v1/chat/ensure", auth: "human", handler: ({ body }) => this.handleChatEnsure(body) });
+    this.registerRoute({ method: "POST", path: "/v1/worker/dispatch", auth: "human", handler: ({ body }) => this.handleWorkerDispatch(body) });
     this.registerRoute({ method: "POST", path: "/v1/worker/keep", auth: "human", allowLegacyToken: true, handler: ({ body }) => this.handleWorkerKeep(body) });
     this.registerRoute({ method: "POST", path: "/v1/corrections", auth: "human", allowLegacyToken: true, handler: ({ body }) => this.handleCorrection(body) });
     this.registerRoute({ method: "POST", path: "/v1/proposals/action", auth: "human", allowLegacyToken: true, handler: ({ body }) => this.handleProposalAction(body) });
@@ -376,6 +404,76 @@ export class ChatServer {
     const events = this.store.listEventsAfter(parsed.data.chat_id, parsed.data.after_seq, parsed.data.limit);
     const last = events[events.length - 1];
     return jsonResponse({ ok: true, events, last_seq: last ? last.seq : parsed.data.after_seq });
+  }
+
+  private handleChatTurns(url: URL): Response {
+    const parsed = ChatTurnsQuerySchema.safeParse(Object.fromEntries(url.searchParams));
+    if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_query", issues: parsed.error.issues }, 400);
+    const { chat_id, limit } = parsed.data;
+    const { bot_id, last_seq, turns } = this.store.readTurnSnapshot(chat_id, limit);
+    return jsonResponse({ ok: true, chat_id, bot_id, last_seq, turns: turns.map((turn) => ({
+      turn_id: turn.turn_id, chat_id: turn.chat_id, turn_kind: turn.turn_kind, status: turn.status,
+      user_text: turn.user_text, reply_md: turn.reply_md, started_at: turn.started_at, completed_at: turn.completed_at,
+    })) });
+  }
+
+  private handleChatEnsure(body: unknown): Response {
+    const parsed = ChatEnsureSchema.safeParse(body);
+    if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
+    const { chat_id, bot_id: requestedBot, scope_repo } = parsed.data;
+    const ensure = () => {
+      const existing = this.store.getChat(chat_id);
+      if (requestedBot !== undefined && existing && existing.bot_id !== requestedBot) return null;
+      const bot_id = requestedBot ?? existing?.bot_id ?? "main";
+      if (this.runtimes) this.runtimes.get(bot_id);
+      else if (bot_id !== "main") throw new UnknownBotError(bot_id);
+      if (!existing || (scope_repo !== undefined && scope_repo !== existing.scope_repo)) {
+        this.store.ensureChat({ chat_id, bot_id, scope_repo, channel: this.localAdapter.id });
+      }
+      return { ok: true, chat_id, bot_id, last_seq: this.store.latestEventSeq(chat_id) };
+    };
+    try {
+      const result = this.db ? this.db.transaction(ensure).immediate() : ensure();
+      if (!result) return jsonResponse({ ok: false, error: "bot_mismatch" }, 409);
+      this.warmChat(chat_id);
+      return jsonResponse(result);
+    } catch (error) {
+      if (error instanceof UnknownBotError) return jsonResponse({ ok: false, error: "bot_not_found" }, 404);
+      throw error;
+    }
+  }
+
+  private handleMemoryRecall(url: URL): Response {
+    const parsed = MemoryRecallQuerySchema.safeParse(Object.fromEntries(url.searchParams));
+    if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_query", issues: parsed.error.issues }, 400);
+    const { bot_id = "main", repo_slug, query, limit } = parsed.data;
+    try {
+      const runtime = this.runtimes?.get(bot_id);
+      if (!runtime && bot_id !== "main") throw new UnknownBotError(bot_id);
+      const service = runtime?.memoryService ?? (this.db && this.memoryDir
+        ? new MemoryMcpService({ db: this.db, memoryDir: this.memoryDir, secrets: this.secrets }) : undefined);
+      if (!service) return jsonResponse({ ok: false, error: "memory_unavailable" }, 503);
+      const { pitfalls, user_corrections } = service.repoPitfalls({ repo_slug, limit });
+      const { episodes } = service.memorySearch({ repo_slug, query, limit });
+      const safe = redactJson({ repo_slug, pitfalls, user_corrections, episodes }, runtime?.secrets ?? this.secrets);
+      return jsonResponse({ ok: true, ...safe as Record<string, unknown> });
+    } catch (error) {
+      if (error instanceof UnknownBotError) return jsonResponse({ ok: false, error: "bot_not_found" }, 404);
+      throw error;
+    }
+  }
+
+  private async handleWorkerDispatch(body: unknown): Promise<Response> {
+    const parsed = WorkerDispatchBodySchema.safeParse(body);
+    if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
+    if (!this.controlPlane) return jsonResponse({ ok: false, error: "worker_dispatch_unavailable" }, 503);
+    try {
+      return jsonResponse({ ok: true, ...await this.controlPlane.dispatchWorker(parsed.data) });
+    } catch (error) {
+      const message = redactText(error instanceof Error ? error.message : String(error), this.secrets);
+      if (error instanceof OrchestrationForbiddenError) return jsonResponse({ ok: false, error: "forbidden", message }, 403);
+      return jsonResponse({ ok: false, error: "dispatch_failed", message }, 500);
+    }
   }
 
   private handleChatCancel(body: unknown): Response {
@@ -521,15 +619,23 @@ export class ChatServer {
     ws.close(4001, "unauthorized");
   }
 
-  private sendEventToClient(ws: Bun.ServerWebSocket<WsConnData>, ev: ChatEventRecord): void {
-    if (!ws.data.authenticated) return;
-    if (ws.data.chatId !== undefined && ws.data.chatId !== ev.chat_id) return;
-    if (ev.seq <= ws.data.lastSentSeq) return;
-    ws.data.lastSentSeq = ev.seq;
-    ws.send(JSON.stringify({
+  private sendWs(ws: Bun.ServerWebSocket<WsConnData>, frame: Record<string, unknown>): boolean {
+    if (ws.send(JSON.stringify(frame)) !== 0) return true;
+    this.handleWsClose(ws);
+    ws.close(1011, "send_failed");
+    return false;
+  }
+
+  private sendEventToClient(ws: Bun.ServerWebSocket<WsConnData>, ev: ChatEventRecord): boolean {
+    if (!ws.data.authenticated) return false;
+    if (ws.data.chatId !== undefined && ws.data.chatId !== ev.chat_id) return true;
+    if (ev.seq <= ws.data.lastSentSeq) return true;
+    if (!this.sendWs(ws, {
       type: "event", seq: ev.seq, chat_id: ev.chat_id, turn_id: ev.turn_id,
       kind: ev.kind, payload: ev.payload, created_at: ev.created_at,
-    }));
+    })) return false;
+    ws.data.lastSentSeq = ev.seq;
+    return true;
   }
 
   private broadcastEvent(ev: ChatEventRecord): void {
@@ -537,28 +643,42 @@ export class ChatServer {
   }
 
   private subscribeWs(ws: Bun.ServerWebSocket<WsConnData>, type: "auth_ok" | "subscribed", chatId: string | undefined, afterSeq: number): void {
+    const newChat = type === "auth_ok" || ws.data.chatId !== chatId;
     ws.data.chatId = chatId;
     ws.data.lastSentSeq = afterSeq;
     let activeModel: ModelSelection;
     try {
-      activeModel = this.providersForChat(chatId).catalog().active;
+      activeModel = this.providersForChat(chatId).activeSelection();
     } catch {
-      activeModel = this.providersForChat(undefined).catalog().active;
+      activeModel = this.providersForChat(undefined).activeSelection();
     }
-    ws.send(JSON.stringify({ type, chat_id: chatId ?? null, after_seq: afterSeq, active_model: activeModel }));
+    if (!this.sendWs(ws, { type, chat_id: chatId ?? null, after_seq: afterSeq, active_model: activeModel })) return;
+    if (chatId && newChat) this.warmChat(chatId);
     const batchSize = 500;
     let cursor = afterSeq;
     for (;;) {
       const batch = this.store.listEventsAfter(chatId, cursor, batchSize);
       for (const event of batch) {
-        this.sendEventToClient(ws, event);
+        if (!this.sendEventToClient(ws, event)) return;
         cursor = event.seq;
       }
       if (batch.length < batchSize) return;
     }
   }
 
+  private warmChat(chatId: string): void {
+    const server = this.server;
+    const canWarm = () => server !== null && this.server === server && !this.threads?.isStopping?.(chatId);
+    void Promise.resolve().then(async () => {
+      if (!canWarm() || !this.store.getChat(chatId)) return;
+      const brain = this.brainForChat(chatId);
+      const prefix = await brain.getFrozenPrefix(chatId);
+      if (canWarm()) brain.providers.warm({ chatId, frozenPrefix: prefix.content, prefixHash: prefix.hash }, true);
+    }).catch(() => undefined);
+  }
+
   private async handleWsMessage(ws: Bun.ServerWebSocket<WsConnData>, rawMessage: string | Buffer): Promise<void> {
+    if (!this.wsClients.has(ws)) return;
     const rawText = typeof rawMessage === "string" ? rawMessage : rawMessage.toString("utf8");
     let parsedJson: unknown;
     try {

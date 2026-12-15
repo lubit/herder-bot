@@ -228,7 +228,7 @@ describe("Stage 6 Track E: Orca Board API (/v1/orca/board & /v1/orca/items/actio
       { chat_id: "thread-wal", ...active, status: "stopped" },
     ]);
     expect(notices).toEqual(["default"]);
-    const modelSettings = { strict_mcp: false, timeout_ms: 9000, session_idle_ms: 600_000 };
+    const modelSettings = { strict_mcp: false, timeout_ms: 9000, session_idle_ms: 1_800_000 };
     const remembered = { claude: "sonnet", codex: "custom-codex" };
     expect(loadConfig(env).bot.model).toEqual({ ...active, ...modelSettings, by_agent: remembered });
     expect(readFileSync(toml, "utf8")).toContain(otherSettings);
@@ -280,6 +280,7 @@ describe("Stage 6 Track E: Orca Board API (/v1/orca/board & /v1/orca/items/actio
     expect(body.bots[0].home_chat.workers.length).toBe(1);
     expect(body.bots[0].home_chat.workers[0].terminal_id).toBe("t99");
     expect(body.bots[0].home_chat.workers[0].branch).toBe("bot/run-1");
+    expect(body.bots[0].home_chat.workers[0].agent).toBe("chat");
     expect(body.bots[0].threads.some((t: any) => t.chat_id === "thread-wal")).toBe(true);
 
     expect(body.board.needs_you.length).toBe(2);

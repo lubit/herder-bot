@@ -46,9 +46,11 @@ export function connectTuiEvents(
   const { promise: closed, resolve: disconnected } = Promise.withResolvers<void>();
   let socket: WebSocket | undefined;
   let authenticated = false;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
   const isOpen = () => authenticated && socket?.readyState === 1;
   const close = () => {
     clearTimeout(timer);
+    clearInterval(heartbeat);
     settle(false);
     disconnected();
     const previous = socket;
@@ -71,9 +73,11 @@ export function connectTuiEvents(
       if (frame?.type === "auth_ok" || (frame?.type === "subscribed" && authenticated)) {
         const synced = parseActiveModel(frame.active_model);
         if (synced) onModelSync(synced, frame.chat_id);
-        if (frame.type === "auth_ok") {
+        if (frame.type === "auth_ok" && !authenticated) {
           authenticated = true;
           clearTimeout(timer);
+          heartbeat = setInterval(() => send({ type: "ping" }), 30_000);
+          heartbeat.unref?.();
           settle(true);
         }
       } else if (frame?.type === "event" && authenticated) onEvent(frame);

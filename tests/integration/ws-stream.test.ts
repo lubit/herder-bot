@@ -22,7 +22,8 @@ import {
   FtsMemoryRecallProvider,
   ProviderRegistry,
 } from "../../src/chat/brain.ts";
-import { ChatServer } from "../../src/chat/server.ts";
+import { ChatServer, type ChatServerOptions } from "../../src/chat/server.ts";
+import { ScopedBotTokens } from "../../src/core/bot-context.ts";
 import { modelConfigSchema } from "../../src/core/config.ts";
 import { openDatabase, saveEpisode } from "../../src/core/db.ts";
 
@@ -94,7 +95,7 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
     timeoutMs?: number;
     chunkDelayMs?: number;
     dynamicFiles?: { soul: string; memory: string; user: string };
-  }) {
+  } & Pick<ChatServerOptions, "botTokens" | "controlPlane" | "secrets">) {
     const tempDir = mkdtempSync(join(tmpdir(), "herdr-bot-ws-test-"));
     const endpointPath = join(tempDir, "endpoint.json");
     const store = options?.store ?? (options?.db ? new SqliteChatStore(options.db) : new InMemoryChatStore());
@@ -129,7 +130,10 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
     const brain = new BrainEngine({
       store, hub, providerRegistry, promptFiles, memoryRecall: options?.memoryRecall ?? recallProvider,
     });
-    const server = new ChatServer({ store, hub, localAdapter, brain, db: options?.db, botDir: tempDir, endpointPath, generation: 1 });
+    const server = new ChatServer({
+      store, hub, localAdapter, brain, db: options?.db, botDir: tempDir, memoryDir: tempDir, endpointPath, generation: 1,
+      botTokens: options?.botTokens, controlPlane: options?.controlPlane, secrets: options?.secrets,
+    });
 
     cleanups.push(async () => {
       await server.stop();
@@ -161,6 +165,135 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
     const client = await connectWs(`ws://127.0.0.1:${info.port}/v1/ws`);
     client.sendJson({ type: "chat_send", chat_id: "chat-unauth", client_msg_id: "m-1", text: "no auth" });
     expect((await client.closed).code).toBe(4001);
+  });
+
+  it("requires human auth on the four native TUI routes", async () => {
+    const botTokens = new ScopedBotTokens();
+    const { server } = createHarness({ botTokens });
+    const { port } = await server.start();
+    const botToken = botTokens.issue({ botId: "main", chatId: "default", turnKind: "user" });
+    const routes = [
+      ["GET", "/v1/chat/turns?chat_id=default"], ["POST", "/v1/chat/ensure"],
+      ["GET", "/v1/memory/recall?repo_slug=fixture"], ["POST", "/v1/worker/dispatch"],
+    ];
+    for (const [method, path] of routes) {
+      const url = "http://127.0.0.1:" + port + path;
+      expect((await fetch(url, { method })).status).toBe(401);
+      expect((await fetch(url, { method, headers: { Authorization: "Bearer " + botToken } })).status).toBe(403);
+    }
+  });
+
+  it("ensures chat ownership and returns the recent SQLite turn snapshot with its chat cursor", async () => {
+    const db = openDatabase(":memory:");
+    cleanups.push(() => db.close());
+    const { server, store, brain } = createHarness({ db });
+    const { port, token } = await server.start();
+    const base = "http://127.0.0.1:" + port;
+    const headers = { Authorization: "Bearer " + token, "Content-Type": "application/json" };
+    const ensure = (body: object) => fetch(base + "/v1/chat/ensure", { method: "POST", body: JSON.stringify(body), headers });
+    const chat_id = "native-tui";
+    const turnsUrl = base + "/v1/chat/turns?chat_id=" + chat_id;
+    const initial = { ok: true, chat_id, bot_id: "main", last_seq: 0 };
+    const create = await ensure({ chat_id, scope_repo: "fixture" });
+    expect(create.status).toBe(200);
+    expect(await create.json()).toEqual(initial);
+    const created = store.getChat(chat_id);
+    expect(created).toMatchObject({ bot_id: "main", scope_repo: "fixture" });
+    expect(await (await ensure({ chat_id })).json()).toEqual(initial);
+    expect(store.getChat(chat_id)).toEqual(created);
+    expect((await ensure({ chat_id, bot_id: "other" })).status).toBe(409);
+    expect((await ensure({ chat_id: "unknown", bot_id: "other" })).status).toBe(404);
+    expect(store.getChat("unknown")).toBeNull();
+    expect(await (await fetch(turnsUrl, { headers })).json()).toEqual({ ...initial, turns: [] });
+
+    const turns = [];
+    for (let n = 1; n <= 7; n++) {
+      turns.push(await brain.runTurn({ chat_id, client_msg_id: "message-" + n, text: "Turn " + n }));
+    }
+    const lastSeq = store.listEventsAfter(chat_id, 0).at(-1)!.seq;
+    const unrelated = store.appendEvent({ chat_id: "another-chat", kind: "system_notice", payload: { text: "unrelated" } });
+    expect(unrelated.seq).toBeGreaterThan(lastSeq);
+    const result = await fetch(turnsUrl, { headers });
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual({ ...initial, last_seq: lastSeq, turns: turns.slice(-6).map(({ client_msg_id: _, ...turn }) => turn) });
+    expect(await (await ensure({ chat_id, bot_id: "main" })).json()).toEqual({ ...initial, last_seq: lastSeq });
+    expect((await fetch(turnsUrl + "&limit=0", { headers })).status).toBe(400);
+  });
+
+  it("returns repo pitfalls and redacted memory search results and forwards worker dispatch to the control plane", async () => {
+    const db = openDatabase(":memory:");
+    cleanups.push(() => db.close());
+    const secret = "fixture-secret-value";
+    const dispatches: unknown[] = [];
+    const worker = { work_id: "work-fixture", terminal_id: "t-fixture", branch: "bot/fixture", worktree_path: "/tmp/fixture" };
+    const { server, tempDir } = createHarness({ db, secrets: [secret], controlPlane: {
+      async dispatchWorker(input) { dispatches.push(input); return worker; },
+    } });
+    for (const repo_slug of ["fixture", "unrelated"]) {
+      saveEpisode(db, {
+        episode_id: repo_slug, host_id: "local", space_id: "space", repo_slug, harness: "claude",
+        title: "SQLite WAL " + secret, goal: "", summary_md: "Enable WAL " + secret, pitfalls_md: "Avoid locks " + secret,
+        verified_level: "pitfall", user_corrections_json: JSON.stringify(["Use WAL " + secret]), git_commits_json: null,
+        md_path: "episodes/wal.md", deleted_at: null, created_at: Date.now(),
+      });
+    }
+    const { port, token } = await server.start();
+    const base = "http://127.0.0.1:" + port;
+    const headers = { Authorization: "Bearer " + token, "Content-Type": "application/json" };
+    const recall = await fetch(base + "/v1/memory/recall?repo_slug=fixture&query=SQLite&limit=8", { headers });
+    expect(recall.status).toBe(200);
+    const text = await recall.text();
+    expect(text).not.toContain(secret);
+    const data = JSON.parse(text);
+    expect(data).toMatchObject({ ok: true, repo_slug: "fixture", user_corrections: ["Use WAL [REDACTED]"] });
+    expect(data.pitfalls).toHaveLength(1);
+    expect(data.pitfalls[0]).toMatchObject({ episode_id: "fixture", pitfalls_md: "Avoid locks [REDACTED]" });
+    expect(data.episodes.map(({ episode_id, summary_md }: { episode_id: string; summary_md: string }) => [episode_id, summary_md]).sort())
+      .toEqual([["fixture", "Enable WAL [REDACTED]"], ["unrelated", "Enable WAL [REDACTED]"]]);
+    expect((await fetch(base + "/v1/memory/recall?repo_slug=fixture&bot_id=other", { headers })).status).toBe(404);
+
+    const task = { chat_id: "native-tui", repo_path: tempDir, task_spec: "Inspect fixture", title: "Fixture" };
+    const dispatch = (body: object) => fetch(base + "/v1/worker/dispatch", { method: "POST", body: JSON.stringify(body), headers });
+    const result = await dispatch(task);
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual({ ok: true, ...worker });
+    expect((await dispatch({ ...task, repo_path: "relative" })).status).toBe(400);
+    expect((await dispatch({ repo_path: tempDir, task_spec: "missing chat" })).status).toBe(400);
+    expect(dispatches).toEqual([{ ...task, agent: "codex" }]);
+  });
+
+  it("closes on a dropped send without advancing lastSentSeq and replays from the consumed cursor", async () => {
+    const { server, store } = createHarness();
+    const { port, token } = await server.start();
+    const chat_id = "send-failure";
+    const events = ["first", "dropped", "next"].map((text) =>
+      store.appendEvent({ chat_id, kind: "system_notice", payload: { text } }));
+    const wire: Array<Record<string, unknown>> = [];
+    const closes: Array<{ code?: number; reason?: string }> = [];
+    const ws = {
+      data: { authenticated: false, lastSentSeq: 0, authTimer: null },
+      readyState: 1,
+      send(data: string) {
+        const frame = JSON.parse(data);
+        if (frame.seq === events[1]!.seq) return 0;
+        wire.push(frame);
+        return 1;
+      },
+      close(code?: number, reason?: string) { closes.push({ code, reason }); },
+    };
+    server["handleWsOpen"](ws);
+    await server["handleWsMessage"](ws, JSON.stringify({ type: "auth", token, chat_id, after_seq: 0 }));
+    const consumed = events[0]!.seq;
+    expect(ws.data.lastSentSeq).toBe(consumed);
+    expect(wire.map(({ type, seq }) => [type, seq])).toEqual([["auth_ok", undefined], ["event", consumed]]);
+    expect(closes).toEqual([{ code: 1011, reason: "send_failed" }]);
+
+    const replacement = await connectWs("ws://127.0.0.1:" + port + "/v1/ws");
+    cleanups.push(() => replacement.close());
+    replacement.sendJson({ type: "auth", token, chat_id, after_seq: consumed });
+    await replacement.waitFor((msg) => msg.seq === events[2]!.seq);
+    expect(replacement.messages.filter(({ type }) => type === "event").map(({ seq }) => seq))
+      .toEqual(events.slice(1).map(({ seq }) => seq));
   });
 
   it("rejects WebSocket connections with an invalid first-frame token", async () => {
@@ -263,13 +396,14 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
         "turn_status", "thinking_delta", "turn_status", "delta", "turn_done",
       ]);
       const running = { status: "running", provider: "deterministic" };
+      const stateless = { ...running, session_state: "stateless", session_reused: false, recalled_count: 1 };
       expect(events.filter(({ kind }) => kind === "turn_status").map(({ payload }) => payload)).toEqual([
         { ...running, phase: "recalling", model: "requested" },
-        { ...running, phase: "starting", model: "requested", recalled_count: 1 },
-        { ...running, phase: "starting", model: "runtime-initial", recalled_count: 1 },
-        { ...running, phase: "thinking", model: "runtime-initial", recalled_count: 1 },
-        { ...running, phase: "thinking", model: "runtime-final", recalled_count: 1 },
-        { ...running, phase: "streaming", model: "runtime-final", recalled_count: 1, thinking_ms: donePayload.thinking_ms },
+        { ...stateless, phase: "starting", model: "requested" },
+        { ...stateless, phase: "starting", model: "runtime-initial" },
+        { ...stateless, phase: "thinking", model: "runtime-initial" },
+        { ...stateless, phase: "thinking", model: "runtime-final" },
+        { ...stateless, phase: "streaming", model: "runtime-final", thinking_ms: donePayload.thinking_ms },
       ]);
       expect(events[7]?.payload).toEqual({ text: " 完成", index: 1 });
       expect(events[9]?.payload).toEqual({ text: "正文", index: 0 });

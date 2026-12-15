@@ -189,19 +189,24 @@ export interface ModelStreamRequest {
 export interface ToolEventPayload {
   readonly id?: string;
   readonly tool: string;
+  readonly tool_kind?: "command_execution";
   readonly summary?: string;
   readonly state: "running" | "done" | "error";
   readonly detail?: string;
 }
+export type SessionState = "cold_start" | "reused" | "restarting" | "ready" | "stateless";
+export type ThinkingSource = "summary" | "content";
 export type ModelStreamChunk =
   | { readonly kind: "delta"; readonly text: string }
-  | { readonly kind: "thinking_delta"; readonly text: string }
+  | { readonly kind: "thinking_delta"; readonly text: string; readonly source?: ThinkingSource }
+  | { readonly kind: "session_status"; readonly state: SessionState; readonly reason?: string }
   | { readonly kind: "meta"; readonly provider: string; readonly model: string }
   | { readonly kind: "tool_event"; readonly payload: ToolEventPayload }
   | { readonly kind: "worker_card"; readonly payload: Readonly<Record<string, unknown>> }
   | { readonly kind: "proposal_card"; readonly payload: Readonly<Record<string, unknown>> };
 export interface ModelProvider {
   readonly id: string;
+  readonly persistentSession?: boolean;
   stream(request: ModelStreamRequest, signal?: AbortSignal): AsyncIterable<ModelStreamChunk>;
 }
 export interface WorkerActionHandler {
@@ -233,6 +238,10 @@ export interface ChatStore {
   updateTurnStatus(turnId: string, status: TurnStatus, patch?: TurnStatusPatch): ChatTurnRecord;
   getTurn(turnId: string): ChatTurnRecord | null;
   listTurns(chatId: string, limit?: number): readonly ChatTurnRecord[];
+  latestEventSeq(chatId: string): number;
+  readTurnSnapshot(chatId: string, limit: number): {
+    readonly bot_id: string; readonly last_seq: number; readonly turns: readonly ChatTurnRecord[];
+  };
   interruptChatTurns(chatId: string): readonly ChatEventRecord[];
   appendEvent(input: AppendEventInput): ChatEventRecord;
   listEventsAfter(chatId: string | undefined, afterSeq: number, limit?: number): readonly ChatEventRecord[];
@@ -325,6 +334,14 @@ export class InMemoryChatStore implements ChatStore {
   getTurn(turnId: string): ChatTurnRecord | null { return this.turns.get(turnId) ?? null; }
   listTurns(chatId: string, limit = 50): readonly ChatTurnRecord[] {
     return Array.from(this.turns.values()).filter((t) => t.chat_id === chatId).slice(-limit);
+  }
+
+  latestEventSeq(chatId: string): number {
+    return this.events.findLast((event) => event.chat_id === chatId)?.seq ?? 0;
+  }
+
+  readTurnSnapshot(chatId: string, limit: number) {
+    return { bot_id: this.getChat(chatId)?.bot_id ?? "main", last_seq: this.latestEventSeq(chatId), turns: this.listTurns(chatId, limit) };
   }
 
   interruptChatTurns(chatId: string): readonly ChatEventRecord[] {
@@ -484,6 +501,16 @@ export class SqliteChatStore implements ChatStore {
   getTurn(turnId: string): ChatTurnRecord | null { return this.db.query<ChatTurnRecord>("SELECT * FROM chat_turns WHERE turn_id = ?").get(turnId); }
   listTurns(chatId: string, limit = 50): readonly ChatTurnRecord[] {
     return [...this.db.query<ChatTurnRecord>("SELECT * FROM chat_turns WHERE chat_id = ? ORDER BY rowid DESC LIMIT ?").all(chatId, limit)].reverse();
+  }
+
+  latestEventSeq(chatId: string): number {
+    return this.db.query<{ seq: number }>("SELECT COALESCE(MAX(seq), 0) AS seq FROM chat_events WHERE chat_id = ?").get(chatId)!.seq;
+  }
+
+  readTurnSnapshot(chatId: string, limit: number) {
+    return this.db.transaction(() => ({
+      bot_id: this.getChat(chatId)?.bot_id ?? "main", last_seq: this.latestEventSeq(chatId), turns: this.listTurns(chatId, limit),
+    }))();
   }
 
   interruptChatTurns(chatId: string): readonly ChatEventRecord[] {

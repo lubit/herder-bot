@@ -126,7 +126,8 @@ export function geminiJsonParser(secrets?: readonly string[]): GeminiFrameParser
       const tool = asText(frame.tool_name) || asText(frame.name) || "tool";
       if (id) activeTools.set(id, tool);
       const summary = cleanSnippet(frame.parameters ?? frame.input ?? frame.args, 120, secrets);
-      return { chunks: [{ kind: "tool_event", payload: { ...(id ? { id } : {}), tool, ...(summary ? { summary } : {}), state: "running" } }] };
+      return { chunks: [{ kind: "tool_event", payload: { ...(id ? { id } : {}), tool,
+        ...(tool === "run_shell_command" ? { tool_kind: "command_execution" } : {}), ...(summary ? { summary } : {}), state: "running" } }] };
     }
     if (type === "tool_result") {
       const id = asText(frame.tool_id) || asText(frame.id) || undefined;
@@ -134,7 +135,8 @@ export function geminiJsonParser(secrets?: readonly string[]): GeminiFrameParser
       if (id) activeTools.delete(id);
       const isError = asText(frame.status).toLowerCase() === "error" || frame.is_error === true || Boolean(frame.error);
       const detail = cleanSnippet(asObject(frame.error)?.message ?? frame.error ?? frame.output ?? frame.result, 240, secrets);
-      return { chunks: [{ kind: "tool_event", payload: { ...(id ? { id } : {}), tool, state: isError ? "error" : "done", ...(detail ? { detail } : {}) } }] };
+      return { chunks: [{ kind: "tool_event", payload: { ...(id ? { id } : {}), tool,
+        ...(tool === "run_shell_command" ? { tool_kind: "command_execution" } : {}), state: isError ? "error" : "done", ...(detail ? { detail } : {}) } }] };
     }
     if (type === "error") {
       if (asText(frame.severity).toLowerCase() === "warning") return undefined;

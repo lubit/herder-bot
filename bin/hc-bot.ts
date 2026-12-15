@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
-import { homedir } from "node:os";
+import { accessSync, constants, existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { constants as osConstants, homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -60,7 +60,7 @@ function isProcessAlive(pid: number): boolean {
 }
 async function probeHealth(endpoint: EndpointFile): Promise<Record<string, unknown> | null> {
   try {
-    const res = await fetch(`http://127.0.0.1:${endpoint.port}/v1/health`, { signal: AbortSignal.timeout(800) });
+    const res = await fetch(`http://127.0.0.1:${endpoint.port}/v1/health`, { redirect: "error", signal: AbortSignal.timeout(800) });
     return res.ok ? ((await res.json()) as Record<string, unknown>) : null;
   } catch { return null; }
 }
@@ -591,12 +591,48 @@ function runSetupCommand(args: readonly string[]): void {
 
 async function runTuiCommand(args: readonly string[]): Promise<void> {
   const { flags } = parseFlags(args);
+  const stateDir = flags.get("state-dir")?.[0];
+  const configDir = flags.get("config-dir")?.[0];
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...(stateDir === undefined ? {} : { HERDR_BOT_STATE_DIR: stateDir }),
+    ...(configDir === undefined ? {} : { HERDR_BOT_CONFIG_DIR: configDir }),
+  };
+  if (process.stdin.isTTY && process.stdout.isTTY && env.HERDR_BOT_LEGACY_TUI !== "1") {
+    const candidates = [env.HERDR_BOT_TUI_BIN, resolve(import.meta.dir, "../rust/target/release/hc-bot-tui"),
+      resolve(import.meta.dir, "../rust/target/debug/hc-bot-tui")].flatMap((candidate) => {
+      if (!candidate?.trim()) return [];
+      const binary = resolve(candidate);
+      try {
+        accessSync(binary, constants.X_OK);
+        return statSync(binary).isFile() ? [binary] : [];
+      } catch { return []; }
+    });
+    const endpoint = candidates.length ? readEndpoint(resolve(env.HERDR_BOT_STATE_DIR ?? join(homedir(), ".local", "state", "herdr-bot"))) : null;
+    const health = endpoint && isProcessAlive(endpoint.pid) ? await probeHealth(endpoint) : null;
+    if (endpoint && health?.ok === true && health.pid === endpoint.pid && health.generation === endpoint.generation) {
+      const rustArgs = ["chat", "repo", "cwd", "provider", "model", "state-dir", "config-dir"].flatMap((key) => {
+        const value = flags.get(key)?.[0];
+        return value === undefined ? [] : ["--" + key + "=" + value];
+      });
+      for (const binary of candidates) {
+        const result = spawnSync(binary, rustArgs, { stdio: "inherit", env });
+        if (result.error) {
+          if (["ENOENT", "EACCES", "ENOEXEC", "ENOTDIR", "EPERM"].includes((result.error as NodeJS.ErrnoException).code ?? "")) continue;
+          throw result.error;
+        }
+        process.exitCode = result.status ?? (result.signal ? 128 + osConstants.signals[result.signal] : 1);
+        return;
+      }
+    }
+  }
   await runBotTui({
     chatId: flags.get("chat")?.[0],
     repoSlug: flags.get("repo")?.[0],
     cwd: flags.get("cwd")?.[0],
     provider: flags.get("provider")?.[0],
     model: flags.get("model")?.[0],
+    env,
   });
 }
 

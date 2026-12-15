@@ -87,15 +87,16 @@ it("batches Claude thinking before the reply, decodes split UTF-8, and preserves
   const thinkingMs = done?.thinking_ms;
   expect(typeof thinkingMs).toBe("number");
   expect(Number(thinkingMs)).toBeGreaterThanOrEqual(0);
+  const stateless = { session_state: "stateless", session_reused: false };
   expect(transcript.slice(1, -1).map(({ kind, payload }) => ({ kind, payload }))).toEqual([
     { kind: "turn_status", payload: { status: "running", phase: "recalling", provider: "claude", model: "chosen-model" } },
-    { kind: "turn_status", payload: { status: "running", phase: "starting", provider: "claude", model: "chosen-model", recalled_count: 0 } },
-    { kind: "turn_status", payload: { status: "running", phase: "starting", provider: "claude", model: "cli-initial", recalled_count: 0 } },
-    { kind: "turn_status", payload: { status: "running", phase: "thinking", provider: "claude", model: "cli-initial", recalled_count: 0 } },
+    { kind: "turn_status", payload: { status: "running", phase: "starting", provider: "claude", model: "chosen-model", recalled_count: 0, ...stateless } },
+    { kind: "turn_status", payload: { status: "running", phase: "starting", provider: "claude", model: "cli-initial", recalled_count: 0, ...stateless } },
+    { kind: "turn_status", payload: { status: "running", phase: "thinking", provider: "claude", model: "cli-initial", recalled_count: 0, ...stateless } },
     { kind: "thinking_delta", payload: { text: "先检查上下文", index: 0 } },
-    { kind: "turn_status", payload: { status: "running", phase: "streaming", provider: "claude", model: "cli-initial", recalled_count: 0, thinking_ms: thinkingMs } },
+    { kind: "turn_status", payload: { status: "running", phase: "streaming", provider: "claude", model: "cli-initial", recalled_count: 0, thinking_ms: thinkingMs, ...stateless } },
     { kind: "delta", payload: { text: "你好", index: 0 } },
-    { kind: "turn_status", payload: { status: "running", phase: "streaming", provider: "claude", model: "cli-runtime", recalled_count: 0 } },
+    { kind: "turn_status", payload: { status: "running", phase: "streaming", provider: "claude", model: "cli-runtime", recalled_count: 0, ...stateless } },
     { kind: "delta", payload: { text: "！", index: 1 } },
   ]);
   expect(transcript.at(-1)?.kind).toBe("turn_done");
@@ -178,20 +179,24 @@ it("combines Claude partial and assistant tool frames without duplicating starts
   const binary = mockCli(String.raw`
     const read = { type: "tool_use", id: "read", name: "Read", input: { file_path: "fixture.md" } };
     const grep = { type: "tool_use", id: "grep", name: "Grep", input: { pattern: "fixture" } };
+    const bash = { type: "tool_use", id: "bash", name: "Bash", input: { command: "pwd" } };
     emit({ type: "stream_event", event: { type: "content_block_start", content_block: read } });
-    emit({ type: "assistant", message: { content: [read, grep] } });
+    emit({ type: "assistant", message: { content: [read, grep, bash] } });
     emit({ type: "user", message: { content: [
       { type: "tool_result", tool_use_id: "untracked" },
       { type: "tool_result", tool_use_id: "read" },
       { type: "tool_result", tool_use_id: "grep", is_error: true },
+      { type: "tool_result", tool_use_id: "bash" },
     ] } });
     emit({ type: "result", result: "done" });
   `);
   expect(await collect(new ClaudeStreamJsonModelProvider({ binary }))).toEqual([
     { kind: "tool_event", payload: { id: "read", tool: "Read", state: "running" } },
     { kind: "tool_event", payload: { id: "grep", tool: "Grep", state: "running" } },
+    { kind: "tool_event", payload: { id: "bash", tool: "Bash", tool_kind: "command_execution", summary: "pwd", state: "running" } },
     { kind: "tool_event", payload: { id: "read", tool: "Read", state: "done" } },
     { kind: "tool_event", payload: { id: "grep", tool: "Grep", state: "error" } },
+    { kind: "tool_event", payload: { id: "bash", tool: "Bash", tool_kind: "command_execution", state: "done" } },
     { kind: "delta", text: "done" },
   ]);
 });
@@ -294,7 +299,7 @@ it("feeds Codex an ephemeral read-only exec prompt and stitches reasoning and re
     emit({ type: "thread.started", model: "runtime-codex" });
     emit({ type: "item.updated", item: { id: "r", type: "reasoning", text: "检查" } });
     emit({ type: "item.updated", item: { id: "r", type: "reasoning", delta: "日志" } });
-    emit({ type: "item.completed", item: { id: "r", type: "reasoning", text: "检查日志" } });
+    emit({ type: "item.completed", item: { id: "r", type: "reasoning", summary: ["核对", { text: "完成" }], content: [{ text: "检查日志文件" }] } });
     emit({ type: "item.updated", item: { id: "a", type: "agent_message", text: "日" } });
     emit({ type: "item.updated", item: { id: "a", type: "agent_message", delta: "志" } });
     emit({ type: "item.completed", item: { id: "a", type: "agent_message", text: "日志完成" } });
@@ -303,7 +308,9 @@ it("feeds Codex an ephemeral read-only exec prompt and stitches reasoning and re
   `);
   expect(await collect(new CodexExecJsonModelProvider({ binary }), { ...request, effort: "max" })).toEqual([
     { kind: "meta", provider: "codex", model: "runtime-codex" },
-    { kind: "thinking_delta", text: "检查" }, { kind: "thinking_delta", text: "日志" },
+    { kind: "thinking_delta", source: "content", text: "检查" }, { kind: "thinking_delta", source: "content", text: "日志" },
+    { kind: "thinking_delta", source: "summary", text: "核对" }, { kind: "thinking_delta", source: "summary", text: "\n\n完成" },
+    { kind: "thinking_delta", source: "content", text: "文件" },
     { kind: "delta", text: "日" }, { kind: "delta", text: "志" }, { kind: "delta", text: "完成" },
   ]);
   const { argv, input } = invocation();
@@ -332,8 +339,8 @@ it("reports Codex tool starts and outcomes with bounded redacted summaries", asy
   `);
   const summary = ("echo [REDACTED] " + "x".repeat(200)).slice(0, 120);
   expect(await collect(new CodexExecJsonModelProvider({ binary, secrets: ["fixture-secret"] }))).toEqual([
-    { kind: "tool_event", payload: { id: "cmd", tool: "command_execution", summary, state: "running" } },
-    { kind: "tool_event", payload: { id: "cmd", tool: "command_execution", summary, state: "error" } },
+    { kind: "tool_event", payload: { id: "cmd", tool: "command_execution", tool_kind: "command_execution", summary, state: "running" } },
+    { kind: "tool_event", payload: { id: "cmd", tool: "command_execution", tool_kind: "command_execution", summary, state: "error" } },
     { kind: "tool_event", payload: { id: "mcp", tool: "memory_search", state: "running" } },
     { kind: "tool_event", payload: { id: "mcp", tool: "memory_search", state: "error" } },
     { kind: "tool_event", payload: { id: "file", tool: "file_change", summary: "guide.md", state: "done" } },
@@ -371,12 +378,16 @@ it("reports named Antigravity tool calls and results", async () => {
     step({ step_type: "tool_call", tool_name: "read_file", tool_call_id: "read" });
     step({ step_type: "tool_result", name: "read_file", tool_call_id: "read" });
     step({ step_type: "tool_result", tool: "grep_files", is_error: true });
+    step({ step_type: "tool_call", tool_name: "run_command", tool_call_id: "shell" });
+    step({ step_type: "tool_result", tool_call_id: "shell" });
     emit({ event: "result", result: { status: "SUCCESS", response: "done" } });
   `);
   expect(await collect(new AgyStreamJsonModelProvider({ binary }))).toEqual([
     { kind: "tool_event", payload: { id: "read", tool: "read_file", state: "running" } },
     { kind: "tool_event", payload: { id: "read", tool: "read_file", state: "done" } },
     { kind: "tool_event", payload: { tool: "grep_files", state: "error" } },
+    { kind: "tool_event", payload: { id: "shell", tool: "run_command", tool_kind: "command_execution", state: "running" } },
+    { kind: "tool_event", payload: { id: "shell", tool: "run_command", tool_kind: "command_execution", state: "done" } },
     { kind: "delta", text: "done" },
   ]);
 });

@@ -35,6 +35,7 @@ const WHENCE_PROBE_SCRIPT = [
 
 const MAX_HERDR_JSON_BYTES = 1_048_576;
 const DEFAULT_CACHE_TTL_MS = 30_000;
+const DEFAULT_SHELL_CACHE_TTL_MS = 5 * 60_000;
 const DEFAULT_SHELL_PROBE_TIMEOUT_MS = 1_500;
 const MAX_CACHE_ENTRIES = 64;
 const SAFE_SINGLE_LINE = /^[^\x00-\x1f\x7f]+$/u;
@@ -69,7 +70,7 @@ export type ShellProbeResult = Readonly<Partial<Record<BuiltinCliAgentId, ShellC
 export type ShellProbeFn = (
   commands: readonly BuiltinCliAgentId[],
   context: { readonly homeDir: string; readonly cwd: string; readonly timeoutMs: number },
-) => ShellProbeResult;
+) => ShellProbeResult | undefined;
 export interface DiscoverHerdrAgentsOptions {
   readonly botId?: string; readonly herdrAppHome?: string; readonly homeDir?: string; readonly pathEnv?: string;
   readonly botAgents?: Readonly<Record<string, BotAgentLaunchConfig | undefined>>;
@@ -82,6 +83,7 @@ export interface DiscoverHerdrAgentsOptions {
 }
 
 const discoveryCache = new Map<string, { readonly expiresAt: number; readonly result: HerdrAgentDiscoveryResult }>();
+const shellProbeCache = new Map<string, { mtime: number | null; expiresAt: number; result: ShellProbeResult }>();
 const callbackIds = new WeakMap<Function, number>();
 let nextCallbackId = 1;
 
@@ -92,7 +94,10 @@ function callbackToken(fn: Function | undefined): string {
   return "fn#" + id;
 }
 
-export function clearHerdrAgentDiscoveryCache(): void { discoveryCache.clear(); }
+export function clearHerdrAgentDiscoveryCache(): void {
+  discoveryCache.clear();
+  shellProbeCache.clear();
+}
 export function isBuiltinCliAgentId(value: string): value is BuiltinCliAgentId { return Object.hasOwn(BUILTIN_CLI_PROTOCOLS, value); }
 export function isCliAgentProtocol(value: string): value is CliAgentProtocol { return (CLI_AGENT_PROTOCOLS as readonly string[]).includes(value); }
 export function resolveBuiltinCliAlias(key: string): BuiltinCliAgentId | undefined {
@@ -256,12 +261,15 @@ export function parseShellProbeOutput(stdout: string): ShellProbeResult {
 function defaultProbeShell(
   _commands: readonly BuiltinCliAgentId[],
   context: { readonly homeDir: string; readonly cwd: string; readonly timeoutMs: number },
-): ShellProbeResult {
+): ShellProbeResult | undefined {
   const env = context.homeDir !== homedir() ? { ...process.env, HOME: context.homeDir, ZDOTDIR: context.homeDir } : process.env;
   const result = spawnSync("/bin/zsh", ["-lic", WHENCE_PROBE_SCRIPT], {
     cwd: context.cwd, stdio: ["ignore", "pipe", "pipe"], timeout: context.timeoutMs, encoding: "utf8", maxBuffer: 256 * 1024, env,
   });
-  return result.error || typeof result.stdout !== "string" || !result.stdout ? {} : parseShellProbeOutput(result.stdout);
+  const stdout = result.stdout;
+  if (result.error || result.status !== 0 || typeof stdout !== "string"
+    || !stdout.includes(WHENCE_BEGIN) || !stdout.includes(WHENCE_END)) return;
+  return parseShellProbeOutput(stdout);
 }
 
 function createLaunchRecord(input: {
@@ -382,6 +390,29 @@ const resolveTrustedCwd = (homeDir: string): string => {
   try { return statSync(homeDir).isDirectory() ? homeDir : "/"; } catch { return "/"; }
 };
 
+function resolveShellProbe(options: DiscoverHerdrAgentsOptions, homeDir: string, shellDir: string, pathEnv: string,
+  mtime: number | null, now: number): { expiresAt: number; result: ShellProbeResult } {
+  const ttl = options.cacheTtlMs ?? DEFAULT_SHELL_CACHE_TTL_MS;
+  const timeoutMs = options.shellProbeTimeoutMs ?? DEFAULT_SHELL_PROBE_TIMEOUT_MS;
+  const key = JSON.stringify([homeDir, shellDir, pathEnv, callbackToken(options.probeShell), callbackToken(options.statMtime), timeoutMs]);
+  const useCache = !options.disableCache && ttl > 0;
+  const previous = useCache ? shellProbeCache.get(key) : undefined;
+  if (previous?.mtime === mtime && previous.expiresAt > now) return previous;
+  const result = (options.probeShell ?? defaultProbeShell)(BUILTIN_CLI_AGENT_IDS, {
+    homeDir, cwd: resolveTrustedCwd(homeDir), timeoutMs,
+  });
+  // Keep the last valid launcher during a failed probe and retry on a shorter interval.
+  const entry = { mtime, expiresAt: now + (result ? ttl : Math.min(ttl, DEFAULT_CACHE_TTL_MS)), result: result ?? previous?.result ?? {} };
+  if (useCache) {
+    if (shellProbeCache.size >= MAX_CACHE_ENTRIES && !previous) {
+      const oldest = shellProbeCache.keys().next().value;
+      if (oldest !== undefined) shellProbeCache.delete(oldest);
+    }
+    shellProbeCache.set(key, entry);
+  }
+  return entry;
+}
+
 export function discoverHerdrAgents(options: DiscoverHerdrAgentsOptions = {}): HerdrAgentDiscoveryResult {
   const botId = options.botId ?? "main";
   const isMain = botId === "main";
@@ -395,13 +426,16 @@ export function discoverHerdrAgents(options: DiscoverHerdrAgentsOptions = {}): H
   const hasMockFs = options.detectExecutable !== undefined || options.readJsonFile !== undefined || options.statMtime !== undefined;
   // Non-main isolated bots are ALWAYS forbidden from running login shell wrappers.
   const allowShell = isMain && (options.allowShellLauncher ?? (options.probeShell !== undefined || !hasMockFs));
+  const shellDir = homeDir === homedir() ? process.env.ZDOTDIR || homeDir : homeDir;
+  const shellMtime = allowShell ? statMtime(join(shellDir, ".zshrc")) ?? null : null;
   const programsPath = herdrAppHome ? join(herdrAppHome, "programs.json") : undefined;
   const sharedPath = herdrAppHome ? join(herdrAppHome, "shared.json") : undefined;
   const cacheKey = JSON.stringify([
     botId, herdrAppHome ?? "", homeDir, pathEnv, allowShell,
-    allowShell ? (statMtime(join(homeDir, ".zshrc")) ?? null) : null,
+    allowShell ? shellDir : null, shellMtime, options.shellProbeTimeoutMs ?? null, options.cacheTtlMs ?? null,
     programsPath ? (statMtime(programsPath) ?? null) : null, sharedPath ? (statMtime(sharedPath) ?? null) : null,
-    options.botAgents ?? null, callbackToken(options.readJsonFile), callbackToken(options.probeShell), callbackToken(options.detectExecutable),
+    options.botAgents ?? null, callbackToken(options.readJsonFile), callbackToken(options.probeShell),
+    callbackToken(options.detectExecutable), callbackToken(options.statMtime),
   ]);
   if (!options.disableCache && cacheTtlMs > 0) {
     const cached = discoveryCache.get(cacheKey);
@@ -410,11 +444,8 @@ export function discoverHerdrAgents(options: DiscoverHerdrAgentsOptions = {}): H
 
   const programsMap = programsPath ? parseProgramsJson(readJson(programsPath)) : new Map<string, ParsedProgramEntry>();
   const menuMap = sharedPath ? parseSharedMenuAgents(readJson(sharedPath)) : new Map<string, HerdrMenuAgentMeta>();
-  const shellProbe: ShellProbeResult = allowShell
-    ? (options.probeShell ?? defaultProbeShell)(BUILTIN_CLI_AGENT_IDS, {
-        homeDir, cwd: resolveTrustedCwd(homeDir), timeoutMs: options.shellProbeTimeoutMs ?? DEFAULT_SHELL_PROBE_TIMEOUT_MS,
-      })
-    : {};
+  const shell = allowShell ? resolveShellProbe(options, homeDir, shellDir, pathEnv, shellMtime, now) : undefined;
+  const shellProbe = shell?.result ?? {};
 
   const launchesMutable: Record<BuiltinCliAgentId, ResolvedCliLaunch | undefined> = {
     claude: undefined, "claude-carbon": undefined, codex: undefined, agy: undefined, gemini: undefined,
@@ -479,7 +510,7 @@ export function discoverHerdrAgents(options: DiscoverHerdrAgentsOptions = {}): H
       const oldestKey = discoveryCache.keys().next().value;
       if (oldestKey !== undefined) discoveryCache.delete(oldestKey);
     }
-    discoveryCache.set(cacheKey, { expiresAt: now + cacheTtlMs, result });
+    discoveryCache.set(cacheKey, { expiresAt: Math.min(now + cacheTtlMs, shell?.expiresAt ?? Infinity), result });
   }
   return result;
 }

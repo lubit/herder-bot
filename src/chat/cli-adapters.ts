@@ -4,7 +4,7 @@ import { findExecutableInPath, type ResolvedCliLaunch } from "../core/herdr-agen
 import { resolveEffectiveEffort, type ModelEffort } from "../core/model-effort.ts";
 import { redactText } from "../core/redact.ts";
 import {
-  asObject as jsonObject, asText, errorMessage, killProcessTree, readJsonLines, spawnCliProcess, STDERR_TAIL_BYTES,
+  asObject as jsonObject, asText, codexToolEvent, createCodexReasoning, errorMessage, killProcessTree, readJsonLines, spawnCliProcess, STDERR_TAIL_BYTES,
   type CliProcessOptions, type FrameParserFactory,
 } from "./cli-session-pool.ts";
 import type { ModelProvider, ModelStreamChunk, ModelStreamRequest } from "./contracts.ts";
@@ -146,7 +146,7 @@ function frameError(frame: JsonObject): string {
   return asText(jsonObject(frame.error)?.message) || asText(frame.error) || asText(frame.message);
 }
 
-export function streamJsonParser(provider: string): ModelFrameParser {
+export function streamJsonParser(provider: string, secrets?: readonly string[]): ModelFrameParser {
   let partial = "";
   let emittedText = false;
   let emittedThinking = false;
@@ -157,7 +157,12 @@ export function streamJsonParser(provider: string): ModelFrameParser {
     const tool = asText(entry.name);
     if (!tool || (id && toolNames.has(id))) return [];
     if (id) toolNames.set(id, tool);
-    return [{ kind: "tool_event", payload: { ...(id ? { id } : {}), tool, state: "running" } }];
+    const command = tool === "Bash" ? asText(jsonObject(entry.input)?.command) : "";
+    const summary = redactText(stripVTControlCharacters(command), secrets).slice(0, 120);
+    return [{ kind: "tool_event", payload: {
+      ...(id ? { id } : {}), tool, ...(tool === "Bash" ? { tool_kind: "command_execution" } : {}),
+      ...(summary ? { summary } : {}), state: "running",
+    } }];
   };
   const delta = (text: string): ModelStreamChunk[] => {
     if (!text) return [];
@@ -217,7 +222,9 @@ export function streamJsonParser(provider: string): ModelFrameParser {
         if (entry?.type !== "tool_result") continue;
         const id = asText(entry.tool_use_id);
         const tool = toolNames.get(id);
-        if (tool) chunks.push({ kind: "tool_event", payload: { id, tool, state: entry.is_error === true ? "error" : "done" } });
+        if (tool) chunks.push({ kind: "tool_event", payload: {
+          id, tool, ...(tool === "Bash" ? { tool_kind: "command_execution" } : {}), state: entry.is_error === true ? "error" : "done",
+        } });
       }
       return { chunks };
     }
@@ -235,6 +242,7 @@ export function streamJsonParser(provider: string): ModelFrameParser {
 
 function codexJsonParser(secrets?: readonly string[]): ModelFrameParser {
   const seen = new Map<string, string>();
+  const reasoning = createCodexReasoning();
   return (frame) => {
     if (frame.type === "error" || frame.type === "turn.failed") {
       throw new Error(frameError(frame) || "reported a failed turn");
@@ -242,34 +250,31 @@ function codexJsonParser(secrets?: readonly string[]): ModelFrameParser {
     if (frame.type === "turn.completed") return { completed: true, chunks: [] };
     if (frame.type === "thread.started" || frame.type === "turn.started") return { chunks: modelMetadata("codex", frame.model) };
     const item = jsonObject(frame.item);
-    if ((item?.type === "command_execution" || item?.type === "mcp_tool_call" || item?.type === "file_change")
-      && (frame.type === "item.started" || frame.type === "item.completed")) {
-      const id = asText(item.id);
-      const tool = asText(item.tool) || asText(item.name) || item.type;
-      const paths = Array.isArray(item.changes) ? item.changes.map((change) => asText(jsonObject(change)?.path)).filter(Boolean) : [];
-      const description = asText(item.command) || asText(item.path) || paths.join(", ");
-      const summary = redactText(stripVTControlCharacters(description), secrets).slice(0, 120);
-      const failed = item.status === "failed" || (typeof item.exit_code === "number" && item.exit_code > 0);
-      return { chunks: [{ kind: "tool_event", payload: {
-        ...(id ? { id } : {}), tool, ...(summary ? { summary } : {}),
-        state: frame.type === "item.started" ? "running" : failed ? "error" : "done",
-      } }] };
+    if (!item) return;
+    if (frame.type === "item.started" || frame.type === "item.completed") {
+      const tool = codexToolEvent(frame.type === "item.started", item, secrets);
+      if (tool) return { chunks: [tool] };
     }
-    if ((item?.type !== "agent_message" && item?.type !== "reasoning")
-      || (frame.type !== "item.updated" && frame.type !== "item.completed")) return;
+    if (item.type === "reasoning" && frame.type === "item.started") return { chunks: [{ kind: "thinking_delta", text: "" }] };
+    if (frame.type !== "item.updated" && frame.type !== "item.completed") return;
     const id = asText(item.id);
+    const incremental = asText(item.delta) || asText(frame.delta);
+    if (item.type === "reasoning") return { chunks: incremental
+      ? reasoning.append(id, "content", 0, incremental) : reasoning.snapshot(item) };
+    if (item.type !== "agent_message" && item.type !== "agentMessage") return;
     const previous = seen.get(id) ?? "";
     const snapshot = asText(item.text);
-    const text = asText(item.delta) || asText(frame.delta)
+    const text = incremental
       || (snapshot.startsWith(previous) ? snapshot.slice(previous.length) : frame.type === "item.updated" ? snapshot : "");
     if (!text) return;
     seen.set(id, previous + text);
-    return { chunks: [{ kind: item.type === "reasoning" ? "thinking_delta" : "delta", text }] };
+    return { chunks: [{ kind: "delta", text }] };
   };
 }
 
-export function agyJsonParser(): ModelFrameParser {
+export function agyJsonParser(secrets?: readonly string[]): ModelFrameParser {
   let emittedText = false;
+  const toolNames = new Map<string, string>();
   const delta = (text: string): ModelStreamChunk[] => {
     if (!text) return [];
     emittedText = true;
@@ -284,11 +289,17 @@ export function agyJsonParser(): ModelFrameParser {
       const thinking = asText(step?.thinking_delta) || (stepType === "thinking" || stepType === "thought" ? text : "");
       const chunks: ModelStreamChunk[] = thinking ? [{ kind: "thinking_delta", text: thinking }] : [];
       if (step && (stepType === "tool_call" || stepType === "tool_result")) {
-        const tool = asText(step.tool_name) || asText(step.name) || asText(step.tool);
         const id = asText(step.tool_call_id) || asText(step.tool_use_id) || asText(step.id) || asText(step.step_id);
+        const tool = asText(step.tool_name) || asText(step.name) || asText(step.tool) || toolNames.get(id);
+        if (id && tool && stepType === "tool_call") toolNames.set(id, tool);
+        if (stepType === "tool_result") toolNames.delete(id);
+        const input = jsonObject(step.input) ?? jsonObject(step.args) ?? jsonObject(step.parameters);
+        const command = tool === "run_command" ? asText(input?.command) || asText(step.command) : "";
+        const summary = redactText(stripVTControlCharacters(command), secrets).slice(0, 120);
         const failed = step.is_error === true || step.status === "ERROR" || step.status === "failed" || Boolean(asText(step.error));
         if (tool) chunks.push({ kind: "tool_event", payload: {
-          ...(id ? { id } : {}), tool, state: stepType === "tool_call" ? "running" : failed ? "error" : "done",
+          ...(id ? { id } : {}), tool, ...(tool === "run_command" ? { tool_kind: "command_execution" } : {}),
+          ...(summary ? { summary } : {}), state: stepType === "tool_call" ? "running" : failed ? "error" : "done",
         } });
       }
       if (stepType === "agent_response" || !stepType) chunks.push(...delta(text));
@@ -329,7 +340,7 @@ export class ClaudeStreamJsonModelProvider implements ModelProvider {
   stream(request: ModelStreamRequest, signal?: AbortSignal): AsyncIterable<ModelStreamChunk> {
     const args = claudeStreamArgs(request.model ?? "", request.frozenPrefix, this.options, request.effort);
     return streamCli(this.id, this.options.launch ?? this.options.binary ?? "claude", args, streamJsonInput(buildClaudePromptBody(request)),
-      streamJsonParser(this.id), this.options, signal);
+      streamJsonParser(this.id, this.options.secrets), this.options, signal);
   }
 }
 
@@ -357,6 +368,6 @@ export class AgyStreamJsonModelProvider implements ModelProvider {
     const launch = this.options.launch ?? this.options.binary ?? findAgy(this.options.env?.PATH) ?? "agy";
     const fullPrompt = request.frozenPrefix + "\n\n" + buildClaudePromptBody(request);
     const args = [...agyStreamArgs(request.model ?? "", request.effort), "-p=" + fullPrompt];
-    return streamCli(this.id, launch, args, "", agyJsonParser(), this.options, signal);
+    return streamCli(this.id, launch, args, "", agyJsonParser(this.options.secrets), this.options, signal);
   }
 }

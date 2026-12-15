@@ -138,7 +138,7 @@ function createChatRuntime(
       });
       void hub.deliver({ channel: localAdapter.id, chat_id: chatId, event }).catch(() => undefined);
     },
-    onOpenSession: ({ chatId, reset }) => {
+    onOpenSession: ({ chatId, reset, provider, model, effort }) => {
       if (signal.aborted) return;
       const runtime = runtimes.forChat(chatId);
       if (reset) runtime.providers.closeChat(chatId);
@@ -147,7 +147,7 @@ function createChatRuntime(
       void runtime.brain.getFrozenPrefix(chatId)
         .then((prefix) => {
           if (!signal.aborted && pendingWarmups.get(chatId) === warmup) {
-            runtime.providers.warm({ chatId, frozenPrefix: prefix.content, prefixHash: prefix.hash });
+            runtime.providers.warm({ chatId, provider, model, effort, frozenPrefix: prefix.content, prefixHash: prefix.hash });
           }
         })
         .catch(() => undefined)
@@ -176,6 +176,7 @@ function createChatRuntime(
     configDir: config.configDir,
     memoryDir: config.memoryDir,
     secrets,
+    controlPlane,
     deliverPendingAnswers: () => supervisor.deliverPendingAnswers(),
     stopWorker: (workId) => dispatcher.control(workId, { kind: "kill" }),
     endpointPath: join(config.stateDir, "endpoint.json"),

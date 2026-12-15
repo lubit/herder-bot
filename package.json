@@ -8,6 +8,7 @@
     "hc-bot-wrap": "./bin/hc-bot-wrap.ts"
   },
   "scripts": {
+    "build:tui": "cargo build --release --manifest-path rust/Cargo.toml",
     "test": "bun test",
     "test:coverage": "bun test --coverage",
     "typecheck": "bun x tsc --noEmit",

@@ -41,6 +41,7 @@ declare module "bun:test" {
   export interface Matchers<T> {
     toBe(expected: T): void;
     toEqual(expected: unknown): void;
+    toMatchObject(expected: object): void;
     toStrictEqual(expected: unknown): void;
     toBeTruthy(): void;
     toBeFalsy(): void;
@@ -89,6 +90,7 @@ declare namespace Bun {
     unix?: string;
     fetch(req: Request, server: Server<Data>): Response | Promise<Response> | undefined;
     websocket?: {
+      idleTimeout?: number;
       open?(ws: ServerWebSocket<Data>): void | Promise<void>;
       message(ws: ServerWebSocket<Data>, message: string | Buffer): void | Promise<void>;
       close?(ws: ServerWebSocket<Data>, code: number, reason: string): void | Promise<void>;
@@ -97,6 +99,18 @@ declare namespace Bun {
 
   export function serve<Data = unknown>(options: ServeOptions<Data>): Server<Data>;
   export function sleep(ms: number): Promise<void>;
+
+  export interface Terminal {
+    write(data: string | Uint8Array): number;
+    close(): void;
+  }
+
+  export function spawn(command: string[], options: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    signal?: AbortSignal;
+    terminal: { cols?: number; rows?: number; data(terminal: Terminal, bytes: Uint8Array): void };
+  }): { readonly exited: Promise<number>; readonly terminal?: Terminal };
 }
 
 interface ImportMeta {

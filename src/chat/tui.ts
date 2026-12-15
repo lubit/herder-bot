@@ -218,9 +218,12 @@ interface ActiveTurn {
 interface DaemonSession {
   readonly endpoint: EndpointFile;
   readonly api: DaemonRequest;
-  cursor: number | null;
   events?: ReturnType<typeof connectTuiEvents>;
+  subscribedCursor?: ChatCursor;
+  connecting?: { readonly cursor: ChatCursor; readonly ready: Promise<void> };
 }
+
+interface ChatCursor { seq: number | null; }
 
 type ItemAction = Parameters<typeof actOnOrcaItem>[1]["action"];
 const ITEM_ACTIONS = ["approve", "start", "defer", "close", "cancel"] as const satisfies readonly ItemAction[];
@@ -350,6 +353,8 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
   let turnsExecuted = 0, commandsExecuted = 0;
   let rl: Interface | undefined, registryRef: ReturnType<typeof createProviderRegistry> | undefined;
   let remote: DaemonSession | undefined, activeTurn: ActiveTurn | undefined;
+  let chatCursor: ChatCursor = { seq: null };
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 
   const status = (state: "idle" | "working") => { output.write(formatOsc7501(state)); };
   const errorLine = (error: unknown) => "Error: " + (error instanceof Error ? error.message : String(error));
@@ -418,41 +423,81 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
     };
 
     const receiveRemote = (session: DaemonSession, event: ChatEventRecord) => {
-      if (remote !== session || event.chat_id !== chatId || !Number.isSafeInteger(event.seq) || event.seq <= (session.cursor ?? 0)) return;
-      session.cursor = event.seq;
+      if (exiting || remote !== session || event.chat_id !== chatId || !Number.isSafeInteger(event.seq) || event.seq <= (chatCursor.seq ?? 0)) return;
+      chatCursor.seq = event.seq;
       receive(event);
     };
 
-    const refreshDaemon = async () => {
-      if (remote?.events?.isOpen()) return remote;
-      const endpoint = await detectLiveEndpoint(config.stateDir, fetchImpl);
-      if (endpoint && remote && endpoint.pid === remote.endpoint.pid && endpoint.port === remote.endpoint.port
-        && endpoint.generation === remote.endpoint.generation && endpoint.token === remote.endpoint.token) return remote;
-      remote?.events?.close();
-      remote = endpoint ? { endpoint, api: daemonRequest(endpoint, fetchImpl), cursor: null } : undefined;
-      return remote;
+    let discovering: Promise<DaemonSession | undefined> | undefined;
+    const refreshDaemon = () => {
+      if (remote?.events?.isOpen()) return Promise.resolve(remote);
+      return discovering ??= detectLiveEndpoint(config.stateDir, fetchImpl).then((endpoint) => {
+        if (!endpoint || exiting) return undefined;
+        if (remote && endpoint.pid === remote.endpoint.pid && endpoint.port === remote.endpoint.port
+          && endpoint.generation === remote.endpoint.generation && endpoint.token === remote.endpoint.token) return remote;
+        const previous = remote;
+        remote = { endpoint, api: daemonRequest(endpoint, fetchImpl) };
+        previous?.events?.close();
+        return remote;
+      }).finally(() => { discovering = undefined; });
     };
 
-    const subscribe = async (session: DaemonSession) => {
-      session.cursor = await latestSeq(db, session.api, chatId);
-      if (session.cursor === null) { session.events?.close(); return; }
-      if (bot.botId !== "main" && !store.getChat(chatId)) store.ensureChat({ chat_id: chatId, bot_id: bot.botId });
-      if (session.events?.isOpen() && session.events.send({ type: "subscribe", chat_id: chatId, after_seq: session.cursor })) return;
-      session.events = connectTuiEvents(
-        session.endpoint, options.webSocketImpl ?? WebSocket, chatId, session.cursor,
-        (event) => receiveRemote(session, event),
-        (synced, subscribedChatId) => { if (remote === session && subscribedChatId === chatId) models.sync(synced); },
-      );
-      await session.events.ready;
+    let reconnectDelay = 250;
+    const scheduleReconnect = () => {
+      if (!terminal || exiting || reconnectTimer) return;
+      reconnectTimer = setTimeout(async () => {
+        reconnectTimer = undefined;
+        if (exiting) return;
+        try {
+          const session = await refreshDaemon();
+          if (session) await subscribe(session);
+        } catch { /* HTTP fallback remains available while the stream reconnects. */ }
+        if (!remote?.events?.isOpen()) scheduleReconnect();
+      }, reconnectDelay);
+      reconnectTimer.unref?.();
+      reconnectDelay = Math.min(5_000, reconnectDelay * 2);
+    };
+
+    const subscribe = (session: DaemonSession): Promise<void> => {
+      const cursor = chatCursor, targetChat = chatId;
+      if (session.connecting?.cursor === cursor) return session.connecting.ready;
+      if (session.subscribedCursor === cursor && session.events?.isOpen()) return Promise.resolve();
+      const connect = async () => {
+        const afterSeq = cursor.seq ?? await latestSeq(db, session.api, targetChat);
+        if (exiting || session !== remote || cursor !== chatCursor || afterSeq === null) return;
+        cursor.seq ??= afterSeq;
+        if (bot.botId !== "main" && !store.getChat(targetChat)) store.ensureChat({ chat_id: targetChat, bot_id: bot.botId });
+        const frames = { chat_id: targetChat, after_seq: cursor.seq };
+        if (session.events?.isOpen() && session.events.send({ type: "subscribe", ...frames })) {
+          session.subscribedCursor = cursor;
+          return;
+        }
+        session.events?.close();
+        const events = connectTuiEvents(
+          session.endpoint, options.webSocketImpl ?? WebSocket, targetChat, cursor.seq,
+          (event) => receiveRemote(session, event),
+          (synced, subscribedChatId) => { if (!exiting && remote === session && subscribedChatId === chatId) models.sync(synced); },
+        );
+        session.events = events;
+        session.subscribedCursor = cursor;
+        void events.closed.then(() => { if (remote === session && session.events === events) scheduleReconnect(); });
+        if (await events.ready) reconnectDelay = 250;
+      };
+      const ready = connect().finally(() => {
+        if (session.connecting?.ready === ready) session.connecting = undefined;
+      });
+      session.connecting = { cursor, ready };
+      return ready;
     };
 
     const sendDaemon = async (session: DaemonSession, turn: ActiveTurn) => {
-      const { api, events } = session;
+      const { api } = session;
       const request = turn.request;
       turn.cancel = (turn_id) => {
         const body = { chat_id: request.chat_id, turn_id };
-        if (events?.isOpen() && events.send({ type: "chat_cancel", ...body })) return;
-        void api("/v1/chat/cancel", 5_000, body).catch((error) => {
+        const current = remote ?? session;
+        if (current.events?.isOpen() && current.events.send({ type: "chat_cancel", ...body })) return;
+        void current.api("/v1/chat/cancel", 5_000, body).catch((error) => {
           if (activeTurn === turn && !turn.done) turn.renderer.notice(clean(errorLine(error)));
         });
       };
@@ -465,16 +510,19 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
       }
       usedDaemon = true;
       const deadline = Date.now() + (options.turnTimeoutMs ?? defaults.timeout_ms + 5_000);
-      if (!turn.done && events?.isOpen()) {
-        const { promise, resolve } = Promise.withResolvers<void>();
-        const timeout = setTimeout(resolve, Math.max(0, deadline - Date.now()));
-        try { await Promise.race([turn.completion.promise, events.closed, promise]); }
-        finally { clearTimeout(timeout); }
-      }
       while (!turn.done && Date.now() < deadline) {
-        const page = await readEvents(api, chatId, session.cursor ?? 0, 200, Math.min(1_500, Math.max(1, deadline - Date.now())))
+        const current = remote ?? session;
+        const events = current.events;
+        if (events?.isOpen()) {
+          const { promise, resolve } = Promise.withResolvers<void>();
+          const timeout = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+          try { await Promise.race([turn.completion.promise, events.closed, promise]); }
+          finally { clearTimeout(timeout); }
+          continue;
+        }
+        const page = await readEvents(current.api, request.chat_id, chatCursor.seq ?? 0, 200, Math.min(1_500, Math.max(1, deadline - Date.now())))
           .catch(() => null);
-        for (const event of page?.events ?? []) receiveRemote(session, { ...event, chat_id: event.chat_id ?? chatId });
+        for (const event of page?.events ?? []) receiveRemote(current, { ...event, chat_id: event.chat_id ?? request.chat_id });
         if (!turn.done && page?.events?.length !== 200) {
           await Bun.sleep(Math.max(0, Math.min(options.pollIntervalMs ?? 25, deadline - Date.now())));
         }
@@ -506,7 +554,10 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
     });
 
     const initialDaemon = await refreshDaemon();
-    if (initialDaemon && terminal) await subscribe(initialDaemon);
+    if (initialDaemon && terminal) {
+      await subscribe(initialDaemon);
+      if (!initialDaemon.events?.isOpen()) scheduleReconnect();
+    }
     status("idle");
     writeLine([bot.name + " TUI", "Thread " + chatId, engineLabel(models.current()), initialDaemon ? "daemon" : "local",
       "Needs you " + bot.needsYouCount,
@@ -538,9 +589,9 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
       renderer.start();
       try {
         const daemon = await refreshDaemon();
-        if (daemon?.cursor === null) await subscribe(daemon);
+        if (daemon) await subscribe(daemon);
         if (turn.cancelling) return;
-        if (daemon && daemon.cursor !== null) {
+        if (daemon && chatCursor.seq !== null) {
           models.consumeNotice(override);
           await sendDaemon(daemon, turn);
         } else {
@@ -592,8 +643,11 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
         const next = name || bot.botId !== "main" ? bot.botId + ":" + thread : thread;
         if (next === bot.homeChat.chatId || next.length > 128 || /\p{Cc}/u.test(next)) throw new Error("Invalid thread name");
         db.transaction(() => store.ensureChat({ chat_id: next, bot_id: bot.botId, scope_repo: repoSlug })).immediate();
-        chatId = next;
-        if (remote) await subscribe(remote);
+        if (chatId !== next) {
+          chatId = next;
+          chatCursor = { seq: null };
+          if (remote) await subscribe(remote);
+        }
         return "Switched to new thread: " + chatId;
       },
       "/dispatch": async (arg) => {
@@ -668,7 +722,7 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
     }
     return Object.freeze({ chatId, turnsExecuted, commandsExecuted, usedDaemon });
   } finally {
-    exiting = true; spinner.stop(); remote?.events?.close();
+    exiting = true; clearTimeout(reconnectTimer); spinner.stop(); remote?.events?.close();
     if (styler.color) output.write("\x1b[0m");
     registryRef?.closeAll(); status("idle"); rl?.close(); db.close();
   }

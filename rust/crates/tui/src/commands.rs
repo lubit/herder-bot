@@ -1,0 +1,1618 @@
+use std::path::{Path, PathBuf};
+
+use herdr_bot_protocol::{
+    BoardBotEntry, ChatEventRecord, ChatTurnRecord, DaemonClient, EvolutionStatsReport,
+    ModelCatalog, ModelSelection, ModelSelectionPatch, OrcaBoardResponse, OrcaItemActionRequest,
+    RunAnswerRequest, RunCancelRequest, RunSnapshotView, SelectModelRequest, WorkerDispatchRequest,
+    WorkerKeepRequest,
+};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+
+use crate::markdown::render_markdown;
+use crate::text::{
+    Palette, display_width, single_line, strip_vt, truncate_display_width, wrap_styled_line,
+};
+use crate::thinking::ThinkingMode;
+
+pub const HELP_TEXT: &str = "\
+Commands
+  /board             Show Needs you, In progress, Planned and Closed
+  /act <approve|start|defer|close|cancel> <#shortId|itemId> [choice]
+  /workers           List active and recent Workers
+  /runs [open|all]           List orchestration runs for this bot
+  /run <run_id>              Show run dispatches and questions
+  /answer <Q#|qid> <reply>   Answer a worker question (choice # or text)
+  /keep <work_id|#N>         Keep a worker terminal and prevent reaping
+  /cancel <run_id|disp_id>   Cancel a run or dispatch (kept workers stay)
+  /recall [query]    Recall pitfalls and search memory for this repo
+  /skills            List skills and their autonomy levels
+  /stats             Show evolution stats
+  /backfill [days]   Import local agent history (default 14 days)
+  /new [thread]      Open a new thread
+  /model             Show or switch agent, model and effort
+  /agent <id>        Switch agents and restore its saved model
+  /effort <level>    Set reasoning effort (or default)
+  /dispatch [agent] <repo_or_path> <task...>
+  /thinking [summary|on|off] Show or toggle thinking mode (default: summary)
+  /stop              Cancel the current reply
+  /help              Show available commands
+  /exit              Exit Herdr Bot TUI";
+
+const MODEL_USAGE: &[&str] = &[
+    "/model agent <id>  或  /agent <id>",
+    "/model model <name|default>  或  /model set <name|default>",
+    "/model effort <low|medium|high|xhigh|max|default>  或  /effort <level|default>",
+    "/model reset",
+    "/model <agent> [model] [effort]",
+];
+
+const KNOWN_PROVIDERS: &[&str] = &[
+    "auto",
+    "gateway",
+    "claude",
+    "claude-carbon",
+    "codex",
+    "agy",
+    "gemini",
+    "deterministic",
+];
+
+const WORKER_AGENTS: &[&str] = &["codex", "claude", "claude-carbon", "agy", "gemini"];
+
+pub fn normalize_provider(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "antigravity" {
+        "agy".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn normalize_effort(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "default" | "auto" | "none" | "-" => Some(String::new()),
+        "low" | "medium" | "high" | "xhigh" | "max" => Some(raw.trim().to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+pub fn parse_model_patch(command: &str, arg: &str) -> Result<ModelSelectionPatch, String> {
+    let trimmed = arg.trim();
+    match command {
+        "/agent" => {
+            let p = normalize_provider(trimmed);
+            if !KNOWN_PROVIDERS.contains(&p.as_str()) {
+                return Err(format!(
+                    "Usage: {}. Run /model for available agents.",
+                    MODEL_USAGE[0]
+                ));
+            }
+            Ok(ModelSelectionPatch {
+                provider: Some(p),
+                model: None,
+                effort: None,
+            })
+        }
+        "/effort" => {
+            let eff = normalize_effort(trimmed)
+                .ok_or_else(|| format!("Usage: {}", MODEL_USAGE[2]))?;
+            Ok(ModelSelectionPatch {
+                provider: None,
+                model: None,
+                effort: Some(eff),
+            })
+        }
+        "/model" => {
+            let mut split = trimmed.splitn(2, char::is_whitespace);
+            let sub = split.next().unwrap_or("").trim();
+            let val = split.next().unwrap_or("").trim();
+            match sub {
+                "agent" => parse_model_patch("/agent", val),
+                "effort" => parse_model_patch("/effort", val),
+                "model" | "set" => {
+                    if val.is_empty() {
+                        return Err(format!("Usage: {}", MODEL_USAGE[1]));
+                    }
+                    let model = if val == "default" || val == "-" {
+                        String::new()
+                    } else {
+                        val.to_string()
+                    };
+                    Ok(ModelSelectionPatch {
+                        provider: None,
+                        model: Some(model),
+                        effort: None,
+                    })
+                }
+                "reset" => {
+                    if !val.is_empty() {
+                        return Err(format!("Usage: {}", MODEL_USAGE[3]));
+                    }
+                    Ok(ModelSelectionPatch {
+                        provider: Some("auto".to_string()),
+                        model: Some(String::new()),
+                        effort: Some(String::new()),
+                    })
+                }
+                _ => {
+                    let provider = normalize_provider(sub);
+                    if !KNOWN_PROVIDERS.contains(&provider.as_str()) {
+                        return Err(format!(
+                            "Usage: {}. Run /model for available agents.",
+                            MODEL_USAGE[0]
+                        ));
+                    }
+                    if val.is_empty() {
+                        return Ok(ModelSelectionPatch {
+                            provider: Some(provider),
+                            model: None,
+                            effort: None,
+                        });
+                    }
+                    let tokens: Vec<&str> = val.split_whitespace().collect();
+                    if tokens.len() == 2
+                        && let Some(eff) = normalize_effort(tokens[1])
+                    {
+                        let model = if tokens[0] == "default" || tokens[0] == "-" {
+                            String::new()
+                        } else {
+                            tokens[0].to_string()
+                        };
+                        return Ok(ModelSelectionPatch {
+                            provider: Some(provider),
+                            model: Some(model),
+                            effort: Some(eff),
+                        });
+                    }
+                    let model = if val == "default" || val == "-" {
+                        String::new()
+                    } else {
+                        val.to_string()
+                    };
+                    Ok(ModelSelectionPatch {
+                        provider: Some(provider),
+                        model: Some(model),
+                        effort: None,
+                    })
+                }
+            }
+        }
+        _ => Err(format!("Unknown model command: {command}")),
+    }
+}
+
+pub enum CommandOutcome {
+    Print(Vec<Line<'static>>),
+    ModelSelected {
+        active: ModelSelection,
+        lines: Vec<Line<'static>>,
+    },
+    ModelSynced {
+        active: ModelSelection,
+        lines: Vec<Line<'static>>,
+    },
+    SwitchThread {
+        chat_id: String,
+        last_seq: u64,
+        lines: Vec<Line<'static>>,
+    },
+    SetThinking {
+        mode: ThinkingMode,
+        lines: Vec<Line<'static>>,
+    },
+    CancelTurn,
+    Exit,
+}
+
+pub struct CommandContext {
+    pub client: DaemonClient,
+    pub chat_id: String,
+    pub bot_id: String,
+    pub repo_slug: String,
+    pub cwd: PathBuf,
+    pub config_dir: PathBuf,
+    pub thinking_mode: ThinkingMode,
+    pub active_model: ModelSelection,
+}
+
+pub async fn execute_slash_command(
+    ctx: &CommandContext,
+    raw_line: &str,
+    width: usize,
+    palette: Palette,
+) -> Result<CommandOutcome, String> {
+    let trimmed = raw_line.trim();
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let cmd = parts.next().unwrap_or("");
+    let arg = parts.next().unwrap_or("").trim();
+
+    match cmd {
+        "/exit" | "/quit" => Ok(CommandOutcome::Exit),
+        "/stop" => Ok(CommandOutcome::CancelTurn),
+        "/help" => Ok(CommandOutcome::Print(plain_block(HELP_TEXT, width, palette.plain()))),
+        "/thinking" => {
+            if arg.is_empty() {
+                return Ok(CommandOutcome::Print(vec![Line::from(format!(
+                    "Thinking: {}",
+                    ctx.thinking_mode.as_str()
+                ))]));
+            }
+            let mode = ThinkingMode::parse(arg)
+                .ok_or_else(|| "Usage: /thinking [summary|on|off]".to_string())?;
+            Ok(CommandOutcome::SetThinking {
+                mode,
+                lines: vec![Line::from(format!("Thinking: {}", mode.as_str()))],
+            })
+        }
+        "/model" if arg.is_empty() => {
+            let catalog = ctx
+                .client
+                .models(Some(&ctx.bot_id))
+                .await
+                .map_err(|e| e.to_string())?;
+            let active = catalog.active.clone();
+            let display = if !ctx.active_model.provider.is_empty() {
+                &ctx.active_model
+            } else {
+                &active
+            };
+            let text = format_model_catalog(&catalog, display);
+            Ok(CommandOutcome::ModelSynced {
+                active,
+                lines: plain_block(&text, width, palette.plain()),
+            })
+        }
+        "/model" | "/agent" | "/effort" => {
+            let patch = parse_model_patch(cmd, arg)?;
+            let req = SelectModelRequest {
+                patch,
+                source_chat_id: Some(ctx.chat_id.clone()),
+                bot_id: if ctx.bot_id == "main" {
+                    None
+                } else {
+                    Some(ctx.bot_id.clone())
+                },
+            };
+            let res = ctx
+                .client
+                .select_model(&req)
+                .await
+                .map_err(|e| e.to_string())?;
+            let active = res
+                .active
+                .filter(|_| res.ok)
+                .ok_or_else(|| "Invalid botd model selection response".to_string())?;
+            let note = res
+                .effective_effort
+                .and_then(|e| e.note)
+                .map(|n| format!("（{n}）"))
+                .unwrap_or_default();
+            let msg = format!("已切换引擎为 {}{note}", active.engine_label());
+            Ok(CommandOutcome::ModelSelected {
+                active,
+                lines: vec![Line::from(Span::styled(msg, palette.cyan()))],
+            })
+        }
+        "/board" => {
+            let board = ctx
+                .client
+                .orca_board(Some(&ctx.repo_slug))
+                .await
+                .map_err(|e| e.to_string())?;
+            let text = format_board(&board);
+            Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
+        }
+        "/act" => {
+            let (verb, target, choice) = parse_act_args(arg)?;
+            let item_id = if target.starts_with('#') {
+                let board = ctx
+                    .client
+                    .orca_board(None)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                find_board_item_by_short_id(&board, target)
+                    .ok_or_else(|| format!("Item not found: {target}"))?
+            } else {
+                target.to_string()
+            };
+            let res = ctx
+                .client
+                .orca_item_action(&OrcaItemActionRequest {
+                    item_id: item_id.clone(),
+                    action: verb.to_string(),
+                    choice: choice.map(ToOwned::to_owned),
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            if !res.ok {
+                return Err("Invalid botd action response".to_string());
+            }
+            let status = res.status.unwrap_or_else(|| "updated".to_string());
+            Ok(CommandOutcome::Print(vec![Line::from(format!(
+                "Updated {item_id} -> {status}"
+            ))]))
+        }
+        "/workers" => {
+            let board = ctx
+                .client
+                .orca_board(None)
+                .await
+                .map_err(|e| e.to_string())?;
+            let text = format_workers(&board, &ctx.bot_id);
+            Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
+        }
+        "/skills" => {
+            let board = ctx
+                .client
+                .orca_board(None)
+                .await
+                .map_err(|e| e.to_string())?;
+            let text = format_skills(&board);
+            Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
+        }
+        "/stats" => {
+            let res = ctx
+                .client
+                .stats(Some(&ctx.repo_slug))
+                .await
+                .map_err(|e| e.to_string())?;
+            let text = format_stats(&res.stats);
+            Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
+        }
+        "/runs" => {
+            let mode = if arg.is_empty() { "open" } else { arg };
+            if mode != "open" && mode != "all" {
+                return Err("Usage: /runs [open|all]".to_string());
+            }
+            let status = if mode == "open" { Some("open") } else { None };
+            let res = ctx
+                .client
+                .list_runs(Some(&ctx.bot_id), status, 20)
+                .await
+                .map_err(|e| e.to_string())?;
+            let text = format_run_list(&res.runs, mode);
+            Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
+        }
+        "/run" => {
+            if arg.is_empty() {
+                return Err("Usage: /run <run_id>".to_string());
+            }
+            let view = resolve_run_view(&ctx.client, &ctx.bot_id, arg).await?;
+            let text = format_run_detail(&view);
+            Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
+        }
+        "/answer" => {
+            let mut sp = arg.splitn(2, char::is_whitespace);
+            let target = sp.next().unwrap_or("").trim();
+            let reply = sp.next().unwrap_or("").trim();
+            if target.is_empty() || reply.is_empty() {
+                return Err("Usage: /answer <Q#|question_id> <choice#|text>".to_string());
+            }
+            let runs = ctx
+                .client
+                .list_runs(Some(&ctx.bot_id), Some("open"), 50)
+                .await
+                .map_err(|e| e.to_string())?;
+            let question = runs
+                .runs
+                .iter()
+                .flat_map(|r| r.questions.iter())
+                .find(|q| q.short_id.eq_ignore_ascii_case(target) || q.question_id == target)
+                .ok_or_else(|| format!("Question not found: {target}"))?;
+            if question.status != "open" {
+                return Err(format!(
+                    "Question {} is already {} (v{}). Run /runs to refresh.",
+                    question.short_id, question.status, question.version
+                ));
+            }
+            let req = build_answer_request(question, reply)?;
+            let res = ctx
+                .client
+                .answer_run_question(&req)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !res.ok {
+                return Err(res
+                    .message
+                    .or(res.error)
+                    .unwrap_or_else(|| "Failed to submit answer".to_string()));
+            }
+            let delivery = if res.delivery.as_deref() == Some("written") {
+                "delivered to worker"
+            } else {
+                "queued for delivery"
+            };
+            Ok(CommandOutcome::Print(vec![Line::from(format!(
+                "Answered {} ({delivery}).",
+                question.short_id
+            ))]))
+        }
+        "/keep" => {
+            if arg.is_empty() {
+                return Err("Usage: /keep <work_id|#N>".to_string());
+            }
+            let board = ctx
+                .client
+                .orca_board(None)
+                .await
+                .map_err(|e| e.to_string())?;
+            let (work_id, terminal_id) = resolve_worker_ref(&board, arg)
+                .ok_or_else(|| format!("Active worker not found or already closed: {arg}"))?;
+            let res = ctx
+                .client
+                .worker_keep(&WorkerKeepRequest {
+                    terminal_id: terminal_id.clone(),
+                    work_id: Some(work_id.clone()),
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            if !res.ok || res.updated < 1 {
+                return Err(format!(
+                    "Keep rejected ({})",
+                    res.reason
+                        .or(res.error)
+                        .unwrap_or_else(|| "not_updated".to_string())
+                ));
+            }
+            let ds = res
+                .dispatch_status
+                .map(|s| format!(" · dispatch={s}"))
+                .unwrap_or_default();
+            Ok(CommandOutcome::Print(vec![Line::from(format!(
+                "Kept {work_id} ({terminal_id}){ds}."
+            ))]))
+        }
+        "/cancel" => {
+            if arg.is_empty() {
+                return Err("Usage: /cancel <run_id|dispatch_id>".to_string());
+            }
+            let runs = ctx
+                .client
+                .list_runs(Some(&ctx.bot_id), None, 50)
+                .await
+                .map_err(|e| e.to_string())?;
+            let is_dispatch = runs
+                .runs
+                .iter()
+                .flat_map(|r| r.dispatches.iter())
+                .any(|d| d.dispatch_id == arg);
+            let req = if is_dispatch {
+                RunCancelRequest::Dispatch {
+                    dispatch_id: arg.to_string(),
+                }
+            } else {
+                let run_id = resolve_run_id_prefix(&runs.runs, arg)
+                    .ok_or_else(|| format!("Run or dispatch not found: {arg}"))?;
+                RunCancelRequest::Run { run_id }
+            };
+            let res = ctx
+                .client
+                .cancel_run_or_dispatch(&req)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !res.ok {
+                return Err(format!(
+                    "Cancel failed: {}",
+                    res.error.unwrap_or_else(|| "unknown_error".to_string())
+                ));
+            }
+            if res.status.as_deref() == Some("taken_over") || res.kept == Some(true) {
+                return Ok(CommandOutcome::Print(vec![Line::from(format!(
+                    "Kept worker preserved as taken_over (not killed): {arg}"
+                ))]));
+            }
+            let kept_note = if res.taken_over_dispatches.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (preserved kept dispatches: {})",
+                    res.taken_over_dispatches.join(", ")
+                )
+            };
+            Ok(CommandOutcome::Print(vec![Line::from(format!(
+                "Canceled {arg}{kept_note}."
+            ))]))
+        }
+        "/recall" => {
+            let query = if arg.is_empty() { None } else { Some(arg) };
+            let res = ctx
+                .client
+                .memory_recall(&ctx.repo_slug, query, 8, Some(&ctx.bot_id))
+                .await
+                .map_err(|e| e.to_string())?;
+            let text = format_recall(&res);
+            Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
+        }
+        "/new" => {
+            let thread = if arg.is_empty() {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let suffix = &uuid::Uuid::new_v4().to_string()[..8];
+                format!("chat-{ts}-{suffix}")
+            } else {
+                arg.to_string()
+            };
+            let next_chat_id = if !arg.is_empty() || ctx.bot_id != "main" {
+                format!("{}:{thread}", ctx.bot_id)
+            } else {
+                thread
+            };
+            let home_chat_id = if ctx.bot_id == "main" {
+                "default".to_string()
+            } else {
+                format!("{}:home", ctx.bot_id)
+            };
+            if next_chat_id == home_chat_id
+                || next_chat_id.len() > 128
+                || next_chat_id.chars().any(char::is_control)
+            {
+                return Err("Invalid thread name".to_string());
+            }
+            let ensured = ctx
+                .client
+                .ensure_chat(&herdr_bot_protocol::ChatEnsureRequest {
+                    chat_id: next_chat_id.clone(),
+                    bot_id: Some(ctx.bot_id.clone()),
+                    scope_repo: Some(ctx.repo_slug.clone()),
+                })
+                .await;
+            let last_seq = match ensured {
+                Ok(resp) => resp.last_seq,
+                Err(_) => ctx
+                    .client
+                    .latest_seq_fallback(&next_chat_id)
+                    .await
+                    .unwrap_or(0),
+            };
+            Ok(CommandOutcome::SwitchThread {
+                chat_id: next_chat_id.clone(),
+                last_seq,
+                lines: vec![Line::from(Span::styled(
+                    format!("Switched to new thread: {next_chat_id}"),
+                    palette.cyan(),
+                ))],
+            })
+        }
+        "/dispatch" => {
+            let bot_dir = ctx.config_dir.join("bots").join(&ctx.bot_id);
+            let (agent, repo_path, task_spec) = parse_dispatch_args(arg, &bot_dir, &ctx.cwd)?;
+            let res = ctx
+                .client
+                .worker_dispatch(&WorkerDispatchRequest {
+                    chat_id: ctx.chat_id.clone(),
+                    repo_path,
+                    task_spec,
+                    agent: Some(agent),
+                    title: None,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            let text = [
+                "Worker dispatched".to_string(),
+                format!("  work_id: {}", res.work_id),
+                format!("  terminal_id: {}", res.terminal_id),
+                format!("  branch: {}", res.branch),
+                format!("  worktree_path: {}", res.worktree_path),
+            ]
+            .join("\n");
+            Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
+        }
+        "/backfill" => {
+            let days = arg.parse::<u32>().unwrap_or(14);
+            let text = run_backfill_subprocess(days).await?;
+            Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
+        }
+        _ => Ok(CommandOutcome::Print(vec![Line::from(format!(
+            "Unknown command {cmd}. Type /help for available commands."
+        ))])),
+    }
+}
+
+async fn run_backfill_subprocess(days: u32) -> Result<String, String> {
+    let bin = std::env::var("HC_BOT_BIN").unwrap_or_else(|_| "hc-bot".to_string());
+    let output = tokio::process::Command::new(&bin)
+        .args(["mem", "backfill", "--days", &days.to_string()])
+        .output()
+        .await
+        .map_err(|e| format!("Failed to invoke `{bin} mem backfill`: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("backfill exited with {}", output.status)
+        } else {
+            stderr
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stdout) {
+        let files = val.get("files").and_then(|v| v.as_u64()).unwrap_or(0);
+        let imported = val.get("imported").and_then(|v| v.as_u64()).unwrap_or(0);
+        return Ok(format!(
+            "Backfill complete: {files} files, {imported} records imported."
+        ));
+    }
+    Ok(single_line(&stdout))
+}
+
+fn parse_act_args(arg: &str) -> Result<(&str, &str, Option<&str>), String> {
+    let usage = "Usage: /act <approve|start|defer|close|cancel> <#shortId|itemId> [choice]";
+    let mut parts = arg.splitn(3, char::is_whitespace);
+    let verb = parts.next().unwrap_or("").trim();
+    let target = parts.next().unwrap_or("").trim();
+    let choice = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    if !matches!(verb, "approve" | "start" | "defer" | "close" | "cancel") || target.is_empty() {
+        return Err(usage.to_string());
+    }
+    Ok((verb, target, choice))
+}
+
+fn find_board_item_by_short_id(board: &OrcaBoardResponse, short_id: &str) -> Option<String> {
+    board
+        .board
+        .needs_you
+        .iter()
+        .chain(board.board.in_progress.iter())
+        .chain(board.board.planned.iter())
+        .chain(board.board.closed.iter())
+        .find(|item| item.short_id == short_id)
+        .map(|item| item.item_id.clone())
+}
+
+fn resolve_worker_ref(board: &OrcaBoardResponse, reference: &str) -> Option<(String, String)> {
+    let target = reference.trim();
+    let target_id = if target.starts_with('#') {
+        find_board_item_by_short_id(board, target)?
+    } else {
+        target.to_string()
+    };
+    board
+        .bots
+        .iter()
+        .flat_map(|b| b.home_chat.workers.iter())
+        .find(|w| w.work_id == target_id)
+        .and_then(|w| Some((w.work_id.clone(), w.terminal_id.clone()?)))
+}
+
+fn resolve_run_id_prefix(runs: &[RunSnapshotView], reference: &str) -> Option<String> {
+    if let Some(exact) = runs.iter().find(|r| r.run.run_id == reference) {
+        return Some(exact.run.run_id.clone());
+    }
+    let matches: Vec<&RunSnapshotView> = runs
+        .iter()
+        .filter(|r| r.run.run_id.starts_with(reference))
+        .collect();
+    if matches.len() == 1 {
+        Some(matches[0].run.run_id.clone())
+    } else {
+        None
+    }
+}
+
+async fn resolve_run_view(
+    client: &DaemonClient,
+    bot_id: &str,
+    reference: &str,
+) -> Result<RunSnapshotView, String> {
+    if let Ok(resp) = client.get_run(reference, Some(bot_id)).await
+        && let Some(run) = resp.run
+    {
+        return Ok(run);
+    }
+    let list = client
+        .list_runs(Some(bot_id), None, 50)
+        .await
+        .map_err(|e| e.to_string())?;
+    let resolved = resolve_run_id_prefix(&list.runs, reference)
+        .ok_or_else(|| format!("Run not found: {reference}"))?;
+    list.runs
+        .into_iter()
+        .find(|r| r.run.run_id == resolved)
+        .ok_or_else(|| format!("Run not found: {reference}"))
+}
+
+fn build_answer_request(
+    q: &herdr_bot_protocol::QuestionView,
+    raw_reply: &str,
+) -> Result<RunAnswerRequest, String> {
+    let reply = raw_reply.trim();
+    if !q.choices.is_empty()
+        && reply.chars().all(|c| c.is_ascii_digit())
+        && let Ok(num) = reply.parse::<usize>()
+    {
+        if num >= 1 && num <= q.choices.len() {
+            return Ok(RunAnswerRequest {
+                question_id: q.question_id.clone(),
+                version: q.version,
+                choice: Some(q.choices[num - 1].clone()),
+                text: None,
+            });
+        }
+        if q.allow_text == 0 {
+            return Err(format!(
+                "Invalid choice number {reply}; expected 1..{}",
+                q.choices.len()
+            ));
+        }
+    }
+    if q.choices.iter().any(|c| c == reply) {
+        return Ok(RunAnswerRequest {
+            question_id: q.question_id.clone(),
+            version: q.version,
+            choice: Some(reply.to_string()),
+            text: None,
+        });
+    }
+    Ok(RunAnswerRequest {
+        question_id: q.question_id.clone(),
+        version: q.version,
+        choice: None,
+        text: Some(reply.to_string()),
+    })
+}
+
+fn parse_dispatch_args(
+    arg: &str,
+    bot_dir: &Path,
+    cwd: &Path,
+) -> Result<(String, String, String), String> {
+    let usage = "Usage: /dispatch [agent] <repo_or_path> <task...>";
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return Err(usage.to_string());
+    }
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    let (agent, rest) = if WORKER_AGENTS.contains(&first) {
+        (first.to_string(), trimmed[first.len()..].trim_start())
+    } else {
+        ("codex".to_string(), trimmed)
+    };
+
+    let (target, task) = split_target_and_task(rest).ok_or_else(|| usage.to_string())?;
+    if target.is_empty() || task.trim().is_empty() || target.chars().any(char::is_control) {
+        return Err(usage.to_string());
+    }
+
+    let mut repo_path = if Path::new(target).is_absolute() {
+        PathBuf::from(target)
+    } else {
+        cwd.join(target)
+    };
+    if !repo_path.is_dir()
+        && let Some(found) = lookup_project_path(bot_dir, target, cwd)
+    {
+        repo_path = found;
+    }
+    if !repo_path.is_dir() {
+        return Err(format!("Project or directory not found: {target}"));
+    }
+    let canonical = std::fs::canonicalize(&repo_path).unwrap_or(repo_path);
+    Ok((agent, canonical.to_string_lossy().into_owned(), task.to_string()))
+}
+
+fn split_target_and_task(rest: &str) -> Option<(&str, &str)> {
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes[0] == b'"' || bytes[0] == b'\'' {
+        let quote = bytes[0] as char;
+        let end = rest[1..].find(quote)? + 1;
+        let target = &rest[1..end];
+        let after = rest[end + 1..].trim_start();
+        if after.is_empty() {
+            return None;
+        }
+        return Some((target, after));
+    }
+    let mut sp = rest.splitn(2, char::is_whitespace);
+    let target = sp.next()?;
+    let task = sp.next()?.trim_start();
+    if task.is_empty() {
+        return None;
+    }
+    Some((target, task))
+}
+
+fn lookup_project_path(bot_dir: &Path, target: &str, cwd: &Path) -> Option<PathBuf> {
+    let index = bot_dir.join("projects.md");
+    let content = std::fs::read_to_string(index).ok()?;
+    for line in content.lines() {
+        let Some(after_bullet) = line.strip_prefix("- ") else {
+            continue;
+        };
+        let Some((raw_name, rest)) = after_bullet.split_once(" — `") else {
+            continue;
+        };
+        let Some((raw_path, _)) = rest.split_once('`') else {
+            continue;
+        };
+        let unescaped = unescape_project_name(raw_name.trim());
+        if unescaped == target && !raw_path.is_empty() {
+            let p = Path::new(raw_path);
+            return Some(if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                cwd.join(p)
+            });
+        }
+    }
+    None
+}
+
+fn unescape_project_name(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub fn format_model_catalog(catalog: &ModelCatalog, display_active: &ModelSelection) -> String {
+    let active = display_active;
+    let active_entry = catalog.providers.iter().find(|p| p.id == active.provider);
+    let launch = active_entry.map(format_launch).unwrap_or_default();
+    let eff_applied = catalog
+        .effective_effort
+        .as_ref()
+        .map(|e| {
+            if e.applied.is_empty() {
+                "引擎默认"
+            } else {
+                e.applied.as_str()
+            }
+        })
+        .unwrap_or("引擎默认");
+    let eff_note = catalog
+        .effective_effort
+        .as_ref()
+        .and_then(|e| e.note.as_deref())
+        .map(|n| format!("（{n}）"))
+        .unwrap_or_default();
+
+    let mut lines = vec![
+        format!(
+            "Agent {}{}",
+            active.provider,
+            if launch.is_empty() {
+                String::new()
+            } else {
+                format!(" · {launch}")
+            }
+        ),
+        format!(
+            "Model {}",
+            if active.model.is_empty() {
+                "引擎默认"
+            } else {
+                &active.model
+            }
+        ),
+        format!(
+            "Effort {} · 生效 {eff_applied}{eff_note}",
+            if active.effort.is_empty() {
+                "引擎默认"
+            } else {
+                &active.effort
+            }
+        ),
+        "可用智能体".to_string(),
+    ];
+
+    for entry in &catalog.providers {
+        let status = if entry.installed {
+            "ready"
+        } else if entry.id == "gateway" {
+            "未配置"
+        } else {
+            "未安装"
+        };
+        let mut parts = vec![format!("{} [{status}] {}", entry.id, entry.label)];
+        let l = format_launch(entry);
+        if !l.is_empty() {
+            parts.push(l);
+        }
+        if !entry.models.is_empty() {
+            parts.push(entry.models.join(", "));
+        }
+        let efforts = if entry.supported_efforts.is_empty() {
+            "仅默认".to_string()
+        } else {
+            entry.supported_efforts.join(", ")
+        };
+        parts.push(format!("推理强度 {efforts}"));
+        lines.push(format!("  {}", parts.join(" · ")));
+    }
+
+    if !catalog.herdr_unintegrated.is_empty() {
+        lines.push("Herdr 已配置，暂未接入".to_string());
+        for extra in &catalog.herdr_unintegrated {
+            let st = if extra.installed { "ready" } else { "未安装" };
+            lines.push(format!(
+                "  {} [{st}] {} · {}",
+                extra.key, extra.name, extra.source
+            ));
+        }
+    }
+
+    lines.push("用法".to_string());
+    for u in MODEL_USAGE {
+        lines.push(format!("  {u}"));
+    }
+    lines.join("\n")
+}
+
+fn format_launch(entry: &herdr_bot_protocol::ModelCatalogProvider) -> String {
+    match (
+        entry.launch_source.as_deref().filter(|s| !s.is_empty()),
+        entry.display_target.as_deref().filter(|s| !s.is_empty()),
+    ) {
+        (Some(s), Some(t)) => format!("{s} → {t}"),
+        (Some(s), None) => s.to_string(),
+        (None, Some(t)) => t.to_string(),
+        (None, None) => String::new(),
+    }
+}
+
+fn format_board(board: &OrcaBoardResponse) -> String {
+    let lanes = [
+        ("Needs you", &board.board.needs_you, 0usize),
+        ("In progress", &board.board.in_progress, 0usize),
+        ("Planned", &board.board.planned, 0usize),
+        ("Closed", &board.board.closed, board.board.remaining_closed),
+    ];
+    let mut lines = Vec::new();
+    for (label, items, extra) in lanes {
+        lines.push(format!("{label} ({})", items.len() + extra));
+        if items.is_empty() {
+            lines.push("  —".to_string());
+        } else {
+            for item in items {
+                lines.push(format!("  {} {}", item.short_id, single_line(&item.title)));
+            }
+        }
+    }
+    if board.board.remaining_closed > 0 {
+        lines.push(format!("  Show {} more", board.board.remaining_closed));
+    }
+    lines.join("\n")
+}
+
+fn format_workers(board: &OrcaBoardResponse, bot_id: &str) -> String {
+    let bot = board
+        .bots
+        .iter()
+        .find(|b| b.id == bot_id)
+        .or_else(|| board.bots.first());
+    let Some(bot) = bot else {
+        return "No workers.".to_string();
+    };
+    if bot.home_chat.workers.is_empty() {
+        return "No workers.".to_string();
+    }
+    let mut lines = vec!["Workers".to_string()];
+    for w in &bot.home_chat.workers {
+        let mut parts = vec![single_line(&w.title)];
+        if let Some(b) = w.branch.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(b.to_string());
+        }
+        if let Some(a) = w.agent.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(a.to_string());
+        }
+        parts.push(w.status.clone());
+        if let Some(t) = w.terminal_id.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(t.to_string());
+        }
+        lines.push(format!("  - {}", parts.join(" · ")));
+    }
+    lines.join("\n")
+}
+
+fn format_skills(board: &OrcaBoardResponse) -> String {
+    if board.skills.is_empty() {
+        return "Skills Registry\n  No candidate or active skills registered yet.".to_string();
+    }
+    let mut lines = vec![format!("Skills Registry ({} shown)", board.skills.len().min(20))];
+    for sk in board.skills.iter().take(20) {
+        lines.push(format!(
+            "  - {} v{} [{}] L{} ({}, scope: {})",
+            sk.skill_slug, sk.version, sk.status, sk.level, sk.artifact_kind, sk.repo_scope
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_stats(stats: &EvolutionStatsReport) -> String {
+    let pct = |v: f64| format!("{}%", (v * 100.0).round() as i64);
+    let blockers = if stats.top_blockers.is_empty() {
+        "none".to_string()
+    } else {
+        stats
+            .top_blockers
+            .iter()
+            .map(|b| format!("{}({})", b.tag, b.count))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    [
+        format!("Evolution Stats ({} runs)", stats.total_runs),
+        format!(
+            "  Independent completion: {}",
+            pct(stats.independent_completion_rate)
+        ),
+        format!(
+            "  First-pass acceptance: {}",
+            pct(stats.first_pass_acceptance_rate)
+        ),
+        format!(
+            "  Avg human interventions: {:.2}",
+            stats.avg_human_interventions
+        ),
+        format!("  Top blockers: {blockers}"),
+    ]
+    .join("\n")
+}
+
+fn format_recall(res: &herdr_bot_protocol::MemoryRecallResponse) -> String {
+    let mut sections = Vec::new();
+    for p in res.pitfalls.iter().take(5) {
+        let mut line = format!("  - [{}] {}", p.verified_level, single_line(&p.title));
+        if let Some(pm) = p.pitfalls_md.as_deref().map(single_line).filter(|s| !s.is_empty()) {
+            line.push_str(": ");
+            line.push_str(&truncate_display_width(&pm, 100));
+        }
+        sections.push(line);
+    }
+    for c in res.user_corrections.iter().take(5) {
+        sections.push(format!("  - {}", single_line(c)));
+    }
+    for ep in res.episodes.iter().take(5) {
+        sections.push(format!(
+            "  - {} ({}) — {}",
+            single_line(&ep.title),
+            ep.verified_level,
+            truncate_display_width(&single_line(&ep.summary_md), 100)
+        ));
+    }
+    let mut lines = vec![format!("Memory Recall (repo: {})", res.repo_slug)];
+    if sections.is_empty() {
+        lines.push("  No pitfalls or matching memory episodes found.".to_string());
+    } else {
+        lines.extend(sections);
+    }
+    lines.join("\n")
+}
+
+fn format_run_list(runs: &[RunSnapshotView], mode: &str) -> String {
+    if runs.is_empty() {
+        return format!("No {}runs.", if mode == "all" { "" } else { "open " });
+    }
+    runs.iter()
+        .map(|view| {
+            let open_qs: Vec<&str> = view
+                .questions
+                .iter()
+                .filter(|q| q.status == "open")
+                .map(|q| q.short_id.as_str())
+                .collect();
+            let q_tag = if open_qs.is_empty() {
+                String::new()
+            } else {
+                format!(" · needs_you({})", open_qs.join(","))
+            };
+            let obj = truncate_display_width(&single_line(&view.run.objective), 80);
+            format!(
+                "{} [{}] {}/{} settled (run:{} wait:{} q:{}){q_tag}\n  {obj}",
+                view.run.run_id,
+                view.run.status,
+                view.progress.settled,
+                view.progress.total,
+                view.progress.running,
+                view.progress.waiting,
+                view.progress.queued
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_run_detail(view: &RunSnapshotView) -> String {
+    let mut lines = vec![
+        format!(
+            "Run {} [{}] · bot={} · {}/{} settled",
+            view.run.run_id,
+            view.run.status,
+            view.run.initiator_bot_id,
+            view.progress.settled,
+            view.progress.total
+        ),
+        format!(
+            "Objective: {}",
+            truncate_display_width(&single_line(&view.run.objective), 240)
+        ),
+    ];
+    if let Some(st) = view.run.summary_turn_id.as_deref() {
+        lines.push(format!(
+            "Summary turn: {st} (attempts={})",
+            view.run.summary_attempts
+        ));
+    }
+    lines.push("Dispatches:".to_string());
+    for d in &view.dispatches {
+        let target = d.target_agent.as_deref().unwrap_or(&d.target_kind);
+        let work = d
+            .work_id
+            .as_deref()
+            .map(|w| format!(" work={w}"))
+            .unwrap_or_default();
+        let note = d
+            .result_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|v| {
+                v.get("text")
+                    .or_else(|| v.get("reason"))
+                    .and_then(|s| s.as_str())
+                    .map(|s| format!(" — {}", truncate_display_width(&single_line(s), 120)))
+            })
+            .unwrap_or_default();
+        lines.push(format!(
+            "  #{} {} [{}] {} ({target}){work}{note}",
+            d.seq,
+            d.dispatch_id,
+            d.status,
+            single_line(&d.title)
+        ));
+    }
+    if !view.questions.is_empty() {
+        lines.push("Questions:".to_string());
+        for q in &view.questions {
+            let delivery = if q.status == "answered" {
+                if q.delivered_at.is_some() {
+                    "delivered"
+                } else {
+                    "pending_delivery"
+                }
+            } else {
+                &q.status
+            };
+            lines.push(format!(
+                "  {} ({}) [{delivery}] v{}: {}",
+                q.short_id,
+                q.question_id,
+                q.version,
+                truncate_display_width(&single_line(&q.prompt), 160)
+            ));
+            if !q.choices.is_empty() {
+                let cs: Vec<String> = q
+                    .choices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| format!("{}) {}", i + 1, single_line(c)))
+                    .collect();
+                let extra = if q.allow_text != 0 {
+                    " (or free text)"
+                } else {
+                    ""
+                };
+                lines.push(format!("    choices: {}{extra}", cs.join(" | ")));
+            }
+            if q.status == "open" {
+                lines.push(format!("    -> /answer {} <choice#|text>", q.short_id));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+pub fn format_status_header(
+    bot: Option<&BoardBotEntry>,
+    chat_id: &str,
+    active_model: &ModelSelection,
+    episodes_total: usize,
+    width: usize,
+    palette: Palette,
+) -> Vec<Line<'static>> {
+    let bot_name = bot
+        .map(|b| single_line(&b.name))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Herdr Bot".to_string());
+    let needs_you = bot.map(|b| b.needs_you_count).unwrap_or(0);
+    let working_workers = bot
+        .map(|b| {
+            b.home_chat
+                .workers
+                .iter()
+                .filter(|w| w.status == "working")
+                .count()
+        })
+        .unwrap_or(0);
+
+    let line = Line::from(vec![
+        Span::styled(format!("{bot_name} TUI"), palette.cyan_bold()),
+        Span::styled(" · ", palette.dim()),
+        Span::raw(format!("Thread {chat_id}")),
+        Span::styled(" · ", palette.dim()),
+        Span::styled(active_model.engine_label(), palette.yellow()),
+        Span::styled(" · daemon · ", palette.dim()),
+        Span::raw(format!("Needs you {needs_you}")),
+        Span::styled(" · ", palette.dim()),
+        Span::raw(format!("Workers {working_workers}")),
+        Span::styled(" · ", palette.dim()),
+        Span::raw(format!("记忆 {episodes_total}")),
+        Span::styled(" · /model · /runs · /thinking · /help", palette.dim()),
+    ]);
+    let mut out = wrap_styled_line(&line, width.max(20), "  ", Style::default());
+    out.push(Line::from(Span::styled(
+        "─".repeat(width.clamp(12, 88)),
+        palette.border(),
+    )));
+    out
+}
+
+pub fn format_history_turns(
+    turns: &[ChatTurnRecord],
+    width: usize,
+    palette: Palette,
+) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    for turn in turns {
+        if turn.status != "succeeded" {
+            continue;
+        }
+        let Some(reply_md) = turn.reply_md.as_deref() else {
+            continue;
+        };
+        if turn.turn_kind == "run_summary" {
+            out.push(Line::from(Span::styled(
+                "[run 汇总]".to_string(),
+                palette.cyan_bold(),
+            )));
+            out.extend(render_markdown(reply_md, width, palette));
+        } else if turn.turn_kind == "bot_delegate" {
+            out.push(Line::from(vec![
+                Span::styled("[delegate] ".to_string(), palette.cyan()),
+                Span::raw(truncate_display_width(&single_line(&turn.user_text), 160)),
+            ]));
+            out.extend(render_markdown(reply_md, width, palette));
+        } else {
+            let user_line = Line::from(vec![
+                Span::styled("you> ".to_string(), palette.user_prompt()),
+                Span::raw(truncate_display_width(&single_line(&turn.user_text), 200)),
+            ]);
+            out.extend(wrap_styled_line(&user_line, width.max(12), "     ", Style::default()));
+            let preview = truncate_display_width(&single_line(reply_md), 360);
+            let reply_line = Line::from(vec![
+                Span::styled("assistant> ".to_string(), palette.dim()),
+                Span::styled(preview, palette.dim()),
+            ]);
+            out.extend(wrap_styled_line(&reply_line, width.max(12), "  ", palette.dim()));
+        }
+    }
+    out
+}
+
+pub enum AsyncEventRoute {
+    NotAsync,
+    Ignore,
+    Notice {
+        lines: Vec<Line<'static>>,
+        model_sync: Option<ModelSelection>,
+    },
+}
+
+pub fn route_async_event(
+    event: &ChatEventRecord,
+    bot_id: &str,
+    width: usize,
+    palette: Palette,
+) -> AsyncEventRoute {
+    let p = &event.payload;
+    let turn_kind = p.get("turn_kind").and_then(|v| v.as_str());
+
+    if event.kind == "worker_card"
+        && p.get("question_id").and_then(|v| v.as_str()).is_some()
+        && p.get("status").and_then(|v| v.as_str()) == Some("needs_you")
+    {
+        return AsyncEventRoute::Notice {
+            lines: format_question_card(p, width, palette),
+            model_sync: None,
+        };
+    }
+
+    if event.kind == "run_summary"
+        || (event.kind == "turn_done" && turn_kind == Some("run_summary"))
+    {
+        let run_id = p
+            .get("run_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("run");
+        let short_run = &run_id[..run_id.len().min(18)];
+        let mut lines = vec![Line::from(Span::styled(
+            format!("[run {short_run} 汇总]"),
+            palette.cyan_bold(),
+        ))];
+        if let Some(reply) = p
+            .get("reply_md")
+            .or_else(|| p.get("text"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            lines.extend(render_markdown(reply, width, palette));
+        } else if let Some(err) = p.get("error").and_then(|v| v.as_str()) {
+            lines.push(Line::from(Span::styled(single_line(err), palette.red())));
+        }
+        return AsyncEventRoute::Notice {
+            lines,
+            model_sync: None,
+        };
+    }
+
+    if event.kind == "run_update" {
+        let title = p
+            .get("title")
+            .or_else(|| p.get("dispatch_id"))
+            .and_then(|v| v.as_str())
+            .map(single_line)
+            .unwrap_or_else(|| "dispatch".to_string());
+        let status = p
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(single_line)
+            .unwrap_or_else(|| "updated".to_string());
+        let summary = p
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .map(|s| truncate_display_width(&single_line(s), 140))
+            .unwrap_or_default();
+        let mut spans = vec![
+            Span::styled("[run] ".to_string(), palette.cyan()),
+            Span::raw(format!("{title} · {status}")),
+        ];
+        if !summary.is_empty() {
+            spans.push(Span::styled(format!(" — {summary}"), palette.dim()));
+        }
+        return AsyncEventRoute::Notice {
+            lines: wrap_styled_line(&Line::from(spans), width.max(12), "  ", Style::default()),
+            model_sync: None,
+        };
+    }
+
+    if let Some(tk) = turn_kind
+        && tk != "user"
+    {
+        return AsyncEventRoute::Ignore;
+    }
+
+    if event.kind == "system_notice" {
+        if let Some(notice_bot) = p.get("bot_id").and_then(|v| v.as_str())
+            && notice_bot != bot_id
+        {
+            return AsyncEventRoute::Ignore;
+        }
+        let text = p
+            .get("text")
+            .or_else(|| p.get("message"))
+            .and_then(|v| v.as_str())
+            .map(single_line)
+            .unwrap_or_else(|| "system event".to_string());
+        let model_sync = p.get("provider").and_then(|v| v.as_str()).map(|prov| {
+            ModelSelection {
+                provider: normalize_provider(prov),
+                model: p
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                effort: p
+                    .get("effort")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+            }
+        });
+        let line = Line::from(vec![
+            Span::styled("[notice] ".to_string(), palette.cyan()),
+            Span::raw(text),
+        ]);
+        return AsyncEventRoute::Notice {
+            lines: wrap_styled_line(&line, width.max(12), "  ", Style::default()),
+            model_sync,
+        };
+    }
+
+    if event.kind == "worker_card" {
+        let title = p
+            .get("title")
+            .or_else(|| p.get("work_id"))
+            .and_then(|v| v.as_str())
+            .map(single_line)
+            .unwrap_or_else(|| "Worker".to_string());
+        let status = p
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(single_line)
+            .unwrap_or_else(|| "working".to_string());
+        let mut meta = vec![title, status];
+        if let Some(repo) = p
+            .get("repo")
+            .or_else(|| p.get("repo_slug"))
+            .and_then(|v| v.as_str())
+            .map(single_line)
+            .filter(|s| !s.is_empty())
+        {
+            meta.push(repo);
+        }
+        if let Some(term) = p
+            .get("terminal_id")
+            .or_else(|| p.get("terminal"))
+            .and_then(|v| v.as_str())
+            .map(single_line)
+            .filter(|s| !s.is_empty())
+        {
+            meta.push(term);
+        }
+        let summary = p
+            .get("summary")
+            .or_else(|| p.get("text"))
+            .and_then(|v| v.as_str())
+            .map(|s| truncate_display_width(&single_line(s), 160))
+            .unwrap_or_default();
+        let mut spans = vec![
+            Span::styled("[worker] ".to_string(), palette.yellow_bold()),
+            Span::raw(meta.join(" · ")),
+        ];
+        if !summary.is_empty() {
+            spans.push(Span::styled(format!(" — {summary}"), palette.dim()));
+        }
+        return AsyncEventRoute::Notice {
+            lines: wrap_styled_line(&Line::from(spans), width.max(12), "  ", Style::default()),
+            model_sync: None,
+        };
+    }
+
+    AsyncEventRoute::NotAsync
+}
+
+fn format_question_card(
+    p: &serde_json::Value,
+    width: usize,
+    palette: Palette,
+) -> Vec<Line<'static>> {
+    let short_id = p
+        .get("short_id")
+        .or_else(|| p.get("question_id"))
+        .and_then(|v| v.as_str())
+        .map(single_line)
+        .unwrap_or_else(|| "Q?".to_string());
+    let title = p
+        .get("title")
+        .or_else(|| p.get("dispatch_id"))
+        .and_then(|v| v.as_str())
+        .map(single_line)
+        .unwrap_or_else(|| "Worker".to_string());
+    let kind = if p.get("kind").and_then(|v| v.as_str()) == Some("escalation") {
+        "escalation"
+    } else {
+        "needs_you"
+    };
+    let prompt = p
+        .get("prompt")
+        .or_else(|| p.get("summary"))
+        .and_then(|v| v.as_str())
+        .map(|s| truncate_display_width(&single_line(s), 400))
+        .unwrap_or_default();
+    let choices: Vec<String> = p
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(single_line)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let allow_text = p.get("allow_text").and_then(|v| v.as_bool()) != Some(false);
+
+    let mut lines = vec![Line::from(vec![
+        Span::styled(format!("[{kind}] "), palette.yellow_bold()),
+        Span::styled(short_id.clone(), palette.bold()),
+        Span::raw(format!(" · {title}")),
+    ])];
+    if !prompt.is_empty() {
+        lines.extend(wrap_styled_line(
+            &Line::from(format!("  {prompt}")),
+            width.max(12),
+            "  ",
+            Style::default(),
+        ));
+    }
+    for (idx, choice) in choices.iter().enumerate() {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(format!("{}) ", idx + 1), palette.cyan()),
+            Span::raw(choice.clone()),
+        ]));
+    }
+    let hint = if !choices.is_empty() {
+        if allow_text {
+            format!("<1..{}|text>", choices.len())
+        } else {
+            format!("<1..{}>", choices.len())
+        }
+    } else {
+        "<text>".to_string()
+    };
+    lines.push(Line::from(Span::styled(
+        format!("  Reply: /answer {short_id} {hint}"),
+        palette.dim(),
+    )));
+    lines
+}
+
+pub fn plain_block(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
+    let cleaned = strip_vt(text);
+    let mut out = Vec::new();
+    for raw in cleaned.split('\n') {
+        let line = Line::from(Span::styled(raw.to_string(), style));
+        if display_width(raw) > width.max(8) {
+            out.extend(wrap_styled_line(&line, width.max(8), "  ", style));
+        } else {
+            out.push(line);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_model_agent_and_effort_patches() {
+        assert_eq!(
+            parse_model_patch("/agent", "antigravity").unwrap(),
+            ModelSelectionPatch {
+                provider: Some("agy".into()),
+                model: None,
+                effort: None
+            }
+        );
+        assert_eq!(
+            parse_model_patch("/effort", "default").unwrap(),
+            ModelSelectionPatch {
+                provider: None,
+                model: None,
+                effort: Some(String::new())
+            }
+        );
+        assert_eq!(
+            parse_model_patch("/model", "codex gpt-6.2-sol xhigh").unwrap(),
+            ModelSelectionPatch {
+                provider: Some("codex".into()),
+                model: Some("gpt-6.2-sol".into()),
+                effort: Some("xhigh".into())
+            }
+        );
+        assert_eq!(
+            parse_model_patch("/model", "reset").unwrap(),
+            ModelSelectionPatch {
+                provider: Some("auto".into()),
+                model: Some(String::new()),
+                effort: Some(String::new())
+            }
+        );
+    }
+}

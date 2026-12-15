@@ -5,7 +5,7 @@ import { stripVTControlCharacters } from "node:util";
 import type { BotContext } from "../core/bot-context.ts";
 import { resolveEffectiveEffort, type ModelEffort } from "../core/model-effort.ts";
 import { redactText } from "../core/redact.ts";
-import type { ModelStreamChunk, ModelStreamRequest } from "./contracts.ts";
+import type { ModelStreamChunk, ModelStreamRequest, ThinkingSource } from "./contracts.ts";
 
 type JsonObject = Record<string, unknown>;
 
@@ -17,7 +17,7 @@ export interface ParsedFrame {
 export type FrameParserFactory = () => (frame: JsonObject) => ParsedFrame | undefined;
 
 export interface PersistentStreamRequest extends ModelStreamRequest {
-  readonly previousTurnId?: string;
+  readonly previousTurnId?: string | null;
   readonly botContext?: BotContext;
 }
 
@@ -64,7 +64,7 @@ export interface PersistentCliPoolOptions {
 }
 
 export const STDERR_TAIL_BYTES = 4096;
-const DEFAULT_IDLE_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_IDLE_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_SESSIONS = 8;
 const DEFAULT_INTERRUPT_GRACE_MS = 500;
 const HANDSHAKE_TIMEOUT_MS = 15_000;
@@ -207,10 +207,11 @@ class JsonLineProcess {
     return new Error(provider + ": " + redactText(message, secrets));
   }
 
-  writeLine(line: string): void {
+  writeLine(line: string, onSubmit?: () => void): void {
     if (!this.alive || this.child.stdin.destroyed || !this.child.stdin.writable) {
       throw this.ioError ?? new Error("CLI session is closed");
     }
+    onSubmit?.();
     this.child.stdin.write(line.endsWith("\n") ? line : line + "\n", "utf8");
   }
 
@@ -221,10 +222,10 @@ class JsonLineProcess {
   }
 
   nextFrame(signal?: AbortSignal): Promise<JsonObject | null> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.stopping) return Promise.resolve(null);
     if (this.queue.length > 0) return Promise.resolve(this.queue.shift()!);
     if (this.closed || this.ioError) return Promise.resolve(null);
-    if (signal?.aborted) return Promise.reject(signal.reason);
     return new Promise<JsonObject | null>((resolve, reject) => {
       const onAbort = () => {
         if (this.waiter === finish) this.waiter = null;
@@ -284,7 +285,7 @@ interface PoolEntry {
   readonly slot: string;
   readonly generation: number;
   readonly sessionKey: string;
-  readonly spec: PersistentSessionSpec;
+  readonly transient: boolean;
   readonly proc: JsonLineProcess;
   busy: boolean;
   turnsCompleted: number;
@@ -309,11 +310,11 @@ function sessionKey(spec: SessionSpec): string {
     spec.argvPrefix ?? [], spec.launchSignature ?? "", effort, spec.key ?? ""]);
 }
 
-function chatSlot(chatId: string, botId = "main"): string {
-  return JSON.stringify([botId, chatId]);
+function chatSlot(chatId: string, botId = "main", turnId?: string): string {
+  return JSON.stringify(turnId === undefined ? [botId, chatId] : [botId, chatId, turnId]);
 }
 
-function codexToolEvent(method: string, item: JsonObject, secrets?: readonly string[]): ModelStreamChunk | undefined {
+export function codexToolEvent(started: boolean, item: JsonObject, secrets?: readonly string[]): ModelStreamChunk | undefined {
   const type = asText(item.type);
   const normalized = type === "commandExecution" ? "command_execution"
     : type === "mcpToolCall" ? "mcp_tool_call"
@@ -333,8 +334,48 @@ function codexToolEvent(method: string, item: JsonObject, secrets?: readonly str
     payload: {
       ...(id ? { id } : {}),
       tool,
+      ...(normalized === "command_execution" ? { tool_kind: "command_execution" as const } : {}),
       ...(summary ? { summary } : {}),
-      state: method === "item/started" ? "running" : failed ? "error" : "done",
+      state: started ? "running" : failed ? "error" : "done",
+    },
+  };
+}
+
+export function createCodexReasoning() {
+  const items = new Map<string, Record<ThinkingSource, Map<number, string>>>();
+  const partsFor = (itemId: string, source: ThinkingSource) => {
+    let parts = items.get(itemId);
+    if (!parts) {
+      parts = { summary: new Map(), content: new Map() };
+      items.set(itemId, parts);
+    }
+    return parts[source];
+  };
+  const append = (itemId: string, source: ThinkingSource, index: number, text: string): ModelStreamChunk[] => {
+    const parts = partsFor(itemId, source);
+    const previous = parts.get(index);
+    const separator = source === "summary" && index > 0 && previous === undefined ? "\n\n" : "";
+    parts.set(index, (previous ?? "") + text);
+    return separator || text ? [{ kind: "thinking_delta", source, text: separator + text }] : [];
+  };
+  return {
+    append,
+    snapshot(item: JsonObject): ModelStreamChunk[] {
+      const itemId = asText(item.id);
+      const chunks: ModelStreamChunk[] = [];
+      for (const source of ["summary", "content"] as const) {
+        const value = item[source] ?? (source === "content" ? item.text : undefined);
+        const parts = partsFor(itemId, source);
+        const values = Array.isArray(value) ? value : [value];
+        for (const [index, part] of values.entries()) {
+          const text = asText(part) || asText(asObject(part)?.text);
+          const previous = parts.get(index) ?? "";
+          if (text.length > previous.length && text.startsWith(previous)) {
+            chunks.push(...append(itemId, source, index, text.slice(previous.length)));
+          }
+        }
+      }
+      return chunks;
     },
   };
 }
@@ -366,19 +407,19 @@ export class PersistentCliPool {
     return this.entries.size;
   }
 
-  warm(chatId: string, spec: PersistentSessionSpec): void {
+  warm(chatId: string, spec: PersistentSessionSpec, onlyIfMissing = false): void {
     const slot = chatSlot(chatId, spec.botId);
     const key = sessionKey(spec);
     const existing = this.entries.get(slot);
     if (existing && existing.sessionKey === key && existing.proc.alive) {
-      this.touchIdle(existing);
+      if (!existing.busy) this.touchIdle(existing);
       return;
     }
-    if (existing?.busy) return;
+    if (existing?.busy || (onlyIfMissing && existing?.proc.alive)) return;
     if (existing) this.evict(slot);
     const entry = this.spawnEntry(slot, key, spec);
     if (spec.kind === "codex-app-server") {
-      entry.codexReady = this.initCodex(entry);
+      entry.codexReady = this.initCodex(entry, spec);
       void entry.codexReady.catch(() => {
         // Once a turn has claimed the entry, its stream owns failure and retry.
         if (!entry.busy) this.evictIfCurrent(entry);
@@ -397,35 +438,48 @@ export class PersistentCliPool {
 
   async *stream(chatId: string, spec: PersistentSessionSpec, request: PersistentStreamRequest, signal?: AbortSignal): AsyncIterable<ModelStreamChunk> {
     signal?.throwIfAborted();
-    const slot = chatSlot(chatId, spec.botId);
+    const transient = request.botContext !== undefined && request.botContext.turnKind !== "user";
+    const slot = chatSlot(chatId, spec.botId, transient ? request.turnId : undefined);
     const key = sessionKey(spec);
     const effort = spec.kind === "codex-app-server" ? resolveEffectiveEffort("codex", request.effort ?? "").applied : "";
     for (let attempt = 0; attempt < 2; attempt++) {
       const existing = this.entries.get(slot);
-      // The capped history can have the expected length even after a different provider completed a turn.
-      const historyMatches = existing && request.history.length === existing.expectedHistoryLen
-        && (request.previousTurnId === undefined || request.previousTurnId === existing.lastTurnId);
+      // The preceding successful turn identifies the context even after history reaches its limit.
+      const historyMatches = existing && (request.previousTurnId === undefined
+        ? request.history.length === existing.expectedHistoryLen : request.previousTurnId === existing.lastTurnId);
+      const effortMatches = effort !== "" || !existing?.codexEffortSent;
       const canReuse = existing && existing.sessionKey === key && existing.proc.alive && !existing.busy
-        && (existing.turnsCompleted === 0 || historyMatches) && (effort !== "" || !existing.codexEffortSent);
+        && (existing.turnsCompleted === 0 || historyMatches) && effortMatches;
+      const reason = attempt > 0 ? "pre_submit_failure" : !canReuse && existing
+        ? existing.proc.alive ? "session_context_changed" : "process_exited" : undefined;
       if (existing && !canReuse) {
         if (existing.busy) throw new Error(spec.provider + ": session is already running a turn for chat " + chatId);
         this.evict(slot);
       }
-      const entry = canReuse ? existing! : this.spawnEntry(slot, key, spec);
+      const entry = canReuse ? existing : this.spawnEntry(slot, key, spec, transient);
       this.clearIdle(entry);
       entry.busy = true;
       entry.lastUsedAt = Date.now();
       entry.proc.resetTurnDiagnostics();
-      let emitted = false;
+      const reused = canReuse && (spec.kind !== "codex-app-server" || entry.codexThreadId !== undefined);
+      let submitted = false;
+      const submit = (line: string) => {
+        signal?.throwIfAborted();
+        this.assertCurrent(entry);
+        // Once a write can reach the child, a disconnect cannot prove the turn never ran.
+        entry.proc.writeLine(line, () => { submitted = true; });
+      };
       let completed = false;
       try {
+        yield { kind: "session_status", state: reused ? "reused" : reason ? "restarting" : "cold_start", ...(reason ? { reason } : {}) };
+        signal?.throwIfAborted();
+        this.assertCurrent(entry);
         const gen = spec.kind === "codex-app-server"
-          ? this.runCodexTurn(entry, spec, request, effort, signal)
-          : this.runNdjsonTurn(entry, spec, request, signal);
+          ? this.runCodexTurn(entry, spec, request, effort, submit, !reused, signal)
+          : this.runNdjsonTurn(entry, spec, request, submit, !reused, signal);
         for await (const chunk of gen) {
           this.assertCurrent(entry);
           if (chunk.kind === "meta" && chunk.model) entry.lastModel = chunk.model;
-          else emitted = true;
           yield chunk;
         }
         this.assertCurrent(entry);
@@ -439,14 +493,13 @@ export class PersistentCliPool {
         signal?.throwIfAborted();
         // A close or replacement invalidates this stream even if it never produced output.
         if (!this.isCurrent(entry)) throw new Error(spec.provider + ": CLI session is closed");
-        // If a previously warm process died before producing output, respawn once with full history.
-        if (canReuse && !emitted && attempt === 0) continue;
+        if (canReuse && !submitted && attempt === 0) continue;
         throw error instanceof Error && error.message.startsWith(spec.provider + ": ")
           ? error
           : entry.proc.formatError(spec.provider, error, spec.secrets);
       } finally {
         entry.busy = false;
-        if (completed && entry.proc.alive && this.isCurrent(entry)) {
+        if (!transient && completed && entry.proc.alive && this.isCurrent(entry)) {
           this.touchIdle(entry);
         } else {
           this.evictIfCurrent(entry);
@@ -455,12 +508,12 @@ export class PersistentCliPool {
     }
   }
 
-  private spawnEntry(slot: string, key: string, spec: PersistentSessionSpec): PoolEntry {
-    this.evictOverflow();
+  private spawnEntry(slot: string, key: string, spec: PersistentSessionSpec, transient = false): PoolEntry {
+    if (!transient) this.evictOverflow();
     const protocolArgs = spec.kind === "codex-app-server" ? ["app-server"] : spec.args;
     const proc = new JsonLineProcess(spec.binary, [...(spec.argvPrefix ?? []), ...protocolArgs], spec);
     const entry: PoolEntry = {
-      slot, sessionKey: key, generation: ++this.nextGeneration, spec, proc, busy: false, turnsCompleted: 0, expectedHistoryLen: 0,
+      slot, sessionKey: key, generation: ++this.nextGeneration, transient, proc, busy: false, turnsCompleted: 0, expectedHistoryLen: 0,
       lastUsedAt: Date.now(), lastModel: "", idleTimer: null, nextRpcId: 1,
     };
     this.entries.set(slot, entry);
@@ -471,14 +524,16 @@ export class PersistentCliPool {
   }
 
   private evictOverflow(): void {
-    while (this.entries.size >= this.maxSessions) {
+    let sessionCount = [...this.entries.values()].filter((entry) => !entry.transient).length;
+    while (sessionCount >= this.maxSessions) {
       let oldest: PoolEntry | undefined;
       for (const candidate of this.entries.values()) {
-        if (candidate.busy) continue;
+        if (candidate.busy || candidate.transient) continue;
         if (!oldest || candidate.lastUsedAt < oldest.lastUsedAt) oldest = candidate;
       }
       if (!oldest) break;
       this.evict(oldest.slot);
+      sessionCount--;
     }
   }
 
@@ -491,6 +546,7 @@ export class PersistentCliPool {
 
   private touchIdle(entry: PoolEntry): void {
     this.clearIdle(entry);
+    entry.lastUsedAt = Date.now();
     entry.idleTimer = setTimeout(() => {
       if (!entry.busy) this.evictIfCurrent(entry);
     }, this.idleTtlMs);
@@ -522,6 +578,8 @@ export class PersistentCliPool {
     entry: PoolEntry,
     spec: NdjsonSessionSpec,
     request: ModelStreamRequest,
+    submit: (line: string) => void,
+    announceReady: boolean,
     signal?: AbortSignal,
   ): AsyncIterable<ModelStreamChunk> {
     const parser = spec.createParser();
@@ -540,7 +598,8 @@ export class PersistentCliPool {
       yield { kind: "meta", provider: spec.provider, model: entry.lastModel };
     }
     const isFirstTurn = entry.turnsCompleted === 0;
-    entry.proc.writeLine(spec.formatInput(request, isFirstTurn));
+    submit(spec.formatInput(request, isFirstTurn));
+    if (announceReady) yield { kind: "session_status", state: "ready" };
 
     let hasReply = false;
     let completed = false;
@@ -604,8 +663,7 @@ export class PersistentCliPool {
     }
   }
 
-  private async initCodex(entry: PoolEntry, signal?: AbortSignal): Promise<string> {
-    const spec = entry.spec as CodexAppServerSpec;
+  private async initCodex(entry: PoolEntry, spec: CodexAppServerSpec, signal?: AbortSignal): Promise<string> {
     await this.rpcCall(entry, "initialize", { clientInfo: { name: "herdr-bot", version: "0.1.0" } }, signal);
     this.assertCurrent(entry);
     entry.proc.writeLine(JSON.stringify({ jsonrpc: "2.0", method: "initialized", params: {} }));
@@ -631,21 +689,22 @@ export class PersistentCliPool {
     spec: CodexAppServerSpec,
     request: ModelStreamRequest,
     effort: ModelEffort,
+    submit: (line: string) => void,
+    announceReady: boolean,
     signal?: AbortSignal,
   ): AsyncIterable<ModelStreamChunk> {
     if (!entry.codexThreadId) {
-      entry.codexReady ??= this.initCodex(entry, signal);
-      const threadId = await (signal
-        ? Promise.race([
-            entry.codexReady,
-            new Promise<never>((_, reject) => {
-              if (signal.aborted) { reject(signal.reason); return; }
-              signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-            }),
-          ])
-        : entry.codexReady);
+      signal?.throwIfAborted();
+      entry.codexReady ??= this.initCodex(entry, spec, signal);
+      const { promise: aborted, reject } = Promise.withResolvers<never>();
+      const onAbort = () => reject(signal?.reason);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        entry.codexThreadId = await Promise.race([entry.codexReady, aborted]);
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+      }
       this.assertCurrent(entry);
-      entry.codexThreadId = threadId;
     }
     const threadId = entry.codexThreadId;
     if (entry.lastModel) {
@@ -654,13 +713,15 @@ export class PersistentCliPool {
     const isFirstTurn = entry.turnsCompleted === 0;
     const turnRpcId = entry.nextRpcId++;
     const body = spec.formatInput(request, isFirstTurn);
-    entry.proc.writeLine(JSON.stringify({
+    entry.proc.drainBufferedFrames((frame) => { this.rejectServerRequest(entry, frame); });
+    submit(JSON.stringify({
       jsonrpc: "2.0",
       id: turnRpcId,
       method: "turn/start",
       params: {
         threadId,
         input: [{ type: "text", text: body }],
+        summary: "concise",
         ...(effort ? { effort } : {}),
       },
     }));
@@ -670,6 +731,9 @@ export class PersistentCliPool {
     let hasReply = false;
     let completed = false;
     let fallbackReply = "";
+    const earlyFrames: JsonObject[] = [];
+    const reasoning = createCodexReasoning();
+    const notificationTurn = (params: JsonObject) => asText(params.turnId) || asText(asObject(params.turn)?.id);
     const onAbort = () => {
       if (turnId && entry.proc.alive) {
         try {
@@ -686,15 +750,17 @@ export class PersistentCliPool {
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
+      if (announceReady) yield { kind: "session_status", state: "ready" };
       while (true) {
-        const frame = await entry.proc.nextFrame(signal);
+        signal?.throwIfAborted();
+        const frame = (turnId ? earlyFrames.shift() : undefined) ?? await entry.proc.nextFrame(signal);
         if (frame === null) break;
         if (this.rejectServerRequest(entry, frame)) continue;
         if (frame.id === turnRpcId) {
           const err = asObject(frame.error);
           if (err) throw new Error(asText(err.message) || "turn/start failed");
-          const resolvedId = asText(asObject(asObject(frame.result)?.turn)?.id);
-          if (resolvedId) turnId = resolvedId;
+          turnId = asText(asObject(asObject(frame.result)?.turn)?.id);
+          if (!turnId) throw new Error("codex app-server returned no turn id");
           continue;
         }
         const method = asText(frame.method);
@@ -702,12 +768,13 @@ export class PersistentCliPool {
         if (!method || !params) continue;
         const frameThread = asText(params.threadId) || asText(asObject(params.thread)?.id);
         if (frameThread && frameThread !== threadId) continue;
-        const frameTurn = asText(params.turnId) || asText(asObject(params.turn)?.id);
-        if (method === "turn/started" && !turnId && frameTurn) {
-          turnId = frameTurn;
+        const frameTurn = notificationTurn(params);
+        if (!turnId) {
+          // Notifications can precede the RPC response. Only that response identifies this turn.
+          if (frameThread === threadId && frameTurn) earlyFrames.push(frame);
           continue;
         }
-        if (turnId && frameTurn && frameTurn !== turnId) continue;
+        if (frameTurn !== turnId) continue;
 
         if (method === "item/agentMessage/delta") {
           const text = asText(params.delta);
@@ -715,16 +782,21 @@ export class PersistentCliPool {
             hasReply = true;
             yield { kind: "delta", text };
           }
-        } else if (method === "item/reasoning/summaryTextDelta" || method === "item/reasoning/textDelta") {
-          const text = asText(params.delta);
-          if (text) yield { kind: "thinking_delta", text };
+        } else if (method === "item/reasoning/summaryPartAdded" || method === "item/reasoning/summaryTextDelta" || method === "item/reasoning/textDelta") {
+          const source = method === "item/reasoning/textDelta" ? "content" : "summary";
+          const index = source === "summary" ? params.summaryIndex : params.contentIndex;
+          yield* reasoning.append(asText(params.itemId), source, typeof index === "number" ? index : 0, asText(params.delta));
         } else if (method === "item/started" || method === "item/completed") {
           const item = asObject(params.item);
           if (!item) continue;
-          const toolChunk = codexToolEvent(method, item, spec.secrets);
+          const started = method === "item/started";
+          const toolChunk = codexToolEvent(started, item, spec.secrets);
           if (toolChunk) yield toolChunk;
           const itemType = asText(item.type);
-          if (method === "item/completed" && (itemType === "agentMessage" || itemType === "agent_message") && !hasReply) {
+          if (itemType === "reasoning") {
+            if (started) yield { kind: "thinking_delta", text: "" };
+            else yield* reasoning.snapshot(item);
+          } else if (!started && (itemType === "agentMessage" || itemType === "agent_message") && !hasReply) {
             const text = extractAgentMessageText(item);
             if (text) fallbackReply = text;
           }
@@ -735,8 +807,8 @@ export class PersistentCliPool {
         } else if (method === "turn/completed") {
           const turn = asObject(params.turn);
           const status = asText(turn?.status);
-          if (status === "failed") {
-            const errMsg = asText(asObject(turn?.error)?.message) || "reported a failed turn";
+          if (status === "failed" || status === "interrupted") {
+            const errMsg = asText(asObject(turn?.error)?.message) || "reported an " + status + " turn";
             throw new Error(errMsg);
           }
           if (!hasReply && fallbackReply) {
@@ -753,7 +825,9 @@ export class PersistentCliPool {
         try {
           while (true) {
             const frame = await entry.proc.nextFrame(grace);
-            if (frame === null || asText(frame.method) === "turn/completed") break;
+            if (frame === null) break;
+            const params = asObject(frame.params);
+            if (frame.method === "turn/completed" && params && params.threadId === threadId && notificationTurn(params) === turnId) break;
           }
         } catch {
           // Exceeded interrupt grace period; caller finally block will dispose.

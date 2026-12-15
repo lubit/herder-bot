@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -295,6 +297,159 @@ describe("Stage 6 native Bot REPL", () => {
     while (!predicate() && Date.now() < deadline) await Bun.sleep(10);
     if (!predicate()) throw new Error("Timed out waiting for condition");
   }
+
+  it("resumes the same daemon from the consumed cursor and deduplicates HTTP and WS events", async () => {
+    const produceMissed = Promise.withResolvers<void>();
+    const produceLive = Promise.withResolvers<void>();
+    const resumeAuth = Promise.withResolvers<void>();
+    const provider: ModelProvider = {
+      id: "gateway",
+      async *stream() {
+        yield { kind: "delta", text: "first " };
+        await produceMissed.promise;
+        yield { kind: "delta", text: "replayed " };
+        await produceLive.promise;
+        yield { kind: "delta", text: "live" };
+      },
+    };
+    await withLiveServer(provider, async ({ store }) => {
+      const sockets: WebSocket[] = [];
+      const authCursors: number[] = [];
+      const polledCursors: number[] = [];
+      const reconnectedDeltas: string[] = [];
+      class TrackingSocket extends WebSocket {
+        constructor(url: string | URL) {
+          super(url);
+          sockets.push(this);
+          if (sockets.length === 2) this.addEventListener("message", ({ data }) => {
+            const frame = JSON.parse(String(data));
+            if (frame.type === "event" && frame.kind === "delta") reconnectedDeltas.push(frame.payload.text);
+          });
+        }
+
+        override send(data: Parameters<WebSocket["send"]>[0]): void {
+          const frame = typeof data === "string" ? JSON.parse(data) : null;
+          if (frame?.type === "auth") {
+            authCursors.push(frame.after_seq);
+            if (this === sockets[1]) {
+              void resumeAuth.promise.then(() => {
+                if (this.readyState === WebSocket.OPEN) super.send(data);
+              });
+              return;
+            }
+          }
+          super.send(data);
+        }
+      }
+      const fetchImpl = (async (resource, init) => {
+        const url = new URL(String(resource));
+        if (url.pathname === "/v1/chat/events") polledCursors.push(Number(url.searchParams.get("after_seq")));
+        return fetch(resource, init);
+      }) as typeof fetch;
+      let raw = "";
+      const input = new PassThrough();
+      const output = new Writable({ write(data, _, done) { raw += data.toString(); done(); } });
+      const plain = () => stripVTControlCharacters(raw);
+      const done = runBotTui({ env, cwd: root, input, output, terminal: true, provider: "gateway",
+        fetchImpl, webSocketImpl: TrackingSocket, turnTimeoutMs: 4_000 });
+      try {
+        await waitFor(() => raw.includes("bot> "));
+        input.write("reconnect a running turn\n");
+        await waitFor(() => plain().includes("assistant> first "));
+        const first = store.listEventsAfter("default", 0).find((event) => event.kind === "delta")!;
+        const readsBeforeDrop = polledCursors.length;
+        sockets[0]!.close();
+        await waitFor(() => authCursors.length === 2);
+        expect(authCursors).toEqual([0, first.seq]);
+        expect(polledCursors[readsBeforeDrop]).toBe(first.seq);
+
+        produceMissed.resolve();
+        await waitFor(() => plain().includes("assistant> first replayed "));
+        resumeAuth.resolve();
+        await waitFor(() => reconnectedDeltas.includes("replayed "));
+        await Bun.sleep(60); // Let an in-flight HTTP poll settle before sending the live delta.
+        const readsAfterReconnect = polledCursors.length;
+        produceLive.resolve();
+        await waitFor(() => plain().includes("assistant> first replayed live"));
+        expect(reconnectedDeltas).toEqual(["replayed ", "live"]);
+        expect(polledCursors).toHaveLength(readsAfterReconnect);
+        expect(plain().match(/replayed /gu)).toHaveLength(1);
+        expect(sockets).toHaveLength(2);
+      } finally {
+        produceMissed.resolve();
+        resumeAuth.resolve();
+        produceLive.resolve();
+        input.end("/exit\n");
+        await done;
+      }
+    });
+  }, 10_000);
+
+  it("launches the configured Rust binary with a live daemon and keeps the TS fallback", async () => {
+    const binary = join(root, "fake rust tui");
+    writeFileSync(binary, [
+      "#!/bin/sh",
+      "[ -t 0 ] && [ -t 1 ] && printf 'rust-tty=yes\\n'",
+      'printf "rust-env=%s\\n" "$HERDR_BOT_TUI_FIXTURE" "$HERDR_BOT_STATE_DIR" "$HERDR_BOT_CONFIG_DIR"',
+      'printf "rust-arg=%s\\n" "$@"',
+      "exit 37", "",
+    ].join("\n"), { mode: 0o700 });
+    const cli = resolve(import.meta.dir, "../../bin/hc-bot.ts");
+    const flags = { chat: "main:test thread", repo: "test repo", cwd: root, provider: "gateway", model: "test/model",
+      "state-dir": config.stateDir, "config-dir": config.configDir };
+    const command = [process.execPath, "run", cli, "tui", ...Object.entries(flags).flatMap(([name, value]) => ["--" + name, value])];
+    const childEnv = { ...env, HERDR_BOT_TUI_BIN: binary, HERDR_BOT_TUI_FIXTURE: "inherited value",
+      HERDR_BOT_STATE_DIR: join(root, "ignored-state"), HERDR_BOT_CONFIG_DIR: join(root, "ignored-config") };
+
+    async function runInPty(env: NodeJS.ProcessEnv) {
+      let output = "", sentQuit = false;
+      const decoder = new TextDecoder();
+      const child = Bun.spawn(command, { cwd: root, env, signal: AbortSignal.timeout(4_000), terminal: {
+        cols: 100, rows: 30,
+        data(terminal, bytes) {
+          output += decoder.decode(bytes, { stream: true });
+          if (!sentQuit && output.includes("bot> ")) {
+            sentQuit = true;
+            terminal.write("/exit\n");
+          }
+        },
+      } });
+      try { return { code: await child.exited, output }; }
+      finally { child.terminal?.close(); }
+    }
+
+    await withLiveServer({ id: "gateway", async *stream() { yield { kind: "delta", text: "ok" }; } }, async () => {
+      const rust = await runInPty(childEnv);
+      expect(rust.code).toBe(37);
+      const lines = rust.output.split(/\r?\n/u);
+      expect(lines).toContain("rust-tty=yes");
+      expect(lines.filter((line) => line.startsWith("rust-env="))).toEqual(
+        ["inherited value", config.stateDir, config.configDir].map((value) => "rust-env=" + value),
+      );
+      expect(lines.filter((line) => line.startsWith("rust-arg="))).toEqual(
+        Object.entries(flags).map(([name, value]) => "rust-arg=--" + name + "=" + value),
+      );
+      const legacy = await runInPty({ ...childEnv, HERDR_BOT_LEGACY_TUI: "1" });
+      expect(legacy.code).toBe(0);
+      expect(legacy.output).toContain("Thread main:test thread");
+      expect(legacy.output).toContain("Bye.");
+      expect(legacy.output).not.toContain("rust-tty=");
+
+      let pipedOutput = "";
+      const piped = spawn(command[0]!, command.slice(1), { cwd: root, env: childEnv, signal: AbortSignal.timeout(4_000) });
+      piped.stdout.setEncoding("utf8").on("data", (data: string) => { pipedOutput += data; });
+      piped.stdin.end("/exit\n");
+      expect((await once(piped, "close"))[0]).toBe(0);
+      expect(pipedOutput).toContain("Thread main:test thread");
+      expect(pipedOutput).not.toContain("rust-tty=");
+    });
+
+    const offline = await runInPty(childEnv);
+    expect(offline.code).toBe(0);
+    expect(offline.output).toContain("· local ·");
+    expect(offline.output).toContain("Bye.");
+    expect(offline.output).not.toContain("rust-tty=");
+  }, 20_000);
 
   it("hides thinking by default with a thinking spinner, toggles via /thinking on|off, and stays clean in non-TTY", async () => {
     const provider: ModelProvider = {

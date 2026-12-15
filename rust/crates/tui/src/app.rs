@@ -1,0 +1,1106 @@
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use futures_util::StreamExt;
+use herdr_bot_protocol::{
+    CancelChatRequest, ChatEventRecord, DaemonClient, EndpointFile, ModelSelection,
+    SendChatRequest, SeqDeduplicator, WsConnectionState, WsHandle, WsMessage, spawn_ws_client,
+};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use tokio::sync::mpsc;
+use tokio::time::{MissedTickBehavior, interval};
+use uuid::Uuid;
+
+use crate::commands::{
+    AsyncEventRoute, CommandContext, CommandOutcome, execute_slash_command, format_history_turns,
+    format_status_header, normalize_provider, route_async_event,
+};
+use crate::editor::InputEditor;
+use crate::inline_term::InlineTerminal;
+use crate::live_region::ActiveTurnRenderer;
+use crate::text::{
+    Palette, display_width, osc_7501, single_line, truncate_display_width, wrap_styled_line,
+};
+use crate::thinking::ThinkingMode;
+
+const SPINNER_TICK: Duration = Duration::from_millis(80);
+const POLL_FALLBACK_TICK: Duration = Duration::from_millis(200);
+const CTRL_C_EXIT_WINDOW: Duration = Duration::from_secs(3);
+
+pub struct AppConfig {
+    pub chat_id: String,
+    pub repo_slug: String,
+    pub cwd: PathBuf,
+    pub state_dir: PathBuf,
+    pub config_dir: PathBuf,
+    pub explicit_provider: Option<String>,
+    pub explicit_model: Option<String>,
+    pub palette: Palette,
+    pub poll_tty_size: bool,
+}
+
+fn current_tty_size(poll_tty_size: bool) -> Option<(u16, u16)> {
+    if !poll_tty_size {
+        return None;
+    }
+    crossterm::terminal::size()
+        .ok()
+        .filter(|&(w, h)| w >= 2 && h >= 2)
+}
+
+fn live_width<W: Write>(term: &InlineTerminal<W>, poll_tty_size: bool) -> usize {
+    usize::from(
+        current_tty_size(poll_tty_size)
+            .map(|(w, _)| w)
+            .unwrap_or_else(|| term.size().0),
+    )
+}
+
+struct ActiveTurn {
+    client_msg_id: String,
+    turn_id: Option<String>,
+    renderer: ActiveTurnRenderer,
+    cancelling: bool,
+}
+
+enum CmdTaskMsg {
+    Finished(Result<CommandOutcome, String>),
+    TurnSubmitted {
+        client_msg_id: String,
+        result: Result<Option<String>, String>,
+    },
+}
+
+pub async fn run_app<W: Write>(
+    config: AppConfig,
+    endpoint: EndpointFile,
+    mut term: InlineTerminal<W>,
+) -> anyhow::Result<()> {
+    let mut client = DaemonClient::new(endpoint.clone())?;
+    let mut chat_id = config.chat_id.clone();
+
+    // 1. Hydrate recent history + initial sequence baseline + bot_id via GET /v1/chat/turns.
+    let (mut bot_id, initial_seq, history_turns) = match client.chat_turns(&chat_id, 6).await {
+        Ok(resp) if resp.ok => (resp.bot_id, resp.last_seq, resp.turns),
+        _ => {
+            let fallback_seq = client.latest_seq_fallback(&chat_id).await.unwrap_or(0);
+            let inferred_bot = infer_bot_id(&chat_id);
+            (inferred_bot, fallback_seq, Vec::new())
+        }
+    };
+
+    // 2. Fetch board snapshot + active model catalog for the status header.
+    let board = client.orca_board(Some(&config.repo_slug)).await.ok();
+    let mut active_model = board
+        .as_ref()
+        .and_then(|b| b.model_config.as_ref())
+        .map(|mc| mc.active.clone())
+        .unwrap_or_default();
+    if active_model.provider.is_empty()
+        && let Ok(catalog) = client.models(Some(&bot_id)).await
+    {
+        active_model = catalog.active;
+    }
+    let mut explicit_provider = config
+        .explicit_provider
+        .as_deref()
+        .map(normalize_provider)
+        .filter(|s| !s.is_empty());
+    let mut explicit_model = config
+        .explicit_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    // 3. Connect persistent WS with 30s ping heartbeat + cursor-preserving reconnect.
+    let dedup = SeqDeduplicator::new(chat_id.clone(), initial_seq);
+    let (ws_handle, mut ws_rx) =
+        spawn_ws_client(config.state_dir.clone(), endpoint, dedup.clone());
+    let mut ws_state = WsConnectionState::Connecting;
+
+    // 4. Emit initial OSC 7501 idle + status header + recent 6 turns to native scrollback.
+    term.write_raw(osc_7501("idle").as_bytes())?;
+    if let Some((real_w, real_h)) = current_tty_size(config.poll_tty_size)
+        && (real_w, real_h) != term.size()
+    {
+        term.resize(real_w, real_h, &[], None)?;
+    }
+    let (w, _) = term.size();
+    let bot_entry = board
+        .as_ref()
+        .and_then(|b| b.bots.iter().find(|entry| entry.id == bot_id).or_else(|| b.bots.first()));
+    let episodes_total = board.as_ref().map(|b| b.episodes_summary.total).unwrap_or(0);
+    let display_model = effective_display_model(&active_model, &explicit_provider, &explicit_model);
+
+    let mut startup_lines = format_status_header(
+        bot_entry,
+        &chat_id,
+        &display_model,
+        episodes_total,
+        usize::from(w),
+        config.palette,
+    );
+    startup_lines.extend(format_history_turns(
+        &history_turns,
+        usize::from(w),
+        config.palette,
+    ));
+
+    let mut editor = InputEditor::new();
+    let mut thinking_mode = ThinkingMode::Summary;
+    let mut active_turn: Option<ActiveTurn> = None;
+    let mut has_established_session = false;
+    let mut last_ctrl_c: Option<Instant> = None;
+    let mut running_cmd = false;
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<CmdTaskMsg>();
+    let mut pending_commit: Vec<Line<'static>> = startup_lines;
+
+    redraw_frame(
+        &mut term,
+        current_tty_size(config.poll_tty_size),
+        &mut pending_commit,
+        active_turn.as_ref(),
+        &editor,
+        &display_model,
+        &ws_state,
+        thinking_mode,
+        running_cmd,
+        config.palette,
+        Instant::now(),
+    )?;
+
+    let mut events = EventStream::new();
+    let mut spinner_ticker = interval(SPINNER_TICK);
+    spinner_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut poll_ticker = interval(POLL_FALLBACK_TICK);
+    poll_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    let mut exiting = false;
+
+    while !exiting {
+        let has_turn = active_turn.is_some();
+        let needs_poll = has_turn && ws_state != WsConnectionState::Connected;
+
+        tokio::select! {
+            maybe_ev = events.next() => {
+                let Some(Ok(ev)) = maybe_ev else {
+                    break;
+                };
+                let now = Instant::now();
+                match ev {
+                    Event::Resize(ev_w, ev_h) => {
+                        let (real_w, real_h) = current_tty_size(config.poll_tty_size)
+                            .unwrap_or((ev_w.max(2), ev_h.max(2)));
+                        let disp = effective_display_model(&active_model, &explicit_provider, &explicit_model);
+                        let (vp, cursor) = build_viewport(
+                            active_turn.as_ref(),
+                            &editor,
+                            &disp,
+                            &ws_state,
+                            thinking_mode,
+                            running_cmd,
+                            usize::from(real_w),
+                            usize::from(real_h),
+                            config.palette,
+                            now,
+                        );
+                        term.resize(real_w, real_h, &vp, cursor)?;
+                        continue;
+                    }
+                    Event::Paste(pasted) => {
+                        last_ctrl_c = None;
+                        editor.insert_str(&pasted);
+                    }
+                    Event::Key(key) => {
+                        if matches!(key.kind, KeyEventKind::Release) {
+                            continue;
+                        }
+                        let width = live_width(&term, config.poll_tty_size);
+                        if handle_key_event(
+                            key,
+                            &mut editor,
+                            &mut active_turn,
+                            &mut last_ctrl_c,
+                            &mut pending_commit,
+                            &mut exiting,
+                            &client,
+                            &ws_handle,
+                            &chat_id,
+                            &bot_id,
+                            &config,
+                            &active_model,
+                            &explicit_provider,
+                            &explicit_model,
+                            thinking_mode,
+                            has_established_session,
+                            &mut running_cmd,
+                            &cmd_tx,
+                            width,
+                            now,
+                        ).await {
+                            // If a turn just started, emit OSC 7501 working.
+                            if active_turn.is_some() && !has_turn {
+                                term.write_raw(osc_7501("working").as_bytes())?;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(ws_msg) = ws_rx.recv() => {
+                let now = Instant::now();
+                let width = live_width(&term, config.poll_tty_size);
+                match ws_msg {
+                    WsMessage::State(st) => {
+                        ws_state = st;
+                    }
+                    WsMessage::EndpointUpdated(new_ep) => {
+                        if let Ok(new_client) = DaemonClient::new(new_ep) {
+                            client = new_client;
+                        }
+                    }
+                    WsMessage::ModelSync { chat_id: synced_chat, active } => {
+                        if synced_chat.is_none() || synced_chat.as_deref() == Some(chat_id.as_str()) {
+                            active_model = active;
+                        }
+                    }
+                    WsMessage::Event(record) => {
+                        let finished = process_chat_event(
+                            &record,
+                            &chat_id,
+                            &bot_id,
+                            &mut active_turn,
+                            &mut active_model,
+                            &mut explicit_provider,
+                            &mut explicit_model,
+                            &mut has_established_session,
+                            &mut pending_commit,
+                            width,
+                            config.palette,
+                            now,
+                        );
+                        if finished {
+                            term.write_raw(osc_7501("idle").as_bytes())?;
+                        }
+                    }
+                }
+            }
+            Some(cmd_msg) = cmd_rx.recv() => {
+                match cmd_msg {
+                    CmdTaskMsg::TurnSubmitted { client_msg_id, result } => {
+                        match result {
+                            Ok(Some(tid)) => {
+                                if let Some(turn) = active_turn.as_mut()
+                                    && turn.client_msg_id == client_msg_id
+                                    && turn.turn_id.is_none()
+                                {
+                                    turn.turn_id = Some(tid.clone());
+                                    if turn.cancelling {
+                                        send_cancel_async(client.clone(), &ws_handle, &chat_id, Some(tid));
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                if active_turn.as_ref().is_some_and(|t| t.client_msg_id == client_msg_id && t.turn_id.is_none()) {
+                                    active_turn = None;
+                                    pending_commit.push(Line::from(vec![
+                                        Span::styled("Error: ".to_string(), config.palette.red_bold()),
+                                        Span::styled("botd did not return turn_id".to_string(), config.palette.red()),
+                                    ]));
+                                    term.write_raw(osc_7501("idle").as_bytes())?;
+                                }
+                            }
+                            Err(err_msg) => {
+                                if active_turn.as_ref().is_some_and(|t| t.client_msg_id == client_msg_id && t.turn_id.is_none()) {
+                                    active_turn = None;
+                                    pending_commit.push(Line::from(vec![
+                                        Span::styled("Error: ".to_string(), config.palette.red_bold()),
+                                        Span::styled(
+                                            format!("botd submission could not be confirmed: {err_msg}"),
+                                            config.palette.red(),
+                                        ),
+                                    ]));
+                                    term.write_raw(osc_7501("idle").as_bytes())?;
+                                }
+                            }
+                        }
+                    }
+                    CmdTaskMsg::Finished(result) => {
+                running_cmd = false;
+                match result {
+                    Ok(CommandOutcome::Print(lines)) => {
+                        pending_commit.extend(lines);
+                    }
+                    Ok(CommandOutcome::ModelSelected { active, lines }) => {
+                        active_model = active;
+                        explicit_provider = None;
+                        explicit_model = None;
+                        has_established_session = false;
+                        pending_commit.extend(lines);
+                    }
+                    Ok(CommandOutcome::ModelSynced { active, lines }) => {
+                        active_model = active;
+                        pending_commit.extend(lines);
+                    }
+                    Ok(CommandOutcome::SwitchThread { chat_id: next_chat, last_seq, lines }) => {
+                        chat_id = next_chat.clone();
+                        bot_id = infer_bot_id(&chat_id);
+                        has_established_session = false;
+                        ws_handle.subscribe(next_chat, last_seq);
+                        pending_commit.extend(lines);
+                    }
+                    Ok(CommandOutcome::SetThinking { mode, lines }) => {
+                        thinking_mode = mode;
+                        if let Some(turn) = active_turn.as_mut() {
+                            turn.renderer.set_thinking_mode(mode);
+                        }
+                        pending_commit.extend(lines);
+                    }
+                    Ok(CommandOutcome::CancelTurn) => {
+                        let width = live_width(&term, config.poll_tty_size);
+                        cancel_active_turn(
+                            &mut active_turn,
+                            &client,
+                            &ws_handle,
+                            &chat_id,
+                            &mut pending_commit,
+                            width,
+                        );
+                    }
+                    Ok(CommandOutcome::Exit) => {
+                        pending_commit.push(Line::from("Bye."));
+                        exiting = true;
+                    }
+                    Err(err_msg) => {
+                        pending_commit.push(Line::from(vec![
+                            Span::styled("Error: ".to_string(), config.palette.red_bold()),
+                            Span::styled(err_msg, config.palette.red()),
+                        ]));
+                    }
+                }
+                    }
+                }
+            }
+            _ = spinner_ticker.tick(), if has_turn => {
+                if let Some(turn) = active_turn.as_mut() {
+                    turn.renderer.tick_spinner();
+                }
+            }
+            _ = poll_ticker.tick(), if needs_poll => {
+                let cursor = dedup.last_seq();
+                if let Ok(page) = client.list_events(&chat_id, cursor, 200).await {
+                    let now = Instant::now();
+                    let width = live_width(&term, config.poll_tty_size);
+                    for mut ev in page.events {
+                        if ev.chat_id.is_empty() {
+                            ev.chat_id = chat_id.clone();
+                        }
+                        if dedup.accept(&ev.chat_id, ev.seq) {
+                            let finished = process_chat_event(
+                                &ev,
+                                &chat_id,
+                                &bot_id,
+                                &mut active_turn,
+                                &mut active_model,
+                                &mut explicit_provider,
+                                &mut explicit_model,
+                                &mut has_established_session,
+                                &mut pending_commit,
+                                width,
+                                config.palette,
+                                now,
+                            );
+                            if finished {
+                                term.write_raw(osc_7501("idle").as_bytes())?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let disp = effective_display_model(&active_model, &explicit_provider, &explicit_model);
+        let live_size = current_tty_size(config.poll_tty_size);
+        if exiting {
+            if let Some((real_w, real_h)) = live_size
+                && (real_w, real_h) != term.size()
+            {
+                if !pending_commit.is_empty() {
+                    term.resize_and_commit_and_draw(
+                        real_w,
+                        real_h,
+                        &pending_commit,
+                        &[],
+                        None,
+                    )?;
+                    pending_commit.clear();
+                } else {
+                    term.resize(real_w, real_h, &[], None)?;
+                }
+                break;
+            }
+            if !pending_commit.is_empty() {
+                term.commit_and_draw(&pending_commit, &[], None)?;
+                pending_commit.clear();
+            } else {
+                term.clear()?;
+            }
+            break;
+        }
+        redraw_frame(
+            &mut term,
+            live_size,
+            &mut pending_commit,
+            active_turn.as_ref(),
+            &editor,
+            &disp,
+            &ws_state,
+            thinking_mode,
+            running_cmd,
+            config.palette,
+            Instant::now(),
+        )?;
+    }
+
+    ws_handle.shutdown();
+    term.clear()?;
+    term.write_raw(osc_7501("idle").as_bytes())?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_key_event(
+    key: KeyEvent,
+    editor: &mut InputEditor,
+    active_turn: &mut Option<ActiveTurn>,
+    last_ctrl_c: &mut Option<Instant>,
+    pending_commit: &mut Vec<Line<'static>>,
+    exiting: &mut bool,
+    client: &DaemonClient,
+    ws_handle: &WsHandle,
+    chat_id: &str,
+    bot_id: &str,
+    config: &AppConfig,
+    active_model: &ModelSelection,
+    explicit_provider: &Option<String>,
+    explicit_model: &Option<String>,
+    thinking_mode: ThinkingMode,
+    has_established_session: bool,
+    running_cmd: &mut bool,
+    cmd_tx: &mpsc::UnboundedSender<CmdTaskMsg>,
+    width: usize,
+    now: Instant,
+) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+    if ctrl && key.code == KeyCode::Char('c') {
+        if active_turn.is_some() {
+            *last_ctrl_c = None;
+            cancel_active_turn(active_turn, client, ws_handle, chat_id, pending_commit, width);
+            return false;
+        }
+        if !editor.is_empty() {
+            *last_ctrl_c = None;
+            editor.clear();
+            return false;
+        }
+        if let Some(prev) = *last_ctrl_c
+            && now.saturating_duration_since(prev) <= CTRL_C_EXIT_WINDOW
+        {
+            pending_commit.push(Line::from("Bye."));
+            *exiting = true;
+            return false;
+        }
+        *last_ctrl_c = Some(now);
+        pending_commit.push(Line::from(Span::styled(
+            "再按一次 Ctrl+C 或输入 /exit 退出。".to_string(),
+            config.palette.dim(),
+        )));
+        return false;
+    }
+
+    if ctrl && key.code == KeyCode::Char('d') && editor.is_empty() && active_turn.is_none() {
+        pending_commit.push(Line::from("Bye."));
+        *exiting = true;
+        return false;
+    }
+
+    if key.code == KeyCode::Esc && active_turn.is_some() {
+        *last_ctrl_c = None;
+        cancel_active_turn(active_turn, client, ws_handle, chat_id, pending_commit, width);
+        return false;
+    }
+
+    *last_ctrl_c = None;
+
+    match key.code {
+        KeyCode::Enter if shift || alt => {
+            editor.insert_char('\n');
+        }
+        KeyCode::Enter => {
+            let raw = editor.submit();
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            if trimmed == "/stop" {
+                if active_turn.is_some() {
+                    cancel_active_turn(active_turn, client, ws_handle, chat_id, pending_commit, width);
+                } else {
+                    pending_commit.push(Line::from("No active turn."));
+                }
+                return false;
+            }
+            if trimmed == "/exit" || trimmed == "/quit" {
+                pending_commit.push(Line::from("Bye."));
+                *exiting = true;
+                return false;
+            }
+            if trimmed.starts_with('/') {
+                if *running_cmd {
+                    pending_commit.push(Line::from(Span::styled(
+                        "上一条命令仍在执行中，请稍候…".to_string(),
+                        config.palette.dim(),
+                    )));
+                    return false;
+                }
+                if active_turn.is_some() && !matches!(trimmed.split_whitespace().next(), Some("/thinking" | "/help")) {
+                    pending_commit.push(Line::from(Span::styled(
+                        "当前回复进行中，请先等待完成或输入 /stop / 按 Ctrl+C 取消。".to_string(),
+                        config.palette.dim(),
+                    )));
+                    return false;
+                }
+                *running_cmd = true;
+                let ctx = CommandContext {
+                    client: client.clone(),
+                    chat_id: chat_id.to_string(),
+                    bot_id: bot_id.to_string(),
+                    repo_slug: config.repo_slug.clone(),
+                    cwd: config.cwd.clone(),
+                    config_dir: config.config_dir.clone(),
+                    thinking_mode,
+                    active_model: effective_display_model(active_model, explicit_provider, explicit_model),
+                };
+                let cmd_line = trimmed.to_string();
+                let tx = cmd_tx.clone();
+                let palette = config.palette;
+                tokio::spawn(async move {
+                    let res = execute_slash_command(&ctx, &cmd_line, width, palette).await;
+                    let _ = tx.send(CmdTaskMsg::Finished(res));
+                });
+                return false;
+            }
+
+            // Regular user chat message.
+            if active_turn.is_some() {
+                pending_commit.push(Line::from(Span::styled(
+                    "当前回复进行中，请先等待完成或按 Ctrl+C 取消。".to_string(),
+                    config.palette.dim(),
+                )));
+                return false;
+            }
+
+            // Blank line separator + permanent `you>` echo in scrollback.
+            pending_commit.push(Line::default());
+            for (idx, line_text) in trimmed.lines().enumerate() {
+                let l = if idx == 0 {
+                    Line::from(vec![
+                        Span::styled("you> ".to_string(), config.palette.user_prompt()),
+                        Span::raw(line_text.to_string()),
+                    ])
+                } else {
+                    Line::from(format!("     {line_text}"))
+                };
+                pending_commit.extend(wrap_styled_line(&l, width.max(12), "     ", Style::default()));
+            }
+
+            let disp = effective_display_model(active_model, explicit_provider, explicit_model);
+            let client_msg_id = format!("tui-{}", Uuid::new_v4());
+            let req = SendChatRequest {
+                chat_id: chat_id.to_string(),
+                client_msg_id: client_msg_id.clone(),
+                text: trimmed.to_string(),
+                channel: "herdr_local".to_string(),
+                scope_repo: Some(config.repo_slug.clone()),
+                provider: explicit_provider.clone(),
+                model: explicit_model.clone(),
+                effort: None,
+            };
+
+            let renderer = ActiveTurnRenderer::new(
+                config.palette,
+                thinking_mode,
+                disp.provider,
+                disp.model,
+                has_established_session,
+                now,
+            );
+            *active_turn = Some(ActiveTurn {
+                client_msg_id: client_msg_id.clone(),
+                turn_id: None,
+                renderer,
+                cancelling: false,
+            });
+
+            // Dispatch POST /v1/chat/send asynchronously so `you>` + spinner paint in 0ms
+            // and Ctrl+C stays immediately responsive even if botd is slow to ack.
+            let submit_client = client.clone();
+            let submit_tx = cmd_tx.clone();
+            tokio::spawn(async move {
+                let result = submit_client
+                    .send_chat(&req)
+                    .await
+                    .map(|r| r.turn_id.filter(|s| !s.is_empty()))
+                    .map_err(|e| e.to_string());
+                let _ = submit_tx.send(CmdTaskMsg::TurnSubmitted {
+                    client_msg_id,
+                    result,
+                });
+            });
+            return true;
+        }
+        KeyCode::Tab => {
+            editor.tab_complete();
+        }
+        KeyCode::Left => editor.move_left(),
+        KeyCode::Right => editor.move_right(),
+        KeyCode::Home => editor.move_home(),
+        KeyCode::End => editor.move_end(),
+        KeyCode::Up => editor.history_prev(),
+        KeyCode::Down => editor.history_next(),
+        KeyCode::Backspace => editor.backspace(),
+        KeyCode::Delete => editor.delete_forward(),
+        KeyCode::Char('a') if ctrl => editor.move_home(),
+        KeyCode::Char('e') if ctrl => editor.move_end(),
+        KeyCode::Char('u') if ctrl => editor.kill_to_start(),
+        KeyCode::Char('k') if ctrl => editor.kill_to_end(),
+        KeyCode::Char('w') if ctrl => editor.delete_word_backward(),
+        KeyCode::Char(c) if !ctrl && !alt => editor.insert_char(c),
+        _ => {}
+    }
+    false
+}
+
+fn cancel_active_turn(
+    active_turn: &mut Option<ActiveTurn>,
+    client: &DaemonClient,
+    ws_handle: &WsHandle,
+    chat_id: &str,
+    pending_commit: &mut Vec<Line<'static>>,
+    width: usize,
+) {
+    let Some(turn) = active_turn.as_mut() else {
+        return;
+    };
+    if turn.cancelling {
+        return;
+    }
+    turn.cancelling = true;
+    pending_commit.extend(turn.renderer.mark_cancelling(width));
+    send_cancel_async(client.clone(), ws_handle, chat_id, turn.turn_id.clone());
+}
+
+fn send_cancel_async(
+    client: DaemonClient,
+    ws_handle: &WsHandle,
+    chat_id: &str,
+    turn_id: Option<String>,
+) {
+    ws_handle.cancel(chat_id.to_string(), turn_id.clone());
+    let req = CancelChatRequest {
+        chat_id: chat_id.to_string(),
+        turn_id,
+    };
+    tokio::spawn(async move {
+        let _ = client.cancel_chat(&req).await;
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_chat_event(
+    event: &ChatEventRecord,
+    chat_id: &str,
+    bot_id: &str,
+    active_turn: &mut Option<ActiveTurn>,
+    active_model: &mut ModelSelection,
+    explicit_provider: &mut Option<String>,
+    explicit_model: &mut Option<String>,
+    has_established_session: &mut bool,
+    pending_commit: &mut Vec<Line<'static>>,
+    width: usize,
+    palette: Palette,
+    now: Instant,
+) -> bool {
+    if !event.chat_id.is_empty() && event.chat_id != chat_id {
+        return false;
+    }
+
+    match route_async_event(event, bot_id, width, palette) {
+        AsyncEventRoute::Ignore => return false,
+        AsyncEventRoute::Notice { lines, model_sync } => {
+            if let Some(synced) = model_sync {
+                if synced.provider != active_model.provider || synced.model != active_model.model {
+                    *has_established_session = false;
+                }
+                *active_model = synced;
+                if explicit_provider.is_some() {
+                    *explicit_provider = Some(active_model.provider.clone());
+                    *explicit_model = if active_model.model.is_empty() {
+                        None
+                    } else {
+                        Some(active_model.model.clone())
+                    };
+                }
+            }
+            if let Some(turn) = active_turn.as_mut() {
+                pending_commit.extend(turn.renderer.push_async_notice(lines));
+            } else {
+                pending_commit.extend(lines);
+            }
+            return false;
+        }
+        AsyncEventRoute::NotAsync => {}
+    }
+
+    let Some(turn) = active_turn.as_mut() else {
+        return false;
+    };
+    let Some(ev_turn_id) = event.turn_id.as_deref() else {
+        return false;
+    };
+    if event.kind == "user_msg"
+        && event.payload.get("client_msg_id").and_then(|v| v.as_str())
+            == Some(turn.client_msg_id.as_str())
+        && turn.turn_id.is_none()
+    {
+        turn.turn_id = Some(ev_turn_id.to_string());
+    }
+    if turn.turn_id.as_deref() != Some(ev_turn_id) {
+        return false;
+    }
+
+    let update = turn.renderer.handle_event(event, width, now);
+    if update.session_became_established {
+        *has_established_session = true;
+    }
+    pending_commit.extend(update.committed_lines);
+    if update.turn_finished {
+        *active_turn = None;
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn redraw_frame<W: Write>(
+    term: &mut InlineTerminal<W>,
+    live_size: Option<(u16, u16)>,
+    pending_commit: &mut Vec<Line<'static>>,
+    active_turn: Option<&ActiveTurn>,
+    editor: &InputEditor,
+    display_model: &ModelSelection,
+    ws_state: &WsConnectionState,
+    thinking_mode: ThinkingMode,
+    running_cmd: bool,
+    palette: Palette,
+    now: Instant,
+) -> std::io::Result<()> {
+    let current_size = term.size();
+    let (w, h) = live_size
+        .map(|(rw, rh)| (rw.max(2), rh.max(2)))
+        .unwrap_or(current_size);
+    let resized = (w, h) != current_size;
+
+    let (vp, cursor) = build_viewport(
+        active_turn,
+        editor,
+        display_model,
+        ws_state,
+        thinking_mode,
+        running_cmd,
+        usize::from(w),
+        usize::from(h),
+        palette,
+        now,
+    );
+    if resized {
+        if pending_commit.is_empty() {
+            term.resize(w, h, &vp, cursor)
+        } else {
+            let committed = std::mem::take(pending_commit);
+            term.resize_and_commit_and_draw(w, h, &committed, &vp, cursor)
+        }
+    } else if pending_commit.is_empty() {
+        term.draw(&vp, cursor)
+    } else {
+        let committed = std::mem::take(pending_commit);
+        term.commit_and_draw(&committed, &vp, cursor)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_viewport(
+    active_turn: Option<&ActiveTurn>,
+    editor: &InputEditor,
+    display_model: &ModelSelection,
+    ws_state: &WsConnectionState,
+    thinking_mode: ThinkingMode,
+    running_cmd: bool,
+    width: usize,
+    height: usize,
+    palette: Palette,
+    now: Instant,
+) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
+    let safe_w = width.saturating_sub(1).max(1);
+    let max_total = height.saturating_sub(3).clamp(2, 10);
+    let dock_rows = 2usize; // divider + prompt input line
+    let live_budget = max_total.saturating_sub(dock_rows);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    if let Some(turn) = active_turn {
+        lines.extend(turn.renderer.render_live_lines(width, live_budget, now));
+    } else if running_cmd && live_budget > 0 {
+        lines.push(Line::from(Span::styled(
+            "⠋ 执行命令中…".to_string(),
+            palette.dim(),
+        )));
+    } else if let Some((cmd, desc)) = editor.slash_hint()
+        && live_budget > 0
+    {
+        let hint = truncate_display_width(&format!("  {cmd}  —  {desc}"), safe_w);
+        lines.push(Line::from(Span::styled(hint, palette.dim())));
+    }
+
+    // Subtle divider line with right-aligned engine & WS connection indicator.
+    let ws_badge = match ws_state {
+        WsConnectionState::Connected => "ws",
+        WsConnectionState::Connecting => "ws…",
+        WsConnectionState::Reconnecting => "reconnecting",
+        WsConnectionState::Closed => "offline",
+    };
+    let think_tag = if thinking_mode == ThinkingMode::Summary {
+        String::new()
+    } else {
+        format!(" · think:{}", thinking_mode.as_str())
+    };
+    let status_badge = if active_turn.is_some() {
+        format!(" {} · Esc/Ctrl+C 取消 ", display_model.engine_label())
+    } else {
+        format!(" {} · {ws_badge}{think_tag} ", display_model.engine_label())
+    };
+    let badge_clean = truncate_display_width(&single_line(&status_badge), safe_w.saturating_sub(4));
+    let badge_w = display_width(&badge_clean);
+    let rule_left = safe_w.saturating_sub(badge_w);
+    lines.push(Line::from(vec![
+        Span::styled("─".repeat(rule_left), palette.border()),
+        Span::styled(badge_clean, palette.dim()),
+    ]));
+
+    // Input prompt line (`bot> ...`).
+    let prompt_label = "bot> ";
+    let prompt_w = display_width(prompt_label);
+    let input_avail = safe_w.saturating_sub(prompt_w).max(4);
+    let (visible_text, cursor_offset) = editor.render_window(input_avail);
+    let prompt_row = lines.len() as u16;
+    lines.push(Line::from(vec![
+        Span::styled(prompt_label.to_string(), palette.user_prompt()),
+        Span::raw(visible_text),
+    ]));
+
+    let cursor_x = (prompt_w + cursor_offset).min(safe_w) as u16;
+    (lines, Some((cursor_x, prompt_row)))
+}
+
+fn effective_display_model(
+    active: &ModelSelection,
+    explicit_provider: &Option<String>,
+    explicit_model: &Option<String>,
+) -> ModelSelection {
+    if let Some(p) = explicit_provider {
+        ModelSelection {
+            provider: p.clone(),
+            model: explicit_model.clone().unwrap_or_default(),
+            effort: active.effort.clone(),
+        }
+    } else {
+        active.clone()
+    }
+}
+
+fn infer_bot_id(chat_id: &str) -> String {
+    if let Some((prefix, _)) = chat_id.split_once(':')
+        && !prefix.is_empty()
+    {
+        return prefix.to_string();
+    }
+    "main".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::inline_term::VirtualTerminal;
+
+    #[test]
+    fn redraw_frame_syncs_tty_shrink_before_spinner_tick_and_dedups_single_line_reply() {
+        let now = Instant::now();
+        let palette = Palette::new(false);
+        let editor = InputEditor::new();
+        let model = ModelSelection {
+            provider: "codex".into(),
+            model: "gpt-6.2-sol".into(),
+            effort: String::new(),
+        };
+        let ws_state = WsConnectionState::Connected;
+
+        let mut vt = VirtualTerminal::new(200, 20);
+        let mut term = InlineTerminal::new(Vec::<u8>::new(), 200, 20, false);
+        let mut pending: Vec<Line<'static>> = vec![Line::from("you> 当前在哪个分支？")];
+
+        let mut turn = ActiveTurn {
+            client_msg_id: "m1".into(),
+            turn_id: Some("t1".into()),
+            renderer: ActiveTurnRenderer::new(
+                palette,
+                ThinkingMode::Summary,
+                "codex".into(),
+                "gpt-6.2-sol".into(),
+                false,
+                now,
+            ),
+            cancelling: false,
+        };
+
+        let mk = |seq, kind: &str, payload| ChatEventRecord {
+            seq,
+            chat_id: "default".into(),
+            turn_id: Some("t1".into()),
+            kind: kind.into(),
+            payload,
+            created_at: None,
+        };
+
+        // 1. Cold-start turn renders spinner + 199-col divider + prompt at cols=200.
+        turn.renderer.handle_event(
+            &mk(1, "turn_status", json!({"status": "running", "phase": "starting", "session_state": "cold_start"})),
+            200,
+            now,
+        );
+        redraw_frame(
+            &mut term,
+            Some((200, 20)),
+            &mut pending,
+            Some(&turn),
+            &editor,
+            &model,
+            &ws_state,
+            ThinkingMode::Summary,
+            false,
+            palette,
+            now,
+        )
+        .unwrap();
+        vt.feed(&std::mem::take(term.writer_mut()));
+        assert!(vt.all_visible_text().contains("正在连接 codex"));
+
+        // 2. PTY shrinks 200 -> 161 BEFORE Event::Resize arrives; 80ms spinner_ticker fires.
+        vt.resize_reflow(161, 20);
+        turn.renderer.tick_spinner();
+        redraw_frame(
+            &mut term,
+            Some((161, 20)),
+            &mut pending,
+            Some(&turn),
+            &editor,
+            &model,
+            &ws_state,
+            ThinkingMode::Summary,
+            false,
+            palette,
+            now,
+        )
+        .unwrap();
+        assert_eq!(term.size(), (161, 20));
+        vt.feed(&std::mem::take(term.writer_mut()));
+
+        // 3. Model streams a single line without `\n`, then turn_done carries full reply_md.
+        let u1 = turn
+            .renderer
+            .handle_event(&mk(2, "delta", json!({"text": "当前分支是 `模型选择`。"})), 161, now);
+        pending.extend(u1.committed_lines);
+        redraw_frame(
+            &mut term,
+            Some((161, 20)),
+            &mut pending,
+            Some(&turn),
+            &editor,
+            &model,
+            &ws_state,
+            ThinkingMode::Summary,
+            false,
+            palette,
+            now,
+        )
+        .unwrap();
+        vt.feed(&std::mem::take(term.writer_mut()));
+
+        let u_done = turn.renderer.handle_event(
+            &mk(
+                3,
+                "turn_done",
+                json!({
+                    "status": "succeeded",
+                    "reply_md": "当前分支是 `模型选择`。",
+                    "provider": "codex",
+                    "model": "gpt-6.2-sol",
+                    "duration_ms": 1500
+                }),
+            ),
+            161,
+            now,
+        );
+        pending.extend(u_done.committed_lines);
+        redraw_frame(
+            &mut term,
+            Some((161, 20)),
+            &mut pending,
+            None,
+            &editor,
+            &model,
+            &ws_state,
+            ThinkingMode::Summary,
+            false,
+            palette,
+            now,
+        )
+        .unwrap();
+        vt.feed(&std::mem::take(term.writer_mut()));
+
+        let final_text = vt.all_visible_text();
+        assert!(
+            !final_text.contains("正在连接"),
+            "old spinner stranded left/above assistant reply:\n{final_text}"
+        );
+        assert_eq!(
+            final_text.matches("当前分支是 `模型选择`。").count(),
+            1,
+            "single-line reply duplicated:\n{final_text}"
+        );
+        assert!(
+            final_text
+                .lines()
+                .any(|l| l == "assistant> 当前分支是 `模型选择`。"),
+            "assistant reply should start cleanly at column 0:\n{final_text}"
+        );
+    }
+}

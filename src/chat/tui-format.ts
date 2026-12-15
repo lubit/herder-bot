@@ -184,7 +184,14 @@ export function formatPhaseLabel(
   const memSuffix = recalledCount > 0 ? ` (记忆 ${recalledCount})` : "";
 
   if (phase === "recalling") return `检索记忆中…${memSuffix}`;
-  if (phase === "starting") return `正在连接 ${engine}…${memSuffix}`;
+  if (phase === "starting") {
+    if (payload.session_state === "cold_start") return `正在连接 ${engine}…${memSuffix}`;
+    if (payload.session_state === "restarting") return `正在重启 ${engine}…${memSuffix}`;
+    if (payload.session_state === "reused" || payload.session_state === "ready" || payload.session_reused === true) {
+      return `正在思考 · ${engine}…${memSuffix}`;
+    }
+    return `等待模型回复 · ${engine}…${memSuffix}`;
+  }
   if (phase === "thinking") return `正在思考 · ${engine}…${memSuffix}`;
   if (phase === "tool") {
     const toolLabel = activeTool ? `工具 ${terminalText(activeTool).trim()}` : "调用工具";
