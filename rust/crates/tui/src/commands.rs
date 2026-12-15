@@ -9,11 +9,15 @@ use herdr_bot_protocol::{
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use crate::markdown::render_markdown;
+use crate::editor::{RepoCandidate, SpaceCandidate, TerminalCandidate};
+use crate::markdown::{extract_last_code_block, render_markdown};
 use crate::text::{
-    Palette, display_width, single_line, strip_vt, truncate_display_width, wrap_styled_line,
+    Palette, display_width, osc_52_copy, single_line, strip_vt, truncate_display_width,
+    wrap_styled_line,
 };
 use crate::thinking::ThinkingMode;
+
+pub const OSC_52_MAX_BYTES: usize = 74_994;
 
 pub const HELP_TEXT: &str = "\
 Commands
@@ -35,6 +39,7 @@ Commands
   /effort <level>    Set reasoning effort (or default)
   /dispatch [agent] <repo_or_path> <task...>
   /thinking [summary|on|off] Show or toggle thinking mode (default: summary)
+  /copy [reply|code] Copy latest reply or last code block to clipboard
   /stop              Cancel the current reply
   /help              Show available commands
   /exit              Exit Herdr Bot TUI";
@@ -186,10 +191,16 @@ pub enum CommandOutcome {
     Print(Vec<Line<'static>>),
     ModelSelected {
         active: ModelSelection,
+        catalog: Option<Box<ModelCatalog>>,
         lines: Vec<Line<'static>>,
     },
     ModelSynced {
         active: ModelSelection,
+        catalog: Option<Box<ModelCatalog>>,
+        lines: Vec<Line<'static>>,
+    },
+    BoardRefreshed {
+        terminals: Vec<TerminalCandidate>,
         lines: Vec<Line<'static>>,
     },
     SwitchThread {
@@ -203,6 +214,110 @@ pub enum CommandOutcome {
     },
     CancelTurn,
     Exit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyOutcome {
+    pub osc52_seq: Option<String>,
+    pub message: Line<'static>,
+}
+
+/// Prepares a local `/copy [reply|code]` action using OSC 52, truncating safely on a UTF-8
+/// character boundary whenever the payload exceeds `OSC_52_MAX_BYTES`.
+pub fn prepare_copy_command(
+    arg: &str,
+    last_reply_md: Option<&str>,
+    palette: Palette,
+) -> CopyOutcome {
+    let mode = arg.trim().to_ascii_lowercase();
+    let copy_code = match mode.as_str() {
+        "" | "reply" => false,
+        "code" => true,
+        _ => {
+            return CopyOutcome {
+                osc52_seq: None,
+                message: Line::from(Span::styled(
+                    "Usage: /copy [reply|code]".to_string(),
+                    palette.yellow(),
+                )),
+            };
+        }
+    };
+
+    let Some(reply) = last_reply_md.filter(|s| !s.is_empty()) else {
+        return CopyOutcome {
+            osc52_seq: None,
+            message: Line::from(Span::styled(
+                "暂无可复制的助手回复。".to_string(),
+                palette.yellow(),
+            )),
+        };
+    };
+
+    let (raw_content, label) = if copy_code {
+        match extract_last_code_block(reply).filter(|s| !s.is_empty()) {
+            Some(code) => (code, "最后一段代码"),
+            None => {
+                return CopyOutcome {
+                    osc52_seq: None,
+                    message: Line::from(Span::styled(
+                        "上一条回复中未找到代码块。".to_string(),
+                        palette.yellow(),
+                    )),
+                };
+            }
+        }
+    } else {
+        (reply.to_string(), "回复")
+    };
+
+    let orig_bytes = raw_content.len();
+    let (payload, truncated) = truncate_utf8_bytes(&raw_content, OSC_52_MAX_BYTES);
+    let seq = osc_52_copy(payload);
+    if seq.is_empty() {
+        return CopyOutcome {
+            osc52_seq: None,
+            message: Line::from(Span::styled(
+                "复制到剪贴板失败（内容为空或超出 OSC 52 上限）。".to_string(),
+                palette.red(),
+            )),
+        };
+    }
+
+    let msg = if truncated {
+        Line::from(Span::styled(
+            format!(
+                "✓ 已复制{label}前 {} 字节到剪贴板（原 {} 字节，超出 OSC 52 上限已截断）",
+                payload.len(),
+                orig_bytes
+            ),
+            palette.yellow(),
+        ))
+    } else {
+        Line::from(Span::styled(
+            format!(
+                "✓ 已复制{label}到剪贴板（{} 字符）",
+                payload.chars().count()
+            ),
+            palette.cyan(),
+        ))
+    };
+
+    CopyOutcome {
+        osc52_seq: Some(seq),
+        message: msg,
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&s[..end], true)
 }
 
 pub struct CommandContext {
@@ -260,6 +375,7 @@ pub async fn execute_slash_command(
             let text = format_model_catalog(&catalog, display);
             Ok(CommandOutcome::ModelSynced {
                 active,
+                catalog: Some(Box::new(catalog)),
                 lines: plain_block(&text, width, palette.plain()),
             })
         }
@@ -283,6 +399,7 @@ pub async fn execute_slash_command(
                 .active
                 .filter(|_| res.ok)
                 .ok_or_else(|| "Invalid botd model selection response".to_string())?;
+            let catalog = ctx.client.models(Some(&ctx.bot_id)).await.ok().map(Box::new);
             let note = res
                 .effective_effort
                 .and_then(|e| e.note)
@@ -291,6 +408,7 @@ pub async fn execute_slash_command(
             let msg = format!("已切换引擎为 {}{note}", active.engine_label());
             Ok(CommandOutcome::ModelSelected {
                 active,
+                catalog,
                 lines: vec![Line::from(Span::styled(msg, palette.cyan()))],
             })
         }
@@ -300,8 +418,12 @@ pub async fn execute_slash_command(
                 .orca_board(Some(&ctx.repo_slug))
                 .await
                 .map_err(|e| e.to_string())?;
+            let terminals = extract_terminal_candidates(&board, &ctx.bot_id);
             let text = format_board(&board);
-            Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
+            Ok(CommandOutcome::BoardRefreshed {
+                terminals,
+                lines: plain_block(&text, width, palette.plain()),
+            })
         }
         "/act" => {
             let (verb, target, choice) = parse_act_args(arg)?;
@@ -339,8 +461,12 @@ pub async fn execute_slash_command(
                 .orca_board(None)
                 .await
                 .map_err(|e| e.to_string())?;
+            let terminals = extract_terminal_candidates(&board, &ctx.bot_id);
             let text = format_workers(&board, &ctx.bot_id);
-            Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
+            Ok(CommandOutcome::BoardRefreshed {
+                terminals,
+                lines: plain_block(&text, width, palette.plain()),
+            })
         }
         "/skills" => {
             let board = ctx
@@ -598,6 +724,13 @@ pub async fn execute_slash_command(
                 format!("  worktree_path: {}", res.worktree_path),
             ]
             .join("\n");
+            let refreshed = ctx.client.orca_board(Some(&ctx.repo_slug)).await.ok();
+            if let Some(board) = refreshed {
+                return Ok(CommandOutcome::BoardRefreshed {
+                    terminals: extract_terminal_candidates(&board, &ctx.bot_id),
+                    lines: plain_block(&text, width, palette.plain()),
+                });
+            }
             Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
         }
         "/backfill" => {
@@ -852,6 +985,151 @@ fn unescape_project_name(s: &str) -> String {
             }
         } else {
             out.push(c);
+        }
+    }
+    out
+}
+
+/// Loads `@repo:` and `@space:` completion candidates from `<config_dir>/bots/<bot_id>/projects.md`
+/// (falling back to `main/projects.md`) merged with the current `repo_slug`.
+pub fn load_projects_candidates(
+    config_dir: &Path,
+    bot_id: &str,
+    current_repo: &str,
+) -> (Vec<RepoCandidate>, Vec<SpaceCandidate>) {
+    let primary = config_dir.join("bots").join(bot_id).join("projects.md");
+    let content = std::fs::read_to_string(&primary)
+        .or_else(|_| {
+            let fallback = config_dir.join("bots").join("main").join("projects.md");
+            std::fs::read_to_string(fallback)
+        })
+        .unwrap_or_default();
+    parse_projects_candidates(&content, current_repo)
+}
+
+/// Parses `projects.md` lines generated by `ThreadManager::syncProjects`:
+/// `- <name> — \`<path>\`[ · branch <branch>][ · Space <space_id>]`
+pub fn parse_projects_candidates(
+    content: &str,
+    current_repo: &str,
+) -> (Vec<RepoCandidate>, Vec<SpaceCandidate>) {
+    let mut repos: Vec<RepoCandidate> = Vec::new();
+    let mut space_repos: Vec<(String, Vec<String>)> = Vec::new();
+
+    for line in content.lines() {
+        let Some(after_bullet) = line.strip_prefix("- ") else {
+            continue;
+        };
+        let Some((raw_name, rest)) = after_bullet.split_once(" — `") else {
+            continue;
+        };
+        let Some((raw_path, after_path)) = rest.split_once('`') else {
+            continue;
+        };
+        let name = unescape_project_name(raw_name.trim());
+        if name.is_empty() {
+            continue;
+        }
+        let mut branch: Option<String> = None;
+        let mut space_id: Option<String> = None;
+        for part in after_path.split(" · ") {
+            let trimmed = part.trim();
+            if let Some(b) = trimmed.strip_prefix("branch ") {
+                let unescaped = unescape_project_name(b.trim());
+                if !unescaped.is_empty() {
+                    branch = Some(unescaped);
+                }
+            } else if let Some(sp) = trimmed.strip_prefix("Space ") {
+                let unescaped = unescape_project_name(sp.trim());
+                if !unescaped.is_empty() {
+                    space_id = Some(unescaped);
+                }
+            }
+        }
+
+        if !repos.iter().any(|r| r.name == name) {
+            let mut detail_parts = Vec::new();
+            if let Some(ref b) = branch {
+                detail_parts.push(format!("branch {b}"));
+            }
+            if !raw_path.trim().is_empty() {
+                detail_parts.push(raw_path.trim().to_string());
+            }
+            repos.push(RepoCandidate {
+                name: name.clone(),
+                detail: detail_parts.join(" · "),
+            });
+        }
+
+        if let Some(sp) = space_id {
+            if let Some((_, list)) = space_repos.iter_mut().find(|(id, _)| id == &sp) {
+                if !list.iter().any(|n| n == &name) {
+                    list.push(name);
+                }
+            } else {
+                space_repos.push((sp, vec![name]));
+            }
+        }
+    }
+
+    let current = current_repo.trim();
+    if !current.is_empty() && !repos.iter().any(|r| r.name == current) {
+        repos.insert(
+            0,
+            RepoCandidate {
+                name: current.to_string(),
+                detail: "当前仓库".to_string(),
+            },
+        );
+    }
+
+    let spaces = space_repos
+        .into_iter()
+        .map(|(id, names)| SpaceCandidate {
+            id,
+            detail: names.join(", "),
+        })
+        .collect();
+
+    (repos, spaces)
+}
+
+/// Extracts `@terminal:` completion candidates from `OrcaBoardResponse` workers
+/// (prioritizing the active bot's workers and deduplicating by `terminal_id`).
+pub fn extract_terminal_candidates(
+    board: &OrcaBoardResponse,
+    bot_id: &str,
+) -> Vec<TerminalCandidate> {
+    let mut out: Vec<TerminalCandidate> = Vec::new();
+    let active_first = board
+        .bots
+        .iter()
+        .filter(|b| b.id == bot_id)
+        .chain(board.bots.iter().filter(|b| b.id != bot_id));
+
+    for bot in active_first {
+        for w in &bot.home_chat.workers {
+            let Some(tid) = w.terminal_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if out.iter().any(|t| t.id == tid) {
+                continue;
+            }
+            let mut parts = Vec::new();
+            let title = single_line(&w.title);
+            if !title.is_empty() {
+                parts.push(title);
+            }
+            if let Some(b) = w.branch.as_deref().filter(|s| !s.is_empty()) {
+                parts.push(b.to_string());
+            }
+            if !w.status.is_empty() {
+                parts.push(w.status.clone());
+            }
+            out.push(TerminalCandidate {
+                id: tid.to_string(),
+                detail: parts.join(" · "),
+            });
         }
     }
     out
@@ -1614,5 +1892,112 @@ mod tests {
                 effort: Some(String::new())
             }
         );
+    }
+
+    #[test]
+    fn parses_projects_md_repos_and_spaces_with_fallback_repo() {
+        let md = "\
+# Open Herdr projects
+
+- herdr\\_bot — `/Users/dev/herdr-bot` · branch 模型选择 · Space sp\\_main
+- orca — `/Users/dev/orca` · Space sp\\_main
+- solo — `/Users/dev/solo` · branch dev
+";
+        let (repos, spaces) = parse_projects_candidates(md, "current-repo");
+        assert_eq!(repos[0].name, "current-repo");
+        assert!(repos.iter().any(|r| r.name == "herdr_bot" && r.detail.contains("模型选择")));
+        assert!(repos.iter().any(|r| r.name == "orca"));
+        assert!(repos.iter().any(|r| r.name == "solo"));
+
+        assert_eq!(spaces.len(), 1);
+        assert_eq!(spaces[0].id, "sp_main");
+        assert_eq!(spaces[0].detail, "herdr_bot, orca");
+    }
+
+    #[test]
+    fn extracts_deduped_terminal_candidates_prioritizing_active_bot() {
+        let board = OrcaBoardResponse {
+            bots: vec![
+                BoardBotEntry {
+                    id: "other".into(),
+                    home_chat: herdr_bot_protocol::BotHomeChat {
+                        workers: vec![herdr_bot_protocol::BoardWorker {
+                            terminal_id: Some("t_other".into()),
+                            title: "Other task".into(),
+                            status: "idle".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                BoardBotEntry {
+                    id: "main".into(),
+                    home_chat: herdr_bot_protocol::BotHomeChat {
+                        workers: vec![
+                            herdr_bot_protocol::BoardWorker {
+                                terminal_id: Some("t_main".into()),
+                                title: "Fix TUI".into(),
+                                branch: Some("feat".into()),
+                                status: "working".into(),
+                                ..Default::default()
+                            },
+                            herdr_bot_protocol::BoardWorker {
+                                terminal_id: Some("t_main".into()),
+                                title: "Dup".into(),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let terms = extract_terminal_candidates(&board, "main");
+        assert_eq!(terms.len(), 2);
+        assert_eq!(terms[0].id, "t_main");
+        assert!(terms[0].detail.contains("Fix TUI"));
+        assert_eq!(terms[1].id, "t_other");
+    }
+
+    #[test]
+    fn prepare_copy_command_handles_reply_code_empty_and_utf8_truncation() {
+        let palette = Palette::new(false);
+
+        // No reply yet -> clear prompt, no OSC 52.
+        let empty = prepare_copy_command("", None, palette);
+        assert!(empty.osc52_seq.is_none());
+        assert!(empty.message.to_string().contains("暂无可复制"));
+
+        // Invalid subcommand.
+        let bad = prepare_copy_command("invalid", Some("hi"), palette);
+        assert!(bad.osc52_seq.is_none());
+        assert!(bad.message.to_string().contains("Usage: /copy"));
+
+        // Copy full reply.
+        let sample_md = "说明：\n```rust\nlet x = 1;\n```\n结尾：\n```sh\necho ok\n```\n";
+        let rep = prepare_copy_command("reply", Some(sample_md), palette);
+        assert!(rep.osc52_seq.as_deref().unwrap_or("").starts_with("\x1b]52;c;"));
+        assert!(rep.message.to_string().contains("已复制回复到剪贴板"));
+
+        // Copy last code block.
+        let code = prepare_copy_command("code", Some(sample_md), palette);
+        assert!(code.osc52_seq.as_deref().unwrap_or("").starts_with("\x1b]52;c;"));
+        assert!(code.message.to_string().contains("已复制最后一段代码"));
+
+        // Copy code when reply has no code blocks.
+        let no_code = prepare_copy_command("code", Some("纯文本无代码块"), palette);
+        assert!(no_code.osc52_seq.is_none());
+        assert!(no_code.message.to_string().contains("未找到代码块"));
+
+        // Oversized UTF-8 CJK payload (> 74_994 bytes) truncates cleanly on char boundary.
+        let big = "汉".repeat(30_000); // 90,000 bytes (3 bytes/char)
+        let trunc = prepare_copy_command("", Some(&big), palette);
+        assert!(trunc.osc52_seq.as_deref().unwrap_or("").starts_with("\x1b]52;c;"));
+        let msg = trunc.message.to_string();
+        assert!(msg.contains("超出 OSC 52 上限已截断"), "unexpected msg: {msg}");
     }
 }

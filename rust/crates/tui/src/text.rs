@@ -183,6 +183,41 @@ pub fn osc_7501(state: &str) -> String {
     format!("\x1b]7501;{{\"app\":\"herdr-bot\",\"state\":\"{state}\"}}\x07")
 }
 
+/// Encodes an explicit clipboard copy as OSC 52. An empty result means there is
+/// nothing to copy or the complete frame would exceed 100,000 bytes.
+pub fn osc_52_copy(text: &str) -> String {
+    const PREFIX: &str = "\x1b]52;c;";
+    const FRAME_OVERHEAD: usize = PREFIX.len() + 1; // Includes the trailing BEL.
+    const MAX_INPUT_BYTES: usize = (100_000 - FRAME_OVERHEAD) / 4 * 3;
+    const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    if text.is_empty() || text.len() > MAX_INPUT_BYTES {
+        return String::new();
+    }
+
+    let mut frame = String::with_capacity(FRAME_OVERHEAD + text.len().div_ceil(3) * 4);
+    frame.push_str(PREFIX);
+    for chunk in text.as_bytes().chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        frame.push(char::from(BASE64[(first >> 2) as usize]));
+        frame.push(char::from(BASE64[(((first & 0x03) << 4) | (second >> 4)) as usize]));
+        frame.push(if chunk.len() >= 2 {
+            char::from(BASE64[(((second & 0x0f) << 2) | (third >> 6)) as usize])
+        } else {
+            '='
+        });
+        frame.push(if chunk.len() == 3 {
+            char::from(BASE64[(third & 0x3f) as usize])
+        } else {
+            '='
+        });
+    }
+    frame.push('\x07');
+    frame
+}
+
 /// Strips ANSI CSI/OSC/ESC control sequences and unsafe C0/C1 control characters,
 /// while preserving `\n` and `\t` for multiline Markdown/code rendering.
 pub fn strip_vt(input: &str) -> String {
@@ -426,6 +461,29 @@ pub fn truncate_styled_line(line: &Line<'static>, max_cols: usize) -> Line<'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osc52_uses_standard_padded_base64_for_utf8_bytes() {
+        for (text, encoded) in [
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("你好", "5L2g5aW9"),
+            ("\x1b\x07", "Gwc="),
+        ] {
+            assert_eq!(osc_52_copy(text), format!("\x1b]52;c;{encoded}\x07"));
+        }
+    }
+
+    #[test]
+    fn osc52_rejects_empty_and_oversize_input_without_truncation() {
+        assert!(osc_52_copy("").is_empty());
+        let mut text = "中".repeat(24_998);
+        assert_eq!(text.len(), 74_994);
+        assert_eq!(osc_52_copy(&text).len(), 100_000);
+        text.push('a');
+        assert!(osc_52_copy(&text).is_empty());
+    }
 
     #[test]
     fn strips_ansi_and_flattens_multiline_commands() {

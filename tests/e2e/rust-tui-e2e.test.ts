@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Buffer } from "node:buffer";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -19,25 +20,32 @@ const hasRustTui = ["release", "debug"].some((profile) =>
 );
 const rustTest = (test as typeof test & { skipIf(condition: boolean): typeof test }).skipIf(!hasRustTui);
 
-rustTest("launches the Rust TUI against botd and renders two turns in a real PTY", async () => {
+rustTest("renders turns and handles completion, multiline input and copying against botd in a real PTY", async () => {
   const root = mkdtempSync(join(tmpdir(), "herdr-rust-tui-e2e-"));
   const chatId = "e2e-rust";
   const repoSlug = "e2e-repo";
   const boardTitle = "Verify the Rust TUI launch";
   const firstInput = "Render the Markdown example";
-  const secondInput = "Check the reused session";
-  const command = "printf e2e-command-preview";
+  // 120 terminal columns minus the five-column prompt and one reserved column.
+  const firstInputRow = "中".repeat(57);
+  const wrappedInputRow = "检查复用的会话";
+  const pastedInputRow = "再检查第二行。";
+  const secondInput = firstInputRow + wrappedInputRow + "\n" + pastedInputRow;
+  const command = "/bin/zsh -lc 'LC_ALL=C rg e2e-command-preview src'";
+  const semanticHint = "正在检索代码与文件";
+  const resultsHint = "正在整理工具结果…";
   const thinking = "Reviewing the Markdown layout";
   const heading = "跨栈回归";
+  const lastCode = 'fn main() {\n    println!("你好");\n}';
   const firstReply = [
     "# " + heading,
     "",
     "| 语言 | Result |",
     "| --- | --- |",
-    "| 中文 | aligned |",
+    "| `中文` | **aligned** *fast* ~~old~~ |",
     "",
     "```rust",
-    "fn main() {}",
+    lastCode,
     "```",
   ].join("\n");
   const secondReply = "The reused session replied once.";
@@ -45,9 +53,14 @@ rustTest("launches the Rust TUI against botd and renders two turns in a real PTY
   const clearToEnd = "\x1b[0J";
   const gates = {
     ready: Promise.withResolvers<void>(),
+    commandDone: Promise.withResolvers<void>(),
+    thinking: Promise.withResolvers<void>(),
     firstReply: Promise.withResolvers<void>(),
     finishFirst: Promise.withResolvers<void>(),
     finishSecond: Promise.withResolvers<void>(),
+  };
+  const commandPayload = {
+    id: "e2e-command", tool: "command_execution", tool_kind: "command_execution" as const, summary: command,
   };
   const provider: ModelProvider = {
     id: "codex",
@@ -57,10 +70,11 @@ rustTest("launches the Rust TUI against botd and renders two turns in a real PTY
         yield { kind: "session_status", state: "cold_start" };
         await gates.ready.promise;
         yield { kind: "session_status", state: "ready" };
+        yield { kind: "tool_event", payload: { ...commandPayload, state: "running" } };
+        await gates.commandDone.promise;
+        yield { kind: "tool_event", payload: { ...commandPayload, state: "done" } };
+        await gates.thinking.promise;
         yield { kind: "thinking_delta", text: "**" + thinking + "**\n", source: "summary" };
-        yield { kind: "tool_event", payload: {
-          id: "e2e-command", tool: "command_execution", tool_kind: "command_execution", state: "running", summary: command,
-        } };
         await gates.firstReply.promise;
         yield { kind: "delta", text: firstReply };
         await gates.finishFirst.promise;
@@ -147,8 +161,18 @@ rustTest("launches the Rust TUI against botd and renders two turns in a real PTY
     terminal.write(firstInput + "\r");
     await waitForFrame(firstOffset, "the cold-start status", (plain) => plain.includes("正在连接"));
     gates.ready.resolve();
-    await waitForFrame(firstOffset, "the live command and thinking preview", (plain) =>
-      plain.includes(command) && plain.includes("思考 · " + thinking),
+    await waitForFrame(firstOffset, "semantic progress without a thinking delta", (plain) =>
+      plain.includes(command) && plain.includes("思考 · " + semanticHint),
+    );
+    const commandDoneOffset = output.length;
+    gates.commandDone.resolve();
+    await waitForFrame(commandDoneOffset, "processing the command result", (plain) =>
+      plain.includes("思考 · " + resultsHint) && !plain.includes(semanticHint),
+    );
+    const thinkingPreviewOffset = output.length;
+    gates.thinking.resolve();
+    await waitForFrame(thinkingPreviewOffset, "the live command and thinking preview", (plain) =>
+      plain.includes(command) && plain.includes("思考 · " + thinking) && !plain.includes(resultsHint),
     );
 
     const firstReplyOffset = output.length;
@@ -160,9 +184,13 @@ rustTest("launches the Rust TUI against botd and renders two turns in a real PTY
     const plainReply = stripVTControlCharacters(replyFrame);
     expect(plainReply).toContain("┌");
     expect(plainReply).toContain("└");
-    expect(plainReply).toMatch(/│ 中文 +│ aligned +│/u);
+    expect(plainReply).toMatch(/│ `中文` +│ aligned fast old +│/u);
+    expect(replyFrame).toContain("\x1b[0;36m中文");
+    expect(replyFrame).toContain("\x1b[0;1maligned");
+    expect(replyFrame).toContain("\x1b[0;3mfast");
+    expect(replyFrame).toContain("\x1b[0;2;9mold");
     expect(plainReply).toContain("╭─ rust");
-    expect(plainReply).toContain("│ fn main() {}");
+    expect(plainReply).toContain("│ fn main() {");
 
     const firstDoneOffset = output.length;
     gates.finishFirst.resolve();
@@ -171,14 +199,33 @@ rustTest("launches the Rust TUI against botd and renders two turns in a real PTY
     const afterFirstReply = stripVTControlCharacters(output.slice(output.indexOf(replyFrame, firstReplyOffset)));
     expect(afterFirstReply).not.toContain(command);
     expect(afterFirstReply).not.toContain(thinking);
+    expect(afterFirstReply).not.toContain(semanticHint);
+    expect(afterFirstReply).not.toContain(resultsHint);
     expect(afterFirstReply).not.toContain("│ ```");
     const firstTranscript = output.slice(firstOffset);
     const workingAt = firstTranscript.indexOf(formatOsc7501("working"));
     expect(workingAt).toBeGreaterThanOrEqual(0);
     expect(firstTranscript.indexOf(formatOsc7501("idle"))).toBeGreaterThan(workingAt);
 
+    for (const [mode, copied, notice] of [
+      ["reply", firstReply, "已复制回复到剪贴板"],
+      ["code", lastCode, "已复制最后一段代码到剪贴板"],
+    ] as const) {
+      const copyOffset = output.length;
+      terminal.write("/copy " + mode + "\r");
+      await waitForFrame(copyOffset, "/copy " + mode + " confirmation", (plain) => plain.includes(notice));
+      expect(output.slice(copyOffset)).toContain("\x1b]52;c;" + Buffer.from(copied, "utf8").toString("base64") + "\x07");
+    }
+
     const secondOffset = output.length;
-    terminal.write(secondInput + "\r");
+    terminal.write("\x1b[200~" + secondInput + "\x1b[201~");
+    await waitForFrame(secondOffset, "the pasted multiline input with CJK wrapping", (plain) => {
+      const lines = plain.split(/\r*\n/u).map((line) => line.trim());
+      const start = lines.indexOf("bot> " + firstInputRow);
+      return start >= 0 && lines[start + 1] === wrappedInputRow && lines[start + 2] === pastedInputRow;
+    });
+    expect(store.listTurns(chatId)).toHaveLength(1);
+    terminal.write("\r");
     await waitForFrame(secondOffset, "the second turn's single-line preview", (plain) => plain.includes("assistant> " + secondReply));
     const secondDoneOffset = output.length;
     gates.finishSecond.resolve();
@@ -190,10 +237,29 @@ rustTest("launches the Rust TUI against botd and renders two turns in a real PTY
     expect(events.some(({ kind, payload }) => kind === "turn_status" && payload.session_state === "reused"
       && payload.session_reused === true && payload.phase === "thinking")).toBe(true);
     expect(events.filter(({ kind }) => kind === "turn_done").map(({ payload }) => payload.reply_md)).toEqual([firstReply, secondReply]);
+    expect(store.listTurns(chatId).map(({ user_text }) => user_text)).toEqual([firstInput, secondInput]);
 
     const thinkingOffset = output.length;
     terminal.write("/thinking\r");
     await waitForFrame(thinkingOffset, "/thinking output", (plain) => plain.includes("Thinking: summary"));
+
+    const commandPopupOffset = output.length;
+    terminal.write("/th");
+    await waitForFrame(commandPopupOffset, "the slash command completion", (plain) => plain.includes("▸ /thinking"));
+    const modePopupOffset = output.length;
+    terminal.write("\t");
+    await waitForFrame(modePopupOffset, "the mode completion after Tab", (plain) =>
+      plain.includes("bot> /thinking") && plain.includes("▸ summary"),
+    );
+    const modeSelectedOffset = output.length;
+    terminal.write("\x1b[B");
+    await waitForFrame(modeSelectedOffset, "the highlighted mode after Down", (plain) => plain.includes("▸ on "));
+    const completedOffset = output.length;
+    terminal.write("\r");
+    await waitForFrame(completedOffset, "the completed command after Enter", (plain) => plain.includes("bot> /thinking on"));
+    const modeChangedOffset = output.length;
+    terminal.write("\r");
+    await waitForFrame(modeChangedOffset, "the selected thinking mode", (plain) => plain.includes("Thinking: on"));
 
     createOrcaItem(db, { chatId, title: boardTitle, status: "needs_you" });
     const boardOffset = output.length;

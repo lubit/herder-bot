@@ -231,11 +231,8 @@ impl<W: Write> InlineTerminal<W> {
         cursor: Option<(u16, u16)>,
     ) {
         let max_rows = usize::from(self.height.saturating_sub(1).max(1));
-        let visible_slice = if viewport_lines.len() > max_rows {
-            &viewport_lines[viewport_lines.len() - max_rows..]
-        } else {
-            viewport_lines
-        };
+        let dropped = viewport_lines.len().saturating_sub(max_rows);
+        let visible_slice = &viewport_lines[dropped..];
 
         let new_h = u16::try_from(visible_slice.len()).unwrap_or(u16::MAX);
         let old_h = self.viewport_height;
@@ -281,7 +278,8 @@ impl<W: Write> InlineTerminal<W> {
         // Position physical cursor cleanly inside the viewport.
         let last_row = new_h - 1;
         if let Some((cx, cy)) = cursor {
-            let target_y = cy.min(last_row);
+            let shifted_y = cy.saturating_sub(u16::try_from(dropped).unwrap_or(u16::MAX));
+            let target_y = shifted_y.min(last_row);
             let target_x = cx.min(safe_w);
             if target_y < last_row {
                 let up = last_row - target_y;
@@ -603,6 +601,10 @@ impl VirtualTerminal {
         }
     }
 
+    pub(crate) fn cursor_pos(&self) -> (usize, usize) {
+        (self.cx, self.cy)
+    }
+
     pub(crate) fn all_visible_text(&self) -> String {
         let mut out = self.scrollback.clone();
         for row in &self.screen {
@@ -849,5 +851,47 @@ mod tests {
             !text.contains("正在连接"),
             "old spinner stranded after 200->161 shrink:\n{text}"
         );
+    }
+
+    #[test]
+    fn multiline_inner_cursor_and_popup_collapse_leave_zero_ghost_lines() {
+        let mut vt = VirtualTerminal::new(60, 16);
+        let mut term = InlineTerminal::new(Vec::<u8>::new(), 60, 16, false);
+
+        // 5-row popup + 1 divider + 3-row multiline input (9 rows total), cursor on middle input row (row 7, col 8).
+        let vp_open = vec![
+            Line::from("▸ /model     switch model"),
+            Line::from("  /agent     switch agent"),
+            Line::from("  /effort    set effort"),
+            Line::from("  /thinking  toggle thinking"),
+            Line::from("  /copy      copy reply"),
+            Line::from("─".repeat(59)),
+            Line::from("bot> line1"),
+            Line::from("     line2"),
+            Line::from("     line3"),
+        ];
+        term.draw(&vp_open, Some((8, 7))).unwrap();
+        vt.feed(&std::mem::take(term.writer_mut()));
+        assert_eq!(term.viewport_height(), 9);
+        assert_eq!(vt.cursor_pos(), (8, 7));
+
+        // Popup closes -> collapses cleanly to 1 divider + 3 input rows = 4 rows, cursor at row 2 col 7.
+        let vp_closed = vec![
+            Line::from("─".repeat(59)),
+            Line::from("bot> line1"),
+            Line::from("     line2"),
+            Line::from("     line3"),
+        ];
+        term.draw(&vp_closed, Some((7, 2))).unwrap();
+        vt.feed(&std::mem::take(term.writer_mut()));
+        assert_eq!(term.viewport_height(), 4);
+        assert_eq!(vt.cursor_pos(), (7, 2));
+
+        let text = vt.all_visible_text();
+        assert!(!text.contains("/model"), "popup ghost row leaked:\n{text}");
+        assert!(!text.contains("/copy"), "popup ghost row leaked:\n{text}");
+        assert!(text.contains("bot> line1"));
+        assert!(text.contains("line2"));
+        assert!(text.contains("line3"));
     }
 }

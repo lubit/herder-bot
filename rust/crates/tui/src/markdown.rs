@@ -7,10 +7,12 @@ use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
 use crate::text::{
     Palette, display_width, line_display_width, single_line, strip_vt, truncate_display_width,
-    wrap_styled_line,
+    truncate_styled_line, wrap_styled_line,
 };
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
+
+type TableCell = Vec<Span<'static>>;
 
 fn syntax_set() -> &'static SyntaxSet {
     SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
@@ -211,21 +213,48 @@ fn code_box_line(code_spans: Vec<Span<'static>>, width: usize, palette: Palette)
     wrap_styled_line(&full, width.max(8), "│ ", palette.border())
 }
 
+fn markdown_parser(md: &str) -> Parser<'_> {
+    Parser::new_ext(
+        md,
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
+    )
+}
+
+/// Returns the last fenced or indented code block, removing one trailing newline.
+pub fn extract_last_code_block(md: &str) -> Option<String> {
+    let mut current: Option<String> = None;
+    let mut last = None;
+    for event in markdown_parser(md) {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => current = Some(String::new()),
+            Event::Text(text) => {
+                if let Some(code) = &mut current {
+                    code.push_str(&text);
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(mut code) = current.take() {
+                    if code.ends_with('\n') {
+                        code.pop();
+                    }
+                    last = Some(code);
+                }
+            }
+            _ => {}
+        }
+    }
+    last
+}
+
 /// Renders a complete Markdown document (headings, lists, blockquotes, code blocks, GFM tables)
 /// into wrapped `ratatui` `Line`s safe for `insert_before` scrollback output.
 pub fn render_markdown(md: &str, width: usize, palette: Palette) -> Vec<Line<'static>> {
     let clean = strip_vt(md);
-    let mut opts = Options::empty();
-    opts.insert(Options::ENABLE_TABLES);
-    opts.insert(Options::ENABLE_STRIKETHROUGH);
-    opts.insert(Options::ENABLE_TASKLISTS);
-
-    let parser = Parser::new_ext(&clean, opts);
+    let parser = markdown_parser(&clean);
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut style_stack: Vec<Style> = vec![Style::default()];
     let mut current_spans: Vec<Span<'static>> = Vec::new();
 
-    let mut heading_level: Option<HeadingLevel> = None;
     let mut quote_depth: usize = 0;
     let mut list_stack: Vec<Option<u64>> = Vec::new();
     let mut item_prefix_pending: Option<(String, String)> = None; // (first_line_prefix, cont_indent)
@@ -239,11 +268,10 @@ pub fn render_markdown(md: &str, width: usize, palette: Palette) -> Vec<Line<'st
     // Table state
     let mut in_table = false;
     let mut table_alignments: Vec<Alignment> = Vec::new();
-    let mut table_headers: Vec<String> = Vec::new();
-    let mut table_rows: Vec<Vec<String>> = Vec::new();
+    let mut table_headers: Vec<TableCell> = Vec::new();
+    let mut table_rows: Vec<Vec<TableCell>> = Vec::new();
     let mut in_table_head = false;
-    let mut current_row: Vec<String> = Vec::new();
-    let mut current_cell = String::new();
+    let mut current_row: Vec<TableCell> = Vec::new();
     let mut link_dest: Option<String> = None;
     let mut link_text = String::new();
 
@@ -301,7 +329,6 @@ pub fn render_markdown(md: &str, width: usize, palette: Palette) -> Vec<Line<'st
                     if !out.is_empty() && !out.last().unwrap().spans.is_empty() {
                         out.push(Line::default());
                     }
-                    heading_level = Some(level);
                     let st = match level {
                         HeadingLevel::H1 | HeadingLevel::H2 => palette.cyan_bold(),
                         _ => palette.bold(),
@@ -401,9 +428,6 @@ pub fn render_markdown(md: &str, width: usize, palette: Palette) -> Vec<Line<'st
                 Tag::TableRow => {
                     current_row.clear();
                 }
-                Tag::TableCell => {
-                    current_cell.clear();
-                }
                 Tag::Emphasis => style_stack.push(palette.italic()),
                 Tag::Strong => style_stack.push(palette.bold()),
                 Tag::Strikethrough => {
@@ -448,7 +472,6 @@ pub fn render_markdown(md: &str, width: usize, palette: Palette) -> Vec<Line<'st
                             palette.border(),
                         )));
                     }
-                    heading_level = None;
                 }
                 TagEnd::Paragraph => {
                     if in_table {
@@ -509,8 +532,14 @@ pub fn render_markdown(md: &str, width: usize, palette: Palette) -> Vec<Line<'st
                     code_lang.clear();
                 }
                 TagEnd::TableCell => {
-                    current_row.push(single_line(&current_cell));
-                    current_cell.clear();
+                    let mut cell = std::mem::take(&mut current_spans);
+                    // Entities can introduce controls after the Markdown input was sanitized.
+                    for span in &mut cell {
+                        if span.content.chars().any(char::is_control) {
+                            span.content = strip_vt(&span.content).replace(['\n', '\t'], " ").into();
+                        }
+                    }
+                    current_row.push(cell);
                 }
                 TagEnd::TableHead => {
                     table_headers = std::mem::take(&mut current_row);
@@ -539,7 +568,9 @@ pub fn render_markdown(md: &str, width: usize, palette: Palette) -> Vec<Line<'st
                 }
                 TagEnd::Link => {
                     style_stack.pop();
-                    if let Some(dest) = link_dest.take() {
+                    if let Some(dest) = link_dest.take()
+                        && !in_table
+                    {
                         let dest_clean = single_line(&dest);
                         if !dest_clean.is_empty() && dest_clean != link_text.trim() {
                             push_merged_span(
@@ -556,8 +587,6 @@ pub fn render_markdown(md: &str, width: usize, palette: Palette) -> Vec<Line<'st
             Event::Text(text) => {
                 if in_code_block {
                     code_buf.push_str(text.as_ref());
-                } else if in_table {
-                    current_cell.push_str(text.as_ref());
                 } else {
                     if link_dest.is_some() {
                         link_text.push_str(text.as_ref());
@@ -567,25 +596,18 @@ pub fn render_markdown(md: &str, width: usize, palette: Palette) -> Vec<Line<'st
                 }
             }
             Event::Code(code) => {
-                if in_table {
-                    current_cell.push('`');
-                    current_cell.push_str(code.as_ref());
-                    current_cell.push('`');
+                if link_dest.is_some() {
+                    link_text.push_str(code.as_ref());
+                }
+                let style = current_style(&style_stack);
+                let code_style = style.patch(palette.inline_code());
+                if palette.color {
+                    let delimiter_style = style.patch(palette.dim());
+                    push_merged_span(&mut current_spans, "`", delimiter_style);
+                    push_merged_span(&mut current_spans, code.as_ref(), code_style);
+                    push_merged_span(&mut current_spans, "`", delimiter_style);
                 } else {
-                    if link_dest.is_some() {
-                        link_text.push_str(code.as_ref());
-                    }
-                    let mut st = palette.inline_code();
-                    if heading_level.is_some() && palette.color {
-                        st = st.add_modifier(Modifier::BOLD);
-                    }
-                    if palette.color {
-                        push_merged_span(&mut current_spans, "`", palette.dim());
-                        push_merged_span(&mut current_spans, code.as_ref(), st);
-                        push_merged_span(&mut current_spans, "`", palette.dim());
-                    } else {
-                        push_merged_span(&mut current_spans, &format!("`{code}`"), st);
-                    }
+                    push_merged_span(&mut current_spans, &format!("`{code}`"), code_style);
                 }
             }
             Event::TaskListMarker(checked) => {
@@ -600,28 +622,22 @@ pub fn render_markdown(md: &str, width: usize, palette: Palette) -> Vec<Line<'st
                     push_merged_span(&mut current_spans, box_str, palette.cyan());
                 }
             }
+            Event::SoftBreak | Event::HardBreak if in_table => {
+                push_merged_span(&mut current_spans, " ", current_style(&style_stack));
+            }
             Event::SoftBreak => {
-                if in_table {
-                    current_cell.push(' ');
-                } else {
-                    let st = current_style(&style_stack);
-                    push_merged_span(&mut current_spans, " ", st);
-                }
+                push_merged_span(&mut current_spans, " ", current_style(&style_stack));
             }
             Event::HardBreak => {
-                if in_table {
-                    current_cell.push(' ');
-                } else {
-                    flush_line(
-                        &mut out,
-                        &mut current_spans,
-                        quote_depth,
-                        &mut item_prefix_pending,
-                        &current_cont_indent,
-                        width,
-                        palette,
-                    );
-                }
+                flush_line(
+                    &mut out,
+                    &mut current_spans,
+                    quote_depth,
+                    &mut item_prefix_pending,
+                    &current_cont_indent,
+                    width,
+                    palette,
+                );
             }
             Event::Rule => {
                 flush_line(
@@ -640,12 +656,8 @@ pub fn render_markdown(md: &str, width: usize, palette: Palette) -> Vec<Line<'st
                 )));
             }
             Event::Html(html) | Event::InlineHtml(html) => {
-                if in_table {
-                    current_cell.push_str(html.as_ref());
-                } else {
-                    let st = current_style(&style_stack);
-                    push_merged_span(&mut current_spans, html.as_ref(), st);
-                }
+                let st = current_style(&style_stack);
+                push_merged_span(&mut current_spans, html.as_ref(), st);
             }
             _ => {}
         }
@@ -666,9 +678,9 @@ pub fn render_markdown(md: &str, width: usize, palette: Palette) -> Vec<Line<'st
 
 /// Renders a GFM table with exact `unicode-width` alignment (CJK-safe).
 /// Gracefully degrades to key-value cards on narrow terminals where box-drawing won't fit.
-pub fn render_gfm_table(
-    headers: &[String],
-    rows: &[Vec<String>],
+fn render_gfm_table(
+    headers: &[TableCell],
+    rows: &[Vec<TableCell>],
     alignments: &[Alignment],
     width: usize,
     palette: Palette,
@@ -676,19 +688,15 @@ pub fn render_gfm_table(
     let ncols = headers
         .len()
         .max(rows.iter().map(Vec::len).max().unwrap_or(0));
-    if ncols == 0 {
+    if ncols == 0 || width == 0 {
         return Vec::new();
     }
 
     let mut col_widths = vec![1usize; ncols];
-    for (i, h) in headers.iter().enumerate() {
-        col_widths[i] = col_widths[i].max(display_width(h));
-    }
-    for row in rows {
-        for (i, cell) in row.iter().enumerate() {
-            if i < ncols {
-                col_widths[i] = col_widths[i].max(display_width(cell));
-            }
+    for row in std::iter::once(headers).chain(rows.iter().map(Vec::as_slice)) {
+        for (col_width, cell) in col_widths.iter_mut().zip(row) {
+            let cell_width = cell.iter().map(|span| display_width(&span.content)).sum();
+            *col_width = (*col_width).max(cell_width);
         }
     }
 
@@ -729,39 +737,38 @@ pub fn render_gfm_table(
         Line::from(Span::styled(s, palette.border()))
     };
 
-    let render_row = |cells: &[String], cell_style: Style| -> Vec<Line<'static>> {
-        let mut wrapped_cols: Vec<Vec<String>> = Vec::with_capacity(ncols);
+    let render_row = |cells: &[TableCell], cell_style: Style| -> Vec<Line<'static>> {
+        let mut wrapped_cols = Vec::with_capacity(ncols);
         let mut row_height = 1usize;
 
         for (i, &col_w) in col_widths.iter().enumerate() {
-            let text = cells.get(i).map(String::as_str).unwrap_or("");
-            let wrapped_lines = wrap_styled_line(&Line::from(text.to_string()), col_w, "", Style::default())
-                .into_iter()
-                .map(|l| {
-                    l.spans
-                        .into_iter()
-                        .map(|s| s.content.into_owned())
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>();
+            let cell = Line::from(cells.get(i).cloned().unwrap_or_default());
+            let wrapped_lines = wrap_styled_line(&cell, col_w, "", Style::default());
             row_height = row_height.max(wrapped_lines.len());
-            wrapped_cols.push(wrapped_lines);
+            wrapped_cols.push(wrapped_lines.into_iter());
         }
 
         let mut lines = Vec::with_capacity(row_height);
-        for sub_row in 0..row_height {
-            let mut spans = Vec::with_capacity(ncols * 2 + 1);
-            spans.push(Span::styled("│".to_string(), palette.border()));
-            for (i, &col_w) in col_widths.iter().enumerate() {
-                let raw_seg = wrapped_cols[i]
-                    .get(sub_row)
-                    .map(String::as_str)
-                    .unwrap_or("");
-                let seg = truncate_display_width(raw_seg, col_w);
+        for _ in 0..row_height {
+            let mut spans = vec![Span::styled("│", palette.border())];
+            for (i, (&col_w, wrapped)) in col_widths.iter().zip(&mut wrapped_cols).enumerate() {
+                let mut segment = wrapped.next().unwrap_or_default();
+                if line_display_width(&segment) > col_w {
+                    segment = truncate_styled_line(&segment, col_w);
+                }
                 let align = alignments.get(i).copied().unwrap_or(Alignment::None);
-                let padded = pad_cell(&seg, col_w, align);
-                spans.push(Span::styled(format!(" {padded} "), cell_style));
-                spans.push(Span::styled("│".to_string(), palette.border()));
+                let padding = col_w.saturating_sub(line_display_width(&segment));
+                let left = match align {
+                    Alignment::Right => padding,
+                    Alignment::Center => padding / 2,
+                    _ => 0,
+                };
+                spans.push(Span::raw(" ".repeat(left + 1)));
+                spans.extend(segment.spans.into_iter().map(|span| {
+                    Span::styled(span.content, cell_style.patch(span.style))
+                }));
+                spans.push(Span::raw(" ".repeat(padding - left + 1)));
+                spans.push(Span::styled("│", palette.border()));
             }
             lines.push(Line::from(spans));
         }
@@ -781,32 +788,17 @@ pub fn render_gfm_table(
     out
 }
 
-fn pad_cell(text: &str, col_w: usize, align: Alignment) -> String {
-    let w = display_width(text);
-    if w >= col_w {
-        return text.to_string();
-    }
-    let pad = col_w - w;
-    match align {
-        Alignment::Right => format!("{}{text}", " ".repeat(pad)),
-        Alignment::Center => {
-            let left = pad / 2;
-            let right = pad - left;
-            format!("{}{text}{}", " ".repeat(left), " ".repeat(right))
-        }
-        Alignment::None | Alignment::Left => format!("{text}{}", " ".repeat(pad)),
-    }
-}
-
 fn render_narrow_table_cards(
-    headers: &[String],
-    rows: &[Vec<String>],
+    headers: &[TableCell],
+    rows: &[Vec<TableCell>],
     width: usize,
     palette: Palette,
 ) -> Vec<Line<'static>> {
+    let continuation = if width >= 4 { "  " } else { "" };
+    let key_style = palette.cyan_bold();
     let mut out = Vec::new();
     let sep = Line::from(Span::styled(
-        "─".repeat(width.clamp(6, 32)),
+        "─".repeat(width.min(32)),
         palette.border(),
     ));
     for (idx, row) in rows.iter().enumerate() {
@@ -814,16 +806,26 @@ fn render_narrow_table_cards(
             out.push(sep.clone());
         }
         for (col, val) in row.iter().enumerate() {
-            let key = headers
-                .get(col)
-                .map(String::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("col");
-            let line = Line::from(vec![
-                Span::styled(format!("{key}: "), palette.cyan_bold()),
-                Span::raw(val.clone()),
-            ]);
-            out.extend(wrap_styled_line(&line, width.max(8), "  ", Style::default()));
+            let mut spans = match headers.get(col).filter(|cell| !cell.is_empty()) {
+                Some(key) => key.iter().map(|span| {
+                    Span::styled(span.content.clone(), key_style.patch(span.style))
+                }).collect(),
+                None => vec![Span::styled("col", key_style)],
+            };
+            spans.push(Span::styled(": ", key_style));
+            spans.extend(val.iter().cloned());
+            let line = Line::from(spans);
+            out.extend(
+                wrap_styled_line(&line, width, continuation, Style::default())
+                    .into_iter()
+                    .map(|line| {
+                        if line_display_width(&line) > width {
+                            truncate_styled_line(&line, width)
+                        } else {
+                            line
+                        }
+                    }),
+            );
         }
     }
     out
@@ -1239,6 +1241,27 @@ fn is_table_separator(line: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn extracts_last_fenced_or_indented_block_and_preserves_code_whitespace() {
+        let fenced = "> ~~~~rust\n>     let x = 1;\n>\n> use_it(x);\n>\n> ~~~~";
+        let indented = "    let x = 2;\n      use_it(x);\n";
+        assert_eq!(
+            extract_last_code_block(&format!("{indented}\n{fenced}")),
+            Some("    let x = 1;\n\nuse_it(x);\n".to_string()),
+        );
+        assert_eq!(
+            extract_last_code_block(&format!("{fenced}\n\n{indented}")),
+            Some("let x = 2;\n  use_it(x);".to_string()),
+        );
+    }
+
+    #[test]
+    fn distinguishes_absent_empty_and_unclosed_code_blocks() {
+        assert_eq!(extract_last_code_block("Use `cargo test`."), None);
+        assert_eq!(extract_last_code_block("~~~\nold\n~~~\n\n~~~\n~~~"), Some(String::new()));
+        assert_eq!(extract_last_code_block("~~~\r\n  中文"), Some("  中文".to_string()));
+    }
+
     fn plain_lines(lines: &[Line<'_>]) -> Vec<String> {
         lines
             .iter()
@@ -1298,6 +1321,53 @@ mod tests {
         assert!(!narrow_text.iter().any(|l| l.contains('┌')));
         assert!(narrow_text.iter().any(|l| l.contains("模块: 渲染")));
         assert!(narrow_text.iter().any(|l| l.contains("状态: 完成")));
+    }
+
+    #[test]
+    fn preserves_inline_styles_in_aligned_wrapped_tables_and_narrow_cards() {
+        let md = "| *列名* | 说明 |\n| :---: | ---: |\n| **`甲乙丙丁戊己`** | ~~过期~~ *乙* |\n| 新 | **完成** |\n";
+        let palette = Palette::new(true);
+
+        let wide = render_markdown(md, 60, palette);
+        let wide_text = plain_lines(&wide);
+        assert_eq!(wide_text[3], "│ `甲乙丙丁戊己` │ 过期 乙 │");
+        assert_eq!(wide_text[4], "│       新       │    完成 │");
+        assert!(wide.iter().all(|line| line_display_width(line) == line_display_width(&wide[0])));
+
+        let wrapped = render_markdown(md, 21, palette);
+        assert!(wrapped.len() > wide.len());
+        assert!(wrapped.iter().all(|line| line_display_width(line) == 21));
+        let cards = render_markdown(md, 16, palette);
+        assert!(plain_lines(&cards)[0].starts_with("列名: "));
+        assert!(cards.iter().all(|line| line_display_width(line) <= 16));
+
+        for output in [wide, wrapped, cards] {
+            let spans: Vec<_> = output.iter().flat_map(|line| &line.spans).collect();
+            let code: String = spans
+                .iter()
+                .filter(|span| {
+                    span.style.fg == Some(Color::Cyan)
+                        && span.style.add_modifier == Modifier::BOLD
+                        && span.content.chars().all(|ch| "甲乙丙丁戊己".contains(ch))
+                })
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert_eq!(code, "甲乙丙丁戊己");
+            for (text, modifier) in [
+                ("列名", Modifier::ITALIC),
+                ("乙", Modifier::ITALIC),
+                ("过期", Modifier::CROSSED_OUT),
+                ("完成", Modifier::BOLD),
+            ] {
+                assert!(spans.iter().any(|span| {
+                    span.content == text && span.style.add_modifier.contains(modifier)
+                }), "missing style {modifier:?} for {text}");
+            }
+        }
+
+        let no_color = render_markdown(md, 60, Palette::new(false));
+        assert_eq!(plain_lines(&no_color), wide_text);
+        assert!(no_color.iter().flat_map(|line| &line.spans).all(|span| span.style == Style::default()));
     }
 
     #[test]

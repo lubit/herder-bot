@@ -13,7 +13,9 @@ use crate::text::{
     Palette, display_width, single_line, strip_vt, truncate_display_width, truncate_styled_line,
     wrap_styled_line,
 };
-use crate::thinking::{ThinkingMode, ThinkingPreviewExtractor, stage_fallback_hint};
+use crate::thinking::{
+    ThinkingMode, ThinkingPreviewExtractor, semantic_command_hint, stage_fallback_hint,
+};
 
 const BRAILLE_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_VISIBLE_COMMANDS: usize = 4;
@@ -207,6 +209,10 @@ impl ActiveTurnRenderer {
             }
             "tool_event" => {
                 if let Ok(tool_ev) = serde_json::from_value::<ToolEventPayload>(event.payload.clone()) {
+                    let ephemeral = tool_ev.is_ephemeral_command();
+                    if ephemeral && (self.cancelling || !self.upsert_ephemeral_command(&tool_ev)) {
+                        return update;
+                    }
                     self.has_established_session = true;
                     update.session_became_established = true;
                     self.had_tool_activity = true;
@@ -236,9 +242,7 @@ impl ActiveTurnRenderer {
                         }
                     }
 
-                    if tool_ev.is_ephemeral_command() {
-                        self.upsert_ephemeral_command(&tool_ev);
-                    } else {
+                    if !ephemeral {
                         let permanent = format_permanent_tool_event(&tool_ev, width, self.palette);
                         update.committed_lines.extend(permanent);
                     }
@@ -399,13 +403,34 @@ impl ActiveTurnRenderer {
         if self.thinking_preview.has_delta() {
             return None;
         }
-        let has_cmd = !self.ephemeral_commands.is_empty();
+        let running = self
+            .ephemeral_commands
+            .iter()
+            .rfind(|cmd| cmd.state == CommandState::Running);
+        if let Some(command) = running {
+            let hint = semantic_command_hint(&command.summary).or_else(|| {
+                let latest = self.ephemeral_commands.last()?;
+                semantic_command_hint(&latest.summary)
+            });
+            if let Some(hint) = hint {
+                return Some(hint.to_owned());
+            }
+        }
         let active_tool = self.active_tools.last().map(|(_, n)| n.as_str());
-        stage_fallback_hint(&self.phase.phase, has_cmd, self.had_tool_activity, active_tool)
+        stage_fallback_hint(
+            &self.phase.phase,
+            running.is_some(),
+            self.had_tool_activity,
+            active_tool,
+        )
     }
 
     fn clear_ephemeral_region(&mut self) {
         for cmd in self.ephemeral_commands.drain(..) {
+            if cmd.state == CommandState::Running {
+                let key = cmd.id.as_ref().unwrap_or(&cmd.tool);
+                self.active_tools.retain(|(active_key, _)| active_key != key);
+            }
             if let Some(id) = cmd.id {
                 self.cleared_command_ids.insert(id);
             } else if cmd.state == CommandState::Running {
@@ -413,9 +438,11 @@ impl ActiveTurnRenderer {
             }
         }
         self.thinking_preview.reset();
+        self.had_tool_activity = false;
     }
 
-    fn upsert_ephemeral_command(&mut self, ev: &ToolEventPayload) {
+    /// Returns whether the event belongs to the current ephemeral region.
+    fn upsert_ephemeral_command(&mut self, ev: &ToolEventPayload) -> bool {
         let id = ev
             .id
             .as_deref()
@@ -437,7 +464,7 @@ impl ActiveTurnRenderer {
             && let Some(ref cid) = id
             && self.cleared_command_ids.contains(cid)
         {
-            return;
+            return false;
         }
 
         // Update in-place by `id`.
@@ -454,7 +481,7 @@ impl ActiveTurnRenderer {
                 if !detail.is_empty() {
                     existing.detail = detail;
                 }
-                return;
+                return true;
             }
         } else if state != CommandState::Running {
             // Without an ID, match the most recent running command with the same tool name.
@@ -471,14 +498,14 @@ impl ActiveTurnRenderer {
                 if !detail.is_empty() {
                     existing.detail = detail;
                 }
-                return;
+                return true;
             }
             // If an anonymous running command was already cleared on reply, suppress its late completion.
             if let Some(count) = self.cleared_anonymous_counts.get_mut(&tool)
                 && *count > 0
             {
                 *count -= 1;
-                return;
+                return false;
             }
         }
 
@@ -493,6 +520,7 @@ impl ActiveTurnRenderer {
             detail,
             state,
         });
+        true
     }
 
     fn render_command_lines(&self, safe_w: usize, max_rows: usize) -> Vec<Line<'static>> {
@@ -873,6 +901,78 @@ mod tests {
         );
         let live_after_late = plain(&r.render_live_lines(80, 8, now)).join("\n");
         assert!(!live_after_late.contains("rg foo src/"));
+        assert!(!live_after_late.contains("正在整理工具结果"));
+    }
+
+    #[test]
+    fn semantic_progress_prefers_running_commands_then_shows_results_processing() {
+        let now = Instant::now();
+        let mut renderer = ActiveTurnRenderer::new(
+            Palette::new(false),
+            ThinkingMode::Summary,
+            "codex".into(),
+            "demo".into(),
+            true,
+            now,
+        );
+        let command = |seq, id, summary, state| {
+            ev(seq, "tool_event", json!({"id": id, "tool": "command_execution", "summary": summary, "state": state}))
+        };
+
+        renderer.handle_event(&command(1, "one", "git status", "running"), 80, now);
+        renderer.handle_event(&command(2, "two", "cargo check", "running"), 80, now);
+        assert_eq!(renderer.stage_hint().as_deref(), Some("正在运行构建或测试"));
+        renderer.handle_event(&command(3, "two", "", "done"), 80, now);
+        assert_eq!(renderer.stage_hint().as_deref(), Some("正在检查仓库状态"));
+        renderer.handle_event(&command(4, "one", "", "error"), 80, now);
+        assert_eq!(renderer.stage_hint().as_deref(), Some("正在整理工具结果…"));
+    }
+
+    #[test]
+    fn semantic_progress_yields_to_thinking_and_clears_on_reply_cancel_and_finish() {
+        let now = Instant::now();
+        for end in ["delta", "cancel", "turn_done"] {
+            let mut renderer = ActiveTurnRenderer::new(
+                Palette::new(false),
+                ThinkingMode::Summary,
+                "codex".into(),
+                "demo".into(),
+                true,
+                now,
+            );
+            let tool = |seq, state| {
+                ev(seq, "tool_event", json!({"id": "search", "tool": "command_execution", "summary": "rg foo", "state": state}))
+            };
+            let live = |renderer: &ActiveTurnRenderer| plain(&renderer.render_live_lines(80, 8, now)).join("\n");
+            renderer.handle_event(&tool(1, "running"), 80, now);
+            renderer.handle_event(&ev(2, "thinking_delta", json!({"text": "\n\n"})), 80, now);
+            assert!(live(&renderer).contains("思考 · 正在检索代码与文件"));
+            for mode in [ThinkingMode::On, ThinkingMode::Off] {
+                renderer.set_thinking_mode(mode);
+                assert!(!live(&renderer).contains("正在检索代码与文件"));
+            }
+            renderer.set_thinking_mode(ThinkingMode::Summary);
+            renderer.handle_event(&ev(3, "thinking_delta", json!({"text": "Inspecting matches"})), 80, now);
+            assert!(live(&renderer).contains("思考 · Inspecting matches"));
+            assert!(!live(&renderer).contains("正在检索代码与文件"));
+
+            let committed = if end == "cancel" {
+                renderer.mark_cancelling(80)
+            } else {
+                let payload = if end == "delta" {
+                    json!({"text": "Reply with a pending line"})
+                } else {
+                    json!({"status": "succeeded", "reply_md": "Reply"})
+                };
+                renderer.handle_event(&ev(4, end, payload), 80, now).committed_lines
+            };
+            let late = renderer.handle_event(&tool(5, "done"), 80, now);
+            assert!(late.committed_lines.is_empty());
+            let visible = plain(&committed).join("\n") + &live(&renderer);
+            for old in ["rg foo", "正在检索代码与文件", "Inspecting matches", "正在整理工具结果"] {
+                assert!(!visible.contains(old), "{end} left {old} visible");
+            }
+        }
     }
 
     #[test]

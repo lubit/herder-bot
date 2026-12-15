@@ -76,7 +76,7 @@ impl ThinkingPreviewExtractor {
         if cleaned.is_empty() {
             return false;
         }
-        self.has_received_delta = true;
+        self.has_received_delta |= !cleaned.trim().is_empty();
         self.buffer.push_str(&cleaned);
         if self.buffer.len() > MAX_BUFFER_BYTES {
             let cut = self.buffer.len() - MAX_BUFFER_BYTES;
@@ -123,18 +123,110 @@ impl ThinkingPreviewExtractor {
     }
 }
 
+/// Describes the first executable in a tool summary without evaluating shell syntax.
+pub fn semantic_command_hint(command_summary: &str) -> Option<&'static str> {
+    let mut remaining = command_summary;
+    let mut program = command_program(&mut remaining)?;
+    if matches!(basename(&program), "bash" | "zsh" | "sh" | "dash" | "ksh" | "fish") {
+        let script = shell_command(remaining)?;
+        program = command_program(&mut script.as_str())?;
+    }
+
+    match basename(&program) {
+        "git" => Some("正在检查仓库状态"),
+        "rg" | "grep" | "find" | "fd" | "ls" | "tree" => Some("正在检索代码与文件"),
+        "sqlite3" | "psql" => Some("正在查询本地数据库"),
+        "cargo" | "bun" | "npm" | "pnpm" | "yarn" | "pytest" | "tsc" | "go" | "make" => {
+            Some("正在运行构建或测试")
+        }
+        "sed" | "nl" | "cat" | "head" | "tail" | "awk" => Some("正在阅读源码"),
+        "curl" | "jq" | "python" | "python3" => Some("正在处理数据"),
+        _ => None,
+    }
+}
+
+fn basename(program: &str) -> &str {
+    program.rsplit('/').next().unwrap_or(program)
+}
+
+fn command_program(input: &mut &str) -> Option<String> {
+    loop {
+        let word = next_shell_word(input)?;
+        let is_assignment = word.split_once('=').is_some_and(|(name, _)| {
+            let mut bytes = name.bytes();
+            bytes.next().is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
+                && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+        });
+        if !is_assignment {
+            return Some(word);
+        }
+    }
+}
+
+fn shell_command(mut input: &str) -> Option<String> {
+    loop {
+        let option = next_shell_word(&mut input)?;
+        if matches!(option.as_str(), "--login" | "--noprofile" | "--norc") {
+            continue;
+        }
+        let flags = option.strip_prefix('-')?;
+        if flags.is_empty() || !flags.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        if flags.contains('c') {
+            return if input.trim_start().starts_with(['\'', '"']) {
+                next_shell_word(&mut input)
+            } else {
+                // Providers can flatten shell argv without quoting the script argument.
+                Some(input.to_owned())
+            };
+        }
+    }
+}
+
+// Providers truncate summaries, so an unclosed final quote is permitted.
+fn next_shell_word(input: &mut &str) -> Option<String> {
+    let remaining = input.trim_start();
+    let mut chars = remaining.char_indices();
+    let mut word = String::new();
+    let mut quote = None;
+    while let Some((index, ch)) = chars.next() {
+        match (quote, ch) {
+            (Some(mark), ch) if ch == mark => quote = None,
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, ch) if ch.is_whitespace() || matches!(ch, '|' | '&' | ';' | '(' | ')' | '<' | '>') => {
+                *input = &remaining[index..];
+                return (index != 0).then_some(word);
+            }
+            (None | Some('"'), '\\') => {
+                if let Some((_, escaped)) = chars.next() {
+                    if quote == Some('"') && !matches!(escaped, '$' | '`' | '"' | '\\' | '\n') {
+                        word.push('\\');
+                    }
+                    if escaped != '\n' {
+                        word.push(escaped);
+                    }
+                }
+            }
+            _ => word.push(ch),
+        }
+    }
+    *input = "";
+    (!remaining.is_empty()).then_some(word)
+}
+
 /// Provides a concise stage hint when the model does not emit plaintext `thinking_delta`
 /// (e.g., encrypted reasoning or tool-only reasoning).
 pub fn stage_fallback_hint(
     phase: &str,
-    has_ephemeral_cmd: bool,
+    has_running_command: bool,
     had_tool_activity: bool,
     active_tool: Option<&str>,
 ) -> Option<String> {
     match phase {
         "recalling" => Some("检索记忆中…".to_string()),
         "tool" => {
-            if has_ephemeral_cmd {
+            if has_running_command {
                 Some("执行命令中…".to_string())
             } else if let Some(tool) = active_tool {
                 Some(format!("调用 {tool} 中…"))
@@ -142,7 +234,7 @@ pub fn stage_fallback_hint(
                 Some("调用工具中…".to_string())
             }
         }
-        "thinking" if had_tool_activity => Some("整理工具结果中…".to_string()),
+        "thinking" if had_tool_activity => Some("正在整理工具结果…".to_string()),
         _ => None,
     }
 }
@@ -290,6 +382,45 @@ fn extract_summary_lines(buffer: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_command_heads() {
+        for (commands, hint) in [
+            (&["git"][..], "正在检查仓库状态"),
+            (&["rg", "grep", "find", "fd", "ls", "tree"][..], "正在检索代码与文件"),
+            (&["sqlite3", "psql"][..], "正在查询本地数据库"),
+            (&["cargo", "bun", "npm", "pnpm", "yarn", "pytest", "tsc", "go", "make"][..], "正在运行构建或测试"),
+            (&["sed", "nl", "cat", "head", "tail", "awk"][..], "正在阅读源码"),
+            (&["curl", "jq", "python", "python3"][..], "正在处理数据"),
+        ] {
+            for cmd in commands {
+                assert_eq!(semantic_command_hint(&format!("{cmd} an argument")), Some(hint));
+            }
+        }
+    }
+
+    #[test]
+    fn recognizes_wrapped_commands_and_environment_assignments() {
+        for command in [
+            r#"PATH="/path with spaces:$PATH" /bin/zsh -lc 'GIT_OPTIONAL_LOCKS=0 git status --short'"#,
+            r#"bash --noprofile -l -c "LC_ALL=C /usr/bin/git status""#,
+            "/bin/sh -c LC_ALL=C git status",
+            "bash -lc 'GIT_OPTIONAL_LOCKS=0 git status --truncated",
+            r#"A='one two' B=three\ four git|head"#,
+        ] {
+            assert_eq!(semantic_command_hint(command), Some("正在检查仓库状态"), "{command}");
+        }
+    }
+
+    #[test]
+    fn leaves_unknown_commands_unclassified() {
+        for command in [
+            "", "  ", "FLAG=", "nobody git status", "bash -lc", "zsh dev-script.sh",
+            "echo 'rg needle' | grep needle", "# cargo test", "1BAD=x git status",
+        ] {
+            assert_eq!(semantic_command_hint(command), None, "{command}");
+        }
+    }
 
     #[test]
     fn prefers_latest_bold_topic_and_trailing_detail() {

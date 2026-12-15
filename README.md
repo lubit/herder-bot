@@ -64,7 +64,11 @@ hc-bot tui
 
 输入 `/model` 查看就绪的智能体。默认 `auto` 优先使用已配置的网关，其次尝试可用的 CLI。要指定后端，输入 `/agent <id>`，将 `<id>` 换成目录中的智能体 ID。然后输入「你好，请用一句话介绍你能帮我做什么」并按回车，回复会在当前终端流式显示。用 `/help` 查看命令，用 `/exit` 退出。
 
-Rust TUI 在助手开始回复时清除输入区上方的临时命令和思考摘要。`/thinking` 查看当前模式。`summary`（默认）展示临时摘要，`on` 将模型提供的思考内容保留在滚动历史中，`off` 隐藏思考内容。TypeScript TUI 支持 `on` 和 `off`。
+Rust TUI 的 `summary` 模式（默认）展示临时思考摘要。模型未提供思考文本时，根据正在运行的命令显示进度，例如「正在检索代码与文件」。助手开始回复时，输入区上方的临时命令和摘要一并清除。`/thinking` 查看当前模式，`on` 将模型提供的思考内容保留在滚动历史中，`off` 隐藏思考内容。TypeScript TUI 支持 `on` 和 `off`。
+
+Rust TUI 的 Markdown 表格按终端显示列对齐中英文，单元格内的代码、粗体、斜体和删除线在折行或窄屏键值布局中仍保留样式。
+
+输入 `/`、命令参数或 `@repo:`、`@terminal:`、`@space:` 可查看补全候选。用方向键选择，按 `Tab` 或 `Enter` 补全，按 `Esc` 关闭。输入过长时会自动折行。可直接粘贴多行，或在终端支持相应组合键时用 `Alt+Enter` / `Shift+Enter` 换行。
 
 TUI 支持 `--chat <id>` 指定会话、`--repo <slug>` 指定仓库作用域、`--cwd <path>` 指定 TUI 的工作目录。启动时可用 `--provider <id>` 为当前 TUI 指定后端，并搭配 `--model <name>` 覆盖模型。显式启动参数作用于当前 TUI，持久化选择使用 `/model` 系列命令。
 
@@ -300,6 +304,7 @@ secrets = []                          # 额外需要遮盖的字符串
 | `/effort <level\|default>` | 设置推理强度，同 `/model effort <level\|default>`。 |
 | `/dispatch [agent] <repo_or_path> <task...>` | 直接派发一个 Worker。 |
 | `/thinking [summary\|on\|off]` | 查看或设置思考显示模式。`summary` 由 Rust TUI 支持。 |
+| `/copy [reply\|code]` | Rust TUI 通过 OSC 52 复制最近一条完整回复（默认）或其中最后一个代码块。终端需允许 OSC 52 写入剪贴板。超长内容按 UTF-8 字符边界截断并提示。 |
 | `/stop` | 中断当前 TUI 回复。 |
 
 回复期间按 `Ctrl+C` 可以中断回复。有未发送内容时按一次清空输入。空闲且输入为空时，3 秒内按两次退出。
