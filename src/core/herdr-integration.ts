@@ -78,33 +78,6 @@ function isLegacyTemplate(content: string): boolean {
   ].join("\n");
 }
 
-export function mountHerdrDockBadge(herdrAppHome: string): void {
-  const layoutPath = join(herdrAppHome, "layouts", "herdr-bot.json");
-  const existing = readExisting(layoutPath);
-  if (!existing) throw new Error("Herdr Bot layout is missing; run scripts/sync-mod.sh to install it.");
-
-  const layout = object(JSON.parse(existing.content), layoutPath);
-  let slot = layout;
-  for (const id of ["work", "work-bottom"]) {
-    const children = Array.isArray(slot.children) ? slot.children : [];
-    const child = children.find(node => node?.id === id);
-    if (!child) throw new Error("Missing layout block " + id + " in " + layoutPath);
-    slot = child;
-  }
-
-  const content = slot.content as { mod?: string } | undefined;
-  if (slot.type === "block" && content?.mod === "herdr-dock-badge") return;
-  if (slot.type !== "row" || slot.content !== undefined || !Array.isArray(slot.children) || slot.children.length > 0) {
-    throw new Error("Cannot replace the customized work-bottom block in " + layoutPath);
-  }
-
-  // Keep the existing spacer's dimensions and all other layout blocks.
-  delete slot.children;
-  slot.type = "block";
-  slot.content = { mod: "herdr-dock-badge" };
-  writeAtomic(layoutPath, JSON.stringify(layout, null, 2) + "\n", existing);
-}
-
 export function syncHerdrIntegration({ herdrAppHome, herdrCoreConfigDir, hcBotBin }: HerdrIntegrationOptions): void {
   if (!hcBotBin.trim() || /[\u0000-\u001f\u007f]/u.test(hcBotBin)) {
     throw new Error("hcBotBin must be a non-empty single-line executable path");

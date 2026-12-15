@@ -9,4 +9,3 @@ dist/
 *.png
 *.sqlite*
 .tmp-*
-mod/*/gpui-kit.d.ts

@@ -73,7 +73,7 @@ describe("Stage 6 Track E: Orca Board API (/v1/orca/board & /v1/orca/items/actio
     });
     saveEpisode(db, {
       episode_id: "ep-2", host_id: "local", space_id: "sp-1", repo_slug: "herdr-bot",
-      harness: "codex", title: "Avoid raw HTML in GPUI markdown", goal: "Prevent XSS",
+      harness: "codex", title: "Avoid raw HTML in markdown", goal: "Prevent XSS",
       verified_level: "pitfall", summary_md: "Always pass raw_html(false)", pitfalls_md: "raw_html(true) breaks layout",
       user_corrections_json: null, git_commits_json: null, md_path: join(config.memoryDir, "ep-2.md"),
       deleted_at: null, created_at: now - 15_000,

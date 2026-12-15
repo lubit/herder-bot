@@ -1,16 +1,13 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-const HOME = homedir();
-const HERDR_APP_BIN = join(HOME, ".local", "bin", "herdr-app");
 const REPO_ROOT = resolve(import.meta.dir, "../..");
 const HC_BOT_BIN = resolve(REPO_ROOT, "bin", "hc-bot.ts");
-const INSTALLED_MOD_DIR = join(HOME, ".config", "herdr-app", "mods", "bot-chat");
 
-describe("Full Stage E2E Local Installation & Live Herdr Acceptance", () => {
+describe("Full Stage E2E Local TUI/CLI & Daemon Acceptance", () => {
   const cleanups: Array<() => void> = [];
 
   afterEach(() => {
@@ -19,46 +16,7 @@ describe("Full Stage E2E Local Installation & Live Herdr Acceptance", () => {
     }
   });
 
-  it("verifies installed ~/.config/herdr-app/mods/bot-chat passes herdr-app check, status has zero errors, and shot produces PNG", () => {
-    expect(existsSync(INSTALLED_MOD_DIR)).toBe(true);
-    expect(existsSync(HC_BOT_BIN)).toBe(true);
-
-    const checkRes = spawnSync(HERDR_APP_BIN, ["check", INSTALLED_MOD_DIR], {
-      encoding: "utf8",
-      timeout: 30_000,
-    });
-    if (checkRes.error) throw checkRes.error;
-    expect(checkRes.status).toBe(0);
-    expect(checkRes.stderr.trim()).toBe("");
-
-    const statusRes = spawnSync(HERDR_APP_BIN, ["status"], {
-      encoding: "utf8",
-      timeout: 15_000,
-    });
-    if (statusRes.error) throw statusRes.error;
-    expect(statusRes.status).toBe(0);
-    const statusJson = JSON.parse(statusRes.stdout) as { errors?: unknown[] };
-    expect(Array.isArray(statusJson.errors)).toBe(true);
-    expect(statusJson.errors).toEqual([]);
-
-    const tmpTestsDir = join(REPO_ROOT, ".tmp-tests");
-    mkdirSync(tmpTestsDir, { recursive: true });
-    const shotPath = join(tmpTestsDir, "herdr-shot.png");
-    cleanups.push(() => {
-      if (existsSync(shotPath)) rmSync(shotPath, { force: true });
-    });
-
-    const shotRes = spawnSync(HERDR_APP_BIN, ["shot", shotPath], {
-      encoding: "utf8",
-      timeout: 20_000,
-    });
-    if (shotRes.error) throw shotRes.error;
-    expect(shotRes.status).toBe(0);
-    expect(existsSync(shotPath)).toBe(true);
-    expect(statSync(shotPath).size).toBeGreaterThan(1000);
-  }, 30_000);
-
-  it("runs ~/.local/bin/hc-bot daemon start/status/stop, mem backfill, mcp ping, and stats in isolated temp dirs", () => {
+  it("runs hc-bot daemon start/status/stop, mem backfill, mcp ping, stats, and setup in isolated temp dirs", () => {
     const root = mkdtempSync(join(tmpdir(), "herdr-bot-full-e2e-"));
     const configDir = join(root, "config");
     const stateDir = join(root, "state");

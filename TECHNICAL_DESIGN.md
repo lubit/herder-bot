@@ -1,6 +1,6 @@
 # Herdr Bot 技术架构设计方案（v1.0）
 
-> **核心定位**：生长在 `herdr-core` + `herdr-app` 原生底座上的**全域记忆中枢与自进化主程 Bot**。  
+> **核心定位**：生长在 `herdr-core` + Herdr TUI 原生底座上的**全域记忆中枢与自进化主程 Bot**。  
 > **演进主线**：**0. Herdr 内生原生 Chat（未来零重构扩外部 IM） → 1. 汇聚沉淀全军 Agent 工作记忆 → 2. 记忆结晶为可验证能力，按域从 L1 观察学徒晋升至 L4 独立交付**。  
 > **竞品取舍基线**：吸收 **Orca Bots**（`SOUL.md`/`MEMORY.md` 透明目录、Worktree Worker 分治、`bot_items`/`bot_work` 状态机、`reply` 隐式路由）、**Grok Bot**（`FrozenMemorySnapshot` 护 Prompt Cache、`notify-drain-gate`、执行端二次鉴权、人本时间窗）与 **OpenBot**（SQLite FTS5、整词边界 DLP 脱敏 `redactPostText`、静默回合抑制）；坚决拒绝 Electron/WebView 重造 15 个 CLI 流式解析器、强制厂商云中转与 `danger-full-access` 裸奔。
 
@@ -9,7 +9,7 @@
 ## 1. 设计目标与非目标
 
 ### 1.1 核心目标
-1. **Pillar 0（内生交互与通道解耦）**：零改动 `herdr-core`，基于 `herdr-app` 原生 GPUI Mod（`mods/bot-chat/`）与 `hc-bot chat` CLI 提供持久多轮对话、上下文 `@space`/`@agent` 引用、结构化审批/进化卡片及一键 `Peek`/`Keep` 活终端接管；底层抽象统一 `ChannelAdapter`，后期零重构挂载飞书/Slack/Telegram。
+1. **Pillar 0（内生交互与通道解耦）**：零改动 `herdr-core`，基于原生终端 TUI（`hc-bot tui`）与 `hc-bot chat` CLI 提供持久多轮对话、上下文 `@space`/`@agent` 引用、结构化审批/进化/问答指令及一键 `/keep` 活终端接管；底层抽象统一 `ChannelAdapter`，后期零重构挂载飞书/Slack/Telegram。
 2. **Pillar 1（全域 Agent 记忆汇聚与反哺）**：无感采集本机及远端（`hc machine`）所有启用 Space 中 Claude Code、Codex、Antigravity（含子 Agent 与存量历史 JSONL）的排障路径、架构决策、Git/测试真值与**用户纠偏信号**；落盘为 Git 可追踪的透明 Markdown + SQLite WAL/FTS5 索引，Day 1 反哺所有新开 Agent 会话。
 3. **Pillar 2（防污染自进化与渐进自治）**：将重复成功经验与用户纠偏提炼为 4 类可执行产物（`Script` / `SOP` / `Skill` / `Routing Rule`），强制绑定可执行验收断言（`Verification Oracle`）；经候选隔离、历史留出集回放与影子对比验证后发布，按「能力 × 仓库域」独立执行 **L1 → L2 → L3 → L4** 晋升与一票熔断回滚。
 
@@ -27,18 +27,18 @@
 
 ```text
 +-----------------------------------------------------------------------------------+
-|                              herdr-app (GPUI 原生窗口)                             |
+|                        Herdr TUI 工作区 (原生终端 / PTY Panes)                     |
 |  +----------------------------------+    +-------------------------------------+  |
-|  | 原有 Spaces / Tabs / Ghostty Panes|    | mods/bot-chat/ (GPUI 原生面板/浮窗)  |  |
-|  | (Claude / Codex / Agy 10+ 并发现场)|    | - WebSocket 流式对话 + Markdown 视图 |  |
-|  +----------------+-----------------+    | - Needs You / 成长提案卡 / 一键 Peek |  |
+|  | 原有 Spaces / Tabs / 终端 Panes   |    | hc-bot tui (原生交互终端客户端)       |  |
+|  | (Claude / Codex / Agy / Gemini)  |    | - WebSocket 流式对话 + ANSI 终端渲染  |  |
+|  +----------------+-----------------+    | - /model /runs /answer /keep /board  |  |
 |                   |                      +------------------+------------------+  |
 +-------------------|-----------------------------------------|---------------------+
                     | OpenRPC / PTY                           | 127.0.0.1 HTTP + WS (首帧 Token)
                     v                                         v
 +-------------------------------------+    +----------------------------------------+
 |         herdr-core (`hc`)           |    |          herdr-botd (`hc-bot`)         |
-| - Ghostty 真终端底座 (关窗不死)       |<---| - Brain Engine (单一受控结构化对话通道)  |
+| - 持久真终端底座 (关窗不死)          |<---| - Brain Engine (单一受控结构化对话通道)  |
 | - OSC 7501 状态 & OSC 7577 恢复      |订阅 | - Harvester (Tier A/B/C 全域无感采集)   |
 | - events.subscribe & doc("herdr-bots")   | - Memory Store (Markdown + SQLite FTS5)|
 | - 多机 SSH / `--via` 原生路由         |--->| - Evolver & Evaluator (候选隔离+Oracle) |
@@ -56,9 +56,9 @@
 
 ### 2.2 技术栈选型
 - **守护进程与 CLI（`herdr-botd` / `hc-bot`）**：**TypeScript + Bun**（单文件 `bun build --compile` 可选）：
-  - 内置高性能 `bun:sqlite`（原生支持 WAL 与 FTS5 全文索引，独立进程无阻塞风险）、原生 `Bun.serve`（HTTP + WebSocket 共端口）、与 `~/.config/herdr-app/mods/bot-chat/` 共享 TypeScript 类型定义。
+  - 内置高性能 `bun:sqlite`（原生支持 WAL 与 FTS5 全文索引，独立进程无阻塞风险）、原生 `Bun.serve`（HTTP + WebSocket 共端口）、与 `hc-bot tui` 共享 TypeScript 协议与类型定义。
   - 通过在 `~/.local/bin/` 放置 `hc-bot` 可执行入口，天然融入工具链（同时提供 `hc-bot mcp` 供各 Agent 挂载记忆检索）。
-- **GUI 插件（`mods/bot-chat/`）**：**`gpui-kit` + `gpui-base` 原生 JavaScript Mod**（热重载，`herdr-app check` 静态校验 + `herdr-app shot` 视觉核验）。
+- **原生终端交互层（`hc-bot tui`）**：纯 Bun/TypeScript 终端客户端，支持 ANSI 流式渲染、OSC 7501 状态上报、WS 断线游标续传及 daemon 离线本地直连模式。
 
 ---
 
@@ -67,17 +67,15 @@
 ### 3.1 子系统 0：Brain-Worker 原生对话与执行引擎
 
 #### （1）Brain 与 Worker 职责切分
-- **Bot Brain**：默认调用本地已认证的单一主通道（首选 `claude -p --input-format stream-json --output-format stream-json --verbose` 长连接池或受控单轮 resume，备选 Codex App Server JSONL）。组装固定前缀（`SOUL.md` + 冻结版 `MEMORY.md` + `USER.md`，保护 Prompt Cache）与动态上下文（命中记忆、当前聚焦 Space 状态）。
-- **Fleet Workers**：凡需修改仓库、运行测试或多模型交叉评审，Brain 调用内部工具 `dispatch_worker(repo, task_spec, agent="claude|codex|agy", mode="readonly|worktree")`，由 `botd` 在 `~/.herdr/worktrees/<repo>/bot-<run_id>` 下通过 **Trusted Wrapper** 启动真实 Ghostty 终端。
+- **Bot Brain**：支持本地已认证 CLI（`claude` / `claude-carbon` / `codex` / `agy` / `gemini`）及 HTTP Gateway，按 Bot 独立配置智能体、模型与推理强度（`effort`）。组装固定前缀（`SOUL.md` + 冻结版 `MEMORY.md` + `USER.md`，按 `bot_id:chat_id:epoch` 保护 Prompt Cache）与动态上下文（命中记忆、当前聚焦 Space 状态）。
+- **Fleet Workers**：凡需修改仓库、运行测试或多模型交叉评审，Brain 调用内部工具 `run_dispatch` / `dispatch_worker(repo, task_spec, agent="claude|codex|agy", mode="readonly|worktree")`，由 `botd` 在 `~/.herdr/worktrees/<repo>/bot-<run_id>` 下通过 **Trusted Wrapper** 启动真实隔离终端。
 
-#### （2）GPUI `mods/bot-chat/` 关键实现契约（严格对齐 `gpui-kit.d.ts` & `herdr.d.ts`）
+#### （2）原生 TUI（`hc-bot tui`）关键实现契约
 - **通信与流式传输**：
-  - `gpui-kit` 的 `fetch` 不支持流式 `ReadableStream`，且内置 `import { WebSocket } from "websocket"` 不支持自定义 HTTP Header。因此采用：**本地随机端口 + `~/.local/state/herdr-bot/endpoint.json`（权限 `0600`，含 `{port, token, pid, generation}`）**；Mod 读取后建立 `ws://127.0.0.1:<port>/v1/ws`，**首帧发送 `{type: "auth", token, after_seq}`** 完成鉴权与断线游标续传。
-  - 当 `window()?.visible === false` 时暂停高频 UI 动画刷新，窗口恢复可见时按 `after_seq` 增量同步。
-- **核心视图组件**：
-  - **消息区**：定高容器内嵌 `v_virtual_list`，每条助手消息使用 `TextView.markdown(msgId, content).raw_html(false).selectable(true)`；监听 `.on_selection_change` 提供「引用纠偏」快捷浮窗（用户划选错误结论一键打入纠偏队列）。
-  - **输入区**：`TextareaState` 管理键盘焦点（`focus()` / `blur()`），输入 `@` 时直接读取 `herdr` 模块的实时 `spaces()`、`agents()`、`focused()` 提供当前 Space/终端胶囊注入。
-  - **Worker 与决策卡片**：实时映射 Worker 的 `OSC 7501` 状态；点击 **Peek** 调用 `run("terminal.peek", {terminal})`（或 `openOverlay` 嵌入 `{terminal}` block），点击 **Keep** 调用 `run("terminal.keep", {terminal})` **并同步通知 `botd` 冻结该 Worker 的自动清理 TTL（所有权移交人类）**。
+  - `herdr-botd` 监听本机随机回环端口并写入 `~/.local/state/herdr-bot/endpoint.json`（权限 `0600`，含 `{port, token, pid, generation}`）；`hc-bot tui` 读取后建立 `ws://127.0.0.1:<port>/v1/ws`，**首帧发送 `{type: "auth", token, chat_id, after_seq}`** 完成鉴权与断线游标续传；daemon 未启动时自动退化为本地直连模式。
+- **终端交互与渲染**：
+  - **流式输出与状态同步**：终端增量渲染思考态（`/thinking`）、工具调用事件、Run 汇总通知（空闲/回复中/启动回放三态一致）与跨终端模型切换通知，并通过 `OSC 7501` 上报 `idle` / `working` / `needs_you` 状态供 Herdr 终端工作区感知。
+  - **Slash 命令体系**：提供 `/model`（含 `/agent`、`/effort` 三维分离与 Herdr 智能体对齐）、`/runs` & `/run` & `/answer` & `/cancel`（并行 Worker 编排问答与取消）、`/board` & `/act`（审批与提案处理）、`/workers` & `/keep`（移交人类接管并冻结该 Worker 自动清理 TTL）、`/recall` & `/skills` & `/stats` & `/new`。
 
 #### （3）统一通道协议（`ChannelAdapter`）与防“裸 Shell”对账
 ```typescript
@@ -293,7 +291,7 @@ CREATE TABLE autonomy_grants (
    - 从已验收的历史真实 Episode 中冻结**留出测试集（Holdout Set，提炼器不可见）**，构造正例、反例（不应误触发的其他仓库/场景）与边界输入。
    - 在只读快照或临时 worktree 中执行候选产物与 `oracle_cmd`。
    - **影子对比（Shadow Mode）**：候选通过离线校验后可进入 `shadow` 状态——当你下一次提同类需求时，后台静默生成一份候选执行计划与最终真实采纳 Commit 比对命中率。
-3. **成长提案卡发布**：验证达标后，向 `mods/bot-chat` 推送结构化卡片（展示来源 Episode、提炼内容、留出集通过率），你点击 `[采纳 v1]` 后正式进入 `active` 版本。
+3. **成长提案发布**：验证达标后，向 Bot 会话推送结构化成长提案（展示来源 Episode、提炼内容、留出集通过率），在 `hc-bot tui` 中通过 `/board` 查看并执行 `/act adopt <id>` 后正式进入 `active` 版本。
 
 #### （3）按「`skill_slug × repo_scope`」独立晋升与一票熔断状态机
 
@@ -324,5 +322,5 @@ CREATE TABLE autonomy_grants (
 | **敏感密钥落盘或被蒸馏外发** | 采集端入库前、蒸馏前、出站前强制过整词边界 `redactText`；支持按 Space 配置 `memory = off` 物理不采集。 |
 | **`herdr-core` 重启导致终端退化为裸 Shell** | `bot_work` 强制核对 `(core_session_id, terminal_id, instance_id, created_ms)`，失配即标 `stale_session` 阻断投递。 |
 | **`herdr-botd` 崩溃或升级重启** | SQLite WAL 持久化所有队列与字节偏移；Hook 通过固定 `0700` Unix Socket 重连；未完成回合标 `interrupted` 供一键续跑。 |
-| **人类中途接管 Worker 现场** | 用户在 GUI 点击 `Keep` 或执行 `hc-bot takeover` 时，`human_kept = 1`，立即暂停自动派发并撤销 `idle_ttl` 自动销毁。 |
+| **人类中途接管 Worker 现场** | 用户在 TUI 执行 `/keep` 或调用 `/v1/worker/keep` 时，`human_kept = 1`，立即暂停自动派发并撤销 `idle_ttl` 自动销毁。 |
 | **自我进化写坏规则导致能力退化** | 生产运行严格锁定 `active_version`；Oracle 失败或用户回滚时原子切回 `active_version - 1`，memory Git 仓一键 `git revert`。 |
