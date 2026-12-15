@@ -353,7 +353,7 @@ describe("Stage 6 native Bot REPL", () => {
       const done = runBotTui({ env, cwd: root, input, output, terminal: true, provider: "gateway",
         fetchImpl, webSocketImpl: TrackingSocket, turnTimeoutMs: 4_000 });
       try {
-        await waitFor(() => raw.includes("bot> "));
+        await waitFor(() => raw.includes("you> "));
         input.write("reconnect a running turn\n");
         await waitFor(() => plain().includes("assistant> first "));
         const first = store.listEventsAfter("default", 0).find((event) => event.kind === "delta")!;
@@ -408,7 +408,7 @@ describe("Stage 6 native Bot REPL", () => {
         cols: 100, rows: 30,
         data(terminal, bytes) {
           output += decoder.decode(bytes, { stream: true });
-          if (!sentQuit && output.includes("bot> ")) {
+          if (!sentQuit && output.includes("you> ")) {
             sentQuit = true;
             terminal.write("/exit\n");
           }
@@ -471,7 +471,7 @@ describe("Stage 6 native Bot REPL", () => {
       const input = new PassThrough();
       const output = new Writable({ write(data, _, done) { rawTty += data.toString(); done(); } });
       const done = runBotTui({ env, cwd: root, repoSlug: "repo", input, output, terminal: true, provider: "gateway" });
-      await waitFor(() => rawTty.includes("bot> "));
+      await waitFor(() => rawTty.includes("you> "));
       input.write("hello\n");
       await waitFor(() => stripVTControlCharacters(rawTty).includes("[gateway · demo-model"));
       const firstPlain = stripVTControlCharacters(rawTty);
@@ -495,7 +495,7 @@ describe("Stage 6 native Bot REPL", () => {
       expect(res.usedDaemon).toBe(true);
       expect(res.turnsExecuted).toBe(2);
       expect(rawTty).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u);
-      expect(rawTty).toContain("\x1b[1;33mbot> \x1b[0;93m");
+      expect(rawTty).toContain("\x1b[1;33myou> \x1b[0;93m");
       expect(rawTty).toContain("\x1b[1;36massistant> \x1b[0m");
       expect(rawTty).toContain("\r\x1b[2K");
       expect(rawTty).toContain("\x1b[1;36m## Title\x1b[0m");
@@ -540,7 +540,7 @@ describe("Stage 6 native Bot REPL", () => {
       const input = new PassThrough();
       const output = new Writable({ write(data, _, done) { raw += data.toString(); done(); } });
       const done = runBotTui({ env, cwd: root, repoSlug: "repo", input, output, terminal: true, provider: "gateway" });
-      await waitFor(() => raw.includes("bot> "));
+      await waitFor(() => raw.includes("you> "));
       input.write("check\n");
       await waitFor(() => stripVTControlCharacters(raw).includes("最终结论"));
       input.write("/exit\n");
@@ -591,7 +591,7 @@ describe("Stage 6 native Bot REPL", () => {
       const input = new PassThrough();
       const output = new Writable({ write(data, _, done) { raw += data.toString(); done(); } });
       const done = runBotTui({ env, cwd: root, repoSlug: "repo", input, output, terminal: true });
-      await waitFor(() => raw.includes("bot> "));
+      await waitFor(() => raw.includes("you> "));
       expect(stripVTControlCharacters(raw)).toContain("deterministic · saved-v1");
       input.write("first\n");
       await waitFor(() => stripVTControlCharacters(raw).includes("used:saved-v1"));
@@ -655,7 +655,7 @@ describe("Stage 6 native Bot REPL", () => {
       const output = new Writable({ write(data, _, done) { raw += data.toString(); done(); } });
       const isolatedEnv = { ...env, HC_SOCKET: join(root, "missing.sock"), HC_TERMINAL_SOCKET: join(root, "missing-term.sock") };
       const done = runBotTui({ env: isolatedEnv, cwd: root, repoSlug: "repo", input, output, terminal: true });
-      await waitFor(() => raw.includes("bot> "));
+      await waitFor(() => raw.includes("you> "));
       await Bun.sleep(40);
       const notice = store.appendEvent({
         chat_id: "default",
@@ -712,7 +712,7 @@ describe("Stage 6 native Bot REPL", () => {
       const input = new PassThrough();
       const output = new Writable({ write(data, _, done) { raw += data.toString(); done(); } });
       const done = runBotTui({ env, cwd: root, repoSlug: "repo", input, output, terminal: true, provider: "gateway" });
-      await waitFor(() => raw.includes("bot> "));
+      await waitFor(() => raw.includes("you> "));
       input.write("long task\n");
       await started.promise;
       await waitFor(() => stripVTControlCharacters(raw).includes("partial"));

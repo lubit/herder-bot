@@ -5,7 +5,6 @@ use herdr_bot_protocol::{
     ChatEventRecord, DeltaPayload, ThinkingDeltaPayload, ToolEventPayload, TurnDonePayload,
     TurnStatusPayload,
 };
-use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use crate::markdown::StreamingMarkdown;
@@ -14,26 +13,28 @@ use crate::text::{
     wrap_styled_line,
 };
 use crate::thinking::{
-    ThinkingMode, ThinkingPreviewExtractor, semantic_command_hint, stage_fallback_hint,
+    ThinkingMode, ThinkingPreviewExtractor, semantic_command_hint, semantic_tool_hint,
+    stage_fallback_hint,
 };
 
 const BRAILLE_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const MAX_VISIBLE_COMMANDS: usize = 4;
+const MAX_VISIBLE_TOOLS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CommandState {
+pub enum ToolState {
     Running,
     Done,
     Error,
 }
 
 #[derive(Debug, Clone)]
-struct EphemeralCommand {
+struct EphemeralTool {
     id: Option<String>,
     tool: String,
+    is_command: bool,
     summary: String,
     detail: String,
-    state: CommandState,
+    state: ToolState,
 }
 
 #[derive(Debug, Default)]
@@ -56,12 +57,12 @@ pub struct ActiveTurnRenderer {
     received_server_status: bool,
     cancelling: bool,
 
-    // Ephemeral command_execution tracker (wiped on assistant reply).
-    ephemeral_commands: Vec<EphemeralCommand>,
-    cleared_command_ids: HashSet<String>,
+    // Ephemeral tool tracker (all tool_event rows live here and are wiped on assistant reply).
+    ephemeral_tools: Vec<EphemeralTool>,
+    cleared_tool_ids: HashSet<String>,
     cleared_anonymous_counts: HashMap<String, usize>,
 
-    // Active tools across both ephemeral and permanent tools for spinner status.
+    // Active tools for spinner status.
     active_tools: Vec<(String, String)>,
     had_tool_activity: bool,
 
@@ -99,8 +100,8 @@ impl ActiveTurnRenderer {
             },
             received_server_status: false,
             cancelling: false,
-            ephemeral_commands: Vec::new(),
-            cleared_command_ids: HashSet::new(),
+            ephemeral_tools: Vec::new(),
+            cleared_tool_ids: HashSet::new(),
             cleared_anonymous_counts: HashMap::new(),
             active_tools: Vec::new(),
             had_tool_activity: false,
@@ -209,8 +210,9 @@ impl ActiveTurnRenderer {
             }
             "tool_event" => {
                 if let Ok(tool_ev) = serde_json::from_value::<ToolEventPayload>(event.payload.clone()) {
-                    let ephemeral = tool_ev.is_ephemeral_command();
-                    if ephemeral && (self.cancelling || !self.upsert_ephemeral_command(&tool_ev)) {
+                    // All tool_event items (commands, MCP, file tools, etc.) live strictly in the
+                    // ephemeral region and are wiped once the assistant outputs a reply.
+                    if self.cancelling || !self.upsert_ephemeral_tool(&tool_ev) {
                         return update;
                     }
                     self.has_established_session = true;
@@ -242,10 +244,6 @@ impl ActiveTurnRenderer {
                         }
                     }
 
-                    if !ephemeral {
-                        let permanent = format_permanent_tool_event(&tool_ev, width, self.palette);
-                        update.committed_lines.extend(permanent);
-                    }
                     update.dirty = true;
                 }
             }
@@ -353,11 +351,11 @@ impl ActiveTurnRenderer {
             remaining = remaining.saturating_sub(take);
         }
 
-        // Ephemeral command_execution rows (up to MAX_VISIBLE_COMMANDS = 4).
-        if !self.ephemeral_commands.is_empty() && remaining > 0 {
-            let cmd_lines = self.render_command_lines(safe_w, remaining.min(MAX_VISIBLE_COMMANDS));
-            remaining = remaining.saturating_sub(cmd_lines.len());
-            lines.extend(cmd_lines);
+        // Ephemeral tool rows (up to MAX_VISIBLE_TOOLS = 4).
+        if !self.ephemeral_tools.is_empty() && remaining > 0 {
+            let tool_lines = self.render_tool_lines(safe_w, remaining.min(MAX_VISIBLE_TOOLS));
+            remaining = remaining.saturating_sub(tool_lines.len());
+            lines.extend(tool_lines);
         }
 
         // Ephemeral thinking summary (1-2 lines) when in Summary mode and not currently streaming reply text.
@@ -404,37 +402,46 @@ impl ActiveTurnRenderer {
             return None;
         }
         let running = self
-            .ephemeral_commands
+            .ephemeral_tools
             .iter()
-            .rfind(|cmd| cmd.state == CommandState::Running);
-        if let Some(command) = running {
-            let hint = semantic_command_hint(&command.summary).or_else(|| {
-                let latest = self.ephemeral_commands.last()?;
-                semantic_command_hint(&latest.summary)
-            });
-            if let Some(hint) = hint {
+            .rfind(|t| t.state == ToolState::Running);
+        if let Some(tool) = running {
+            if tool.is_command {
+                let hint = semantic_command_hint(&tool.summary).or_else(|| {
+                    self.ephemeral_tools
+                        .iter()
+                        .rfind(|t| t.is_command)
+                        .and_then(|latest| semantic_command_hint(&latest.summary))
+                });
+                if let Some(hint) = hint {
+                    return Some(hint.to_owned());
+                }
+            } else if let Some(hint) = semantic_tool_hint(&tool.tool) {
                 return Some(hint.to_owned());
             }
         }
-        let active_tool = self.active_tools.last().map(|(_, n)| n.as_str());
+        let has_running_command = running.is_some_and(|t| t.is_command);
+        let active_tool = running
+            .map(|t| t.tool.as_str())
+            .or_else(|| self.active_tools.last().map(|(_, n)| n.as_str()));
         stage_fallback_hint(
             &self.phase.phase,
-            running.is_some(),
+            has_running_command,
             self.had_tool_activity,
             active_tool,
         )
     }
 
     fn clear_ephemeral_region(&mut self) {
-        for cmd in self.ephemeral_commands.drain(..) {
-            if cmd.state == CommandState::Running {
-                let key = cmd.id.as_ref().unwrap_or(&cmd.tool);
+        for tool in self.ephemeral_tools.drain(..) {
+            if tool.state == ToolState::Running {
+                let key = tool.id.as_ref().unwrap_or(&tool.tool);
                 self.active_tools.retain(|(active_key, _)| active_key != key);
             }
-            if let Some(id) = cmd.id {
-                self.cleared_command_ids.insert(id);
-            } else if cmd.state == CommandState::Running {
-                *self.cleared_anonymous_counts.entry(cmd.tool).or_insert(0) += 1;
+            if let Some(id) = tool.id {
+                self.cleared_tool_ids.insert(id);
+            } else if tool.state == ToolState::Running {
+                *self.cleared_anonymous_counts.entry(tool.tool).or_insert(0) += 1;
             }
         }
         self.thinking_preview.reset();
@@ -442,7 +449,7 @@ impl ActiveTurnRenderer {
     }
 
     /// Returns whether the event belongs to the current ephemeral region.
-    fn upsert_ephemeral_command(&mut self, ev: &ToolEventPayload) -> bool {
+    fn upsert_ephemeral_tool(&mut self, ev: &ToolEventPayload) -> bool {
         let id = ev
             .id
             .as_deref()
@@ -450,29 +457,30 @@ impl ActiveTurnRenderer {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
         let state = match ev.state.as_str() {
-            "done" => CommandState::Done,
-            "error" => CommandState::Error,
-            _ => CommandState::Running,
+            "done" => ToolState::Done,
+            "error" => ToolState::Error,
+            _ => ToolState::Running,
         };
 
         let tool = single_line(ev.display_tool_name());
+        let is_command = ev.is_ephemeral_command();
         let summary = ev.summary.as_deref().map(single_line).unwrap_or_default();
         let detail = ev.detail.as_deref().map(single_line).unwrap_or_default();
 
-        // Never resurrect a command whose ephemeral block was already cleared on assistant output.
-        if state != CommandState::Running
-            && let Some(ref cid) = id
-            && self.cleared_command_ids.contains(cid)
+        // Never resurrect a tool whose ephemeral block was already cleared on assistant output.
+        if state != ToolState::Running
+            && let Some(ref tid) = id
+            && self.cleared_tool_ids.contains(tid)
         {
             return false;
         }
 
         // Update in-place by `id`.
-        if let Some(ref cid) = id {
+        if let Some(ref tid) = id {
             if let Some(existing) = self
-                .ephemeral_commands
+                .ephemeral_tools
                 .iter_mut()
-                .find(|c| c.id.as_deref() == Some(cid.as_str()))
+                .find(|t| t.id.as_deref() == Some(tid.as_str()))
             {
                 existing.state = state;
                 if !summary.is_empty() {
@@ -483,13 +491,13 @@ impl ActiveTurnRenderer {
                 }
                 return true;
             }
-        } else if state != CommandState::Running {
-            // Without an ID, match the most recent running command with the same tool name.
+        } else if state != ToolState::Running {
+            // Without an ID, match the most recent running tool with the same name.
             if let Some(existing) = self
-                .ephemeral_commands
+                .ephemeral_tools
                 .iter_mut()
                 .rev()
-                .find(|c| c.id.is_none() && c.tool == tool && c.state == CommandState::Running)
+                .find(|t| t.id.is_none() && t.tool == tool && t.state == ToolState::Running)
             {
                 existing.state = state;
                 if !summary.is_empty() {
@@ -500,7 +508,7 @@ impl ActiveTurnRenderer {
                 }
                 return true;
             }
-            // If an anonymous running command was already cleared on reply, suppress its late completion.
+            // If an anonymous running tool was already cleared on reply, suppress its late completion.
             if let Some(count) = self.cleared_anonymous_counts.get_mut(&tool)
                 && *count > 0
             {
@@ -509,13 +517,14 @@ impl ActiveTurnRenderer {
             }
         }
 
-        // If a brand new running command somehow reuses an old ID, allow it cleanly.
-        if let Some(ref cid) = id {
-            self.cleared_command_ids.remove(cid);
+        // If a brand new running tool reuses an old ID, allow it cleanly.
+        if let Some(ref tid) = id {
+            self.cleared_tool_ids.remove(tid);
         }
-        self.ephemeral_commands.push(EphemeralCommand {
+        self.ephemeral_tools.push(EphemeralTool {
             id,
             tool,
+            is_command,
             summary,
             detail,
             state,
@@ -523,34 +532,34 @@ impl ActiveTurnRenderer {
         true
     }
 
-    fn render_command_lines(&self, safe_w: usize, max_rows: usize) -> Vec<Line<'static>> {
-        if max_rows == 0 || self.ephemeral_commands.is_empty() {
+    fn render_tool_lines(&self, safe_w: usize, max_rows: usize) -> Vec<Line<'static>> {
+        if max_rows == 0 || self.ephemeral_tools.is_empty() {
             return Vec::new();
         }
-        let total = self.ephemeral_commands.len();
+        let total = self.ephemeral_tools.len();
         let selected_indices: Vec<usize> = if total <= max_rows {
             (0..total).collect()
         } else {
-            // Prioritize all currently running commands + most recent completed commands.
+            // Prioritize all currently running tools + most recent completed tools.
             let mut running: Vec<usize> = self
-                .ephemeral_commands
+                .ephemeral_tools
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| c.state == CommandState::Running)
+                .filter(|(_, t)| t.state == ToolState::Running)
                 .map(|(i, _)| i)
                 .collect();
-            let slots_for_cmds = max_rows.saturating_sub(1).max(1);
-            if running.len() > slots_for_cmds {
-                running = running[running.len() - slots_for_cmds..].to_vec();
+            let slots_for_tools = max_rows.saturating_sub(1).max(1);
+            if running.len() > slots_for_tools {
+                running = running[running.len() - slots_for_tools..].to_vec();
             }
             let mut picked = running;
-            let remaining = slots_for_cmds.saturating_sub(picked.len());
+            let remaining = slots_for_tools.saturating_sub(picked.len());
             if remaining > 0 {
                 let mut done_recent: Vec<usize> = self
-                    .ephemeral_commands
+                    .ephemeral_tools
                     .iter()
                     .enumerate()
-                    .filter(|(_, c)| c.state != CommandState::Running)
+                    .filter(|(_, t)| t.state != ToolState::Running)
                     .map(|(i, _)| i)
                     .rev()
                     .take(remaining)
@@ -567,58 +576,60 @@ impl ActiveTurnRenderer {
 
         if hidden > 0 && max_rows >= 2 {
             out.push(Line::from(Span::styled(
-                truncate_display_width(&format!("  … (+{hidden} 条命令)"), safe_w),
+                truncate_display_width(&format!("  … (+{hidden} 个工具)"), safe_w),
                 self.palette.dim(),
             )));
         }
 
         for idx in selected_indices {
-            let cmd = &self.ephemeral_commands[idx];
-            out.push(self.format_ephemeral_command(cmd, safe_w));
+            let tool = &self.ephemeral_tools[idx];
+            out.push(self.format_ephemeral_tool(tool, safe_w));
         }
 
         out
     }
 
-    fn format_ephemeral_command(&self, cmd: &EphemeralCommand, safe_w: usize) -> Line<'static> {
-        let (glyph, glyph_style) = match cmd.state {
-            CommandState::Running => ("  ▸ ", self.palette.cyan()),
-            CommandState::Done => ("  ✓ ", self.palette.green()),
-            CommandState::Error => ("  ✗ ", self.palette.red()),
+    fn format_ephemeral_tool(&self, tool: &EphemeralTool, safe_w: usize) -> Line<'static> {
+        let (glyph, glyph_style) = match tool.state {
+            ToolState::Running => ("  ▸ ", self.palette.cyan()),
+            ToolState::Done => ("  ✓ ", self.palette.green()),
+            ToolState::Error => ("  ✗ ", self.palette.red()),
         };
-        let label = if cmd.tool == "command_execution" {
+        let label = if tool.tool == "command_execution" {
             "cmd"
         } else {
-            cmd.tool.as_str()
+            tool.tool.as_str()
         };
-        let body_text = match cmd.state {
-            CommandState::Error => {
-                if !cmd.detail.is_empty() {
-                    format!("{}: {}", cmd.summary, cmd.detail)
+        let body_text = match tool.state {
+            ToolState::Error => {
+                if !tool.detail.is_empty() && !tool.summary.is_empty() {
+                    format!("{}: {}", tool.summary, tool.detail)
+                } else if !tool.detail.is_empty() {
+                    tool.detail.clone()
                 } else {
-                    cmd.summary.clone()
+                    tool.summary.clone()
                 }
             }
-            _ => cmd.summary.clone(),
+            _ => tool.summary.clone(),
         };
 
         let prefix_w = display_width(glyph) + display_width(label);
         if body_text.is_empty() || safe_w <= prefix_w + 2 {
             let line = Line::from(vec![
                 Span::styled(glyph.to_string(), glyph_style),
-                Span::styled(label.to_string(), self.palette.dim()),
+                Span::styled(label.to_string(), glyph_style),
             ]);
             return truncate_styled_line(&line, safe_w);
         }
 
-        let sep = if cmd.state == CommandState::Done {
+        let sep = if tool.state == ToolState::Done {
             " · "
         } else {
             " "
         };
         let avail = safe_w.saturating_sub(prefix_w + display_width(sep));
         let truncated_body = truncate_display_width(&body_text, avail);
-        let body_style = if cmd.state == CommandState::Error {
+        let body_style = if tool.state == ToolState::Error {
             self.palette.red()
         } else {
             self.palette.dim()
@@ -749,44 +760,6 @@ impl ActiveTurnRenderer {
         }
         self.thinking_on_header_emitted = false;
     }
-}
-
-pub fn format_permanent_tool_event(
-    ev: &ToolEventPayload,
-    width: usize,
-    palette: Palette,
-) -> Vec<Line<'static>> {
-    let tool = single_line(ev.display_tool_name());
-    let summary = ev.summary.as_deref().map(single_line).unwrap_or_default();
-    let detail = ev.detail.as_deref().map(single_line).unwrap_or_default();
-
-    let line = match ev.state.as_str() {
-        "error" => {
-            let err_text = if !detail.is_empty() { detail } else { summary };
-            let text = if err_text.is_empty() {
-                format!("  ✗ {tool}")
-            } else {
-                format!("  ✗ {tool}: {err_text}")
-            };
-            Line::from(Span::styled(text, palette.red()))
-        }
-        "done" => {
-            let mut spans = vec![Span::styled(format!("  ✓ {tool}"), palette.green())];
-            if !summary.is_empty() {
-                spans.push(Span::styled(format!(" · {summary}"), palette.dim()));
-            }
-            Line::from(spans)
-        }
-        _ => {
-            let mut spans = vec![Span::styled(format!("  ▸ {tool}"), palette.cyan())];
-            if !summary.is_empty() {
-                spans.push(Span::raw(" "));
-                spans.push(Span::styled(summary, palette.dim()));
-            }
-            Line::from(spans)
-        }
-    };
-    wrap_styled_line(&line, width.max(12), "    ", Style::default())
 }
 
 pub fn format_turn_footer(done: &TurnDonePayload, palette: Palette) -> Option<Line<'static>> {
@@ -1019,22 +992,77 @@ mod tests {
     }
 
     #[test]
-    fn permanent_tools_stay_in_scrollback_while_commands_stay_ephemeral() {
+    fn all_tools_including_mcp_and_file_tools_stay_ephemeral_and_clear_on_reply() {
         let now = Instant::now();
         let mut r = ActiveTurnRenderer::new(
             Palette::new(false),
-            ThinkingMode::Off,
-            "gateway".into(),
-            "demo".into(),
+            ThinkingMode::Summary,
+            "codex".into(),
+            "gpt-6.2-sol".into(),
             true,
             now,
         );
-        let u = r.handle_event(
-            &ev(1, "tool_event", json!({"id": "r1", "tool": "read_file", "summary": "README.md", "state": "done"})),
+
+        let u1 = r.handle_event(
+            &ev(1, "tool_event", json!({"id": "m1", "tool": "list_mcp_resources", "state": "running"})),
             80,
             now,
         );
-        assert!(plain(&u.committed_lines).join("\n").contains("✓ read_file · README.md"));
+        assert!(u1.committed_lines.is_empty(), "MCP tool must not commit to scrollback");
+        let live1 = plain(&r.render_live_lines(80, 8, now)).join("\n");
+        assert!(live1.contains("▸ list_mcp_resources"));
+        assert!(live1.contains("正在查询 MCP 资源"));
+
+        let u2 = r.handle_event(
+            &ev(2, "tool_event", json!({"id": "m1", "tool": "list_mcp_resources", "state": "done"})),
+            80,
+            now,
+        );
+        assert!(u2.committed_lines.is_empty());
+
+        let u3 = r.handle_event(
+            &ev(3, "tool_event", json!({"id": "m2", "tool": "list_mcp_resource_templates", "state": "running"})),
+            80,
+            now,
+        );
+        assert!(u3.committed_lines.is_empty());
+        assert_eq!(r.stage_hint().as_deref(), Some("正在查询 MCP 资源"));
+
+        let u4 = r.handle_event(
+            &ev(4, "tool_event", json!({"id": "r1", "tool": "read_file", "summary": "README.md", "state": "running"})),
+            80,
+            now,
+        );
+        assert!(u4.committed_lines.is_empty(), "read_file must not commit to scrollback");
+        let live2 = plain(&r.render_live_lines(80, 8, now)).join("\n");
+        assert!(live2.contains("✓ list_mcp_resources"));
+        assert!(live2.contains("▸ list_mcp_resource_templates"));
+        assert!(live2.contains("▸ read_file README.md"));
+        assert!(live2.contains("正在阅读源码"));
+
+        // Assistant delta wipes every ephemeral tool and sets tombstones.
+        let u_delta = r.handle_event(&ev(5, "delta", json!({"text": "处理完成。\n"})), 80, now);
+        let committed = plain(&u_delta.committed_lines).join("\n");
+        assert!(committed.contains("assistant> 处理完成。"));
+        for tool in ["list_mcp_resources", "list_mcp_resource_templates", "read_file", "README.md"] {
+            assert!(!committed.contains(tool), "{tool} leaked into scrollback:\n{committed}");
+        }
+
+        // Late completion for cleared MCP/file tools must NOT resurrect them.
+        r.handle_event(
+            &ev(6, "tool_event", json!({"id": "m2", "tool": "list_mcp_resource_templates", "state": "done"})),
+            80,
+            now,
+        );
+        r.handle_event(
+            &ev(7, "tool_event", json!({"id": "r1", "tool": "read_file", "summary": "README.md", "state": "done"})),
+            80,
+            now,
+        );
+        let live_after = plain(&r.render_live_lines(80, 8, now)).join("\n");
+        for tool in ["list_mcp_resources", "list_mcp_resource_templates", "read_file", "README.md"] {
+            assert!(!live_after.contains(tool), "{tool} resurrected in live region:\n{live_after}");
+        }
     }
 
     #[test]
@@ -1083,7 +1111,7 @@ mod tests {
             now,
         );
         let live = plain(&r.render_live_lines(80, 7, now)).join("\n");
-        assert!(live.contains("+3 条命令"), "expected overflow counter in:\n{live}");
+        assert!(live.contains("+3 个工具"), "expected overflow counter in:\n{live}");
         assert!(live.contains("running-anon"));
         // Without plaintext thinking_delta, stage fallback hint appears during tool phase.
         assert!(live.contains("执行命令中…"));

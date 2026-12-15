@@ -986,7 +986,7 @@ fn build_viewport(
 ) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
     let safe_w = width.saturating_sub(1).max(1);
     let max_total = height.saturating_sub(3).clamp(2, 12);
-    let prompt_label = "bot> ";
+    let prompt_label = "you> ";
     let prompt_cont = "     ";
     let prompt_w = display_width(prompt_label);
     let input_avail = safe_w.saturating_sub(prompt_w).max(4);
@@ -1443,7 +1443,7 @@ mod tests {
         };
         let ws_state = WsConnectionState::Connected;
 
-        // Width 20 -> safe_w = 19, prompt = 5 (`bot> `), input_avail = 14 (7 CJK chars per row).
+        // Width 20 -> safe_w = 19, prompt = 5 (`you> `), input_avail = 14 (7 CJK chars per row).
         let mut editor = InputEditor::new();
         editor.insert_str("第一行\n第二行\n第三行\n第四行\n第五行");
         let (vp, cursor) = build_viewport(
@@ -1463,6 +1463,7 @@ mod tests {
         assert_eq!(vp.len(), 5);
         assert_eq!(cursor, Some((11, 4)));
         assert!(vp[0].to_string().contains("L5/5"), "expected L5/5 badge in divider: {}", vp[0]);
+        assert!(vp[1].to_string().starts_with("you> "), "expected `you> ` input prompt: {}", vp[1]);
     }
 
     #[test]

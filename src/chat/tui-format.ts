@@ -28,7 +28,7 @@ function wrapAnsi(enabled: boolean, open: string, close = "\x1b[0m"): (text: str
 }
 
 export function formatUserPrompt(color: boolean): string {
-  return color ? "\x1b[1;33mbot> \x1b[0;93m" : "bot> ";
+  return color ? "\x1b[1;33myou> \x1b[0;93m" : "you> ";
 }
 
 export function createStyler(color: boolean): Styler {

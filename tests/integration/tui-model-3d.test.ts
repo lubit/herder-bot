@@ -184,7 +184,7 @@ describe("TUI agent, model and reasoning effort", () => {
     const input = new PassThrough();
     const session = terminal(input, { terminal: true, webSocketImpl: ObservedSocket, turnTimeoutMs: 2_000 });
     try {
-      await waitFor(() => session.text().includes("bot> "), "initial prompt");
+      await waitFor(() => session.text().includes("you> "), "initial prompt");
       expect(session.text()).toContain("deterministic · auth-model · low");
 
       const event = store.appendEvent({ chat_id: "default", kind: "system_notice", payload: {

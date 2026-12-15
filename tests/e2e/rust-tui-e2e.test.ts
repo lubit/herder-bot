@@ -20,7 +20,7 @@ const hasRustTui = ["release", "debug"].some((profile) =>
 );
 const rustTest = (test as typeof test & { skipIf(condition: boolean): typeof test }).skipIf(!hasRustTui);
 
-rustTest("renders turns and handles completion, multiline input and copying against botd in a real PTY", async () => {
+rustTest("renders turns, clears live tool calls, and handles completion, multiline input and copying in a real PTY", async () => {
   const root = mkdtempSync(join(tmpdir(), "herdr-rust-tui-e2e-"));
   const chatId = "e2e-rust";
   const repoSlug = "e2e-repo";
@@ -32,6 +32,7 @@ rustTest("renders turns and handles completion, multiline input and copying agai
   const pastedInputRow = "再检查第二行。";
   const secondInput = firstInputRow + wrappedInputRow + "\n" + pastedInputRow;
   const command = "/bin/zsh -lc 'LC_ALL=C rg e2e-command-preview src'";
+  const mcpTools = ["list_mcp_resources", "list_mcp_resource_templates"];
   const semanticHint = "正在检索代码与文件";
   const resultsHint = "正在整理工具结果…";
   const thinking = "Reviewing the Markdown layout";
@@ -54,6 +55,8 @@ rustTest("renders turns and handles completion, multiline input and copying agai
   const gates = {
     ready: Promise.withResolvers<void>(),
     commandDone: Promise.withResolvers<void>(),
+    mcpRunning: Promise.withResolvers<void>(),
+    mcpDone: Promise.withResolvers<void>(),
     thinking: Promise.withResolvers<void>(),
     firstReply: Promise.withResolvers<void>(),
     finishFirst: Promise.withResolvers<void>(),
@@ -73,6 +76,14 @@ rustTest("renders turns and handles completion, multiline input and copying agai
         yield { kind: "tool_event", payload: { ...commandPayload, state: "running" } };
         await gates.commandDone.promise;
         yield { kind: "tool_event", payload: { ...commandPayload, state: "done" } };
+        await gates.mcpRunning.promise;
+        for (const tool of mcpTools) {
+          yield { kind: "tool_event", payload: { id: "e2e-" + tool, tool, state: "running" } };
+        }
+        await gates.mcpDone.promise;
+        for (const tool of mcpTools) {
+          yield { kind: "tool_event", payload: { id: "e2e-" + tool, tool, state: "done" } };
+        }
         await gates.thinking.promise;
         yield { kind: "thinking_delta", text: "**" + thinking + "**\n", source: "summary" };
         await gates.firstReply.promise;
@@ -155,7 +166,7 @@ rustTest("renders turns and handles completion, multiline input and copying agai
     void child.exited.then((code) => { exitCode = code; });
     const terminal = child.terminal;
     if (!terminal) throw new Error("Bun failed to attach a PTY");
-    await waitForFrame(0, "the Rust prompt with a live WebSocket", (plain) => plain.includes("bot>") && / · ws(?: |\r|\n)/u.test(plain));
+    await waitForFrame(0, "the Rust prompt with a live WebSocket", (plain) => plain.includes("you>") && / · ws(?: |\r|\n)/u.test(plain));
 
     const firstOffset = output.length;
     terminal.write(firstInput + "\r");
@@ -169,10 +180,21 @@ rustTest("renders turns and handles completion, multiline input and copying agai
     await waitForFrame(commandDoneOffset, "processing the command result", (plain) =>
       plain.includes("思考 · " + resultsHint) && !plain.includes(semanticHint),
     );
+    const mcpRunningOffset = output.length;
+    gates.mcpRunning.resolve();
+    await waitForFrame(mcpRunningOffset, "both MCP tools running in the live region", (plain) =>
+      mcpTools.every((tool) => plain.includes("▸ " + tool)),
+    );
+    const mcpDoneOffset = output.length;
+    gates.mcpDone.resolve();
+    await waitForFrame(mcpDoneOffset, "both MCP tools completing in the live region", (plain) =>
+      mcpTools.every((tool) => plain.includes("✓ " + tool) && !plain.includes("▸ " + tool)),
+    );
     const thinkingPreviewOffset = output.length;
     gates.thinking.resolve();
-    await waitForFrame(thinkingPreviewOffset, "the live command and thinking preview", (plain) =>
-      plain.includes(command) && plain.includes("思考 · " + thinking) && !plain.includes(resultsHint),
+    await waitForFrame(thinkingPreviewOffset, "the live tools and thinking preview", (plain) =>
+      plain.includes(command) && mcpTools.every((tool) => plain.includes("✓ " + tool))
+      && plain.includes("思考 · " + thinking) && !plain.includes(resultsHint),
     );
 
     const firstReplyOffset = output.length;
@@ -196,11 +218,17 @@ rustTest("renders turns and handles completion, multiline input and copying agai
     gates.finishFirst.resolve();
     const firstDoneFrame = await waitForFrame(firstDoneOffset, "the first turn footer", (plain) => plain.includes(footer));
     expect(stripVTControlCharacters(firstDoneFrame)).toContain("╰─");
-    const afterFirstReply = stripVTControlCharacters(output.slice(output.indexOf(replyFrame, firstReplyOffset)));
-    expect(afterFirstReply).not.toContain(command);
-    expect(afterFirstReply).not.toContain(thinking);
-    expect(afterFirstReply).not.toContain(semanticHint);
-    expect(afterFirstReply).not.toContain(resultsHint);
+    const replyFrameOffset = output.indexOf(replyFrame, firstReplyOffset);
+    // Scrollback writes clear each row before its text. Live redraws clear only after the text.
+    const committedBeforeReply = stripVTControlCharacters(
+      output.slice(firstOffset, replyFrameOffset).match(/\r\x1b\[0K[^\r\n]*\r+\n/gu)?.join("") ?? "",
+    );
+    expect(committedBeforeReply).toContain("you> " + firstInput);
+    const afterFirstReply = stripVTControlCharacters(output.slice(replyFrameOffset));
+    for (const transient of [command, ...mcpTools, thinking, semanticHint, resultsHint]) {
+      expect(committedBeforeReply).not.toContain(transient);
+      expect(afterFirstReply).not.toContain(transient);
+    }
     expect(afterFirstReply).not.toContain("│ ```");
     const firstTranscript = output.slice(firstOffset);
     const workingAt = firstTranscript.indexOf(formatOsc7501("working"));
@@ -221,7 +249,7 @@ rustTest("renders turns and handles completion, multiline input and copying agai
     terminal.write("\x1b[200~" + secondInput + "\x1b[201~");
     await waitForFrame(secondOffset, "the pasted multiline input with CJK wrapping", (plain) => {
       const lines = plain.split(/\r*\n/u).map((line) => line.trim());
-      const start = lines.indexOf("bot> " + firstInputRow);
+      const start = lines.indexOf("you> " + firstInputRow);
       return start >= 0 && lines[start + 1] === wrappedInputRow && lines[start + 2] === pastedInputRow;
     });
     expect(store.listTurns(chatId)).toHaveLength(1);
@@ -249,14 +277,14 @@ rustTest("renders turns and handles completion, multiline input and copying agai
     const modePopupOffset = output.length;
     terminal.write("\t");
     await waitForFrame(modePopupOffset, "the mode completion after Tab", (plain) =>
-      plain.includes("bot> /thinking") && plain.includes("▸ summary"),
+      plain.includes("you> /thinking") && plain.includes("▸ summary"),
     );
     const modeSelectedOffset = output.length;
     terminal.write("\x1b[B");
     await waitForFrame(modeSelectedOffset, "the highlighted mode after Down", (plain) => plain.includes("▸ on "));
     const completedOffset = output.length;
     terminal.write("\r");
-    await waitForFrame(completedOffset, "the completed command after Enter", (plain) => plain.includes("bot> /thinking on"));
+    await waitForFrame(completedOffset, "the completed command after Enter", (plain) => plain.includes("you> /thinking on"));
     const modeChangedOffset = output.length;
     terminal.write("\r");
     await waitForFrame(modeChangedOffset, "the selected thinking mode", (plain) => plain.includes("Thinking: on"));

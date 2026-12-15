@@ -208,7 +208,7 @@ describe("Stage 9A TUI Orchestration Runs Integration", () => {
     const input = new PassThrough();
     const output = new Writable({ write(data, _, done) { raw += data.toString(); done(); } });
     const tuiDone = runBotTui({ env, cwd: root, repoSlug: "repo", input, output, terminal: true });
-    await waitFor(() => raw.includes("bot> "));
+    await waitFor(() => raw.includes("you> "));
     await Bun.sleep(40);
 
     // 1) Cross-bot system_notice (bot_id='other') must be ignored completely by main TUI.
@@ -288,7 +288,7 @@ describe("Stage 9A TUI Orchestration Runs Integration", () => {
     const replayInput = new PassThrough();
     const replayOutput = new Writable({ write(data, _, done) { rawReplay += data.toString(); done(); } });
     const replayDone = runBotTui({ env, cwd: root, repoSlug: "repo", input: replayInput, output: replayOutput, terminal: true });
-    await waitFor(() => rawReplay.includes("bot> "));
+    await waitFor(() => rawReplay.includes("you> "));
     replayInput.write("/exit\n");
     await replayDone;
 

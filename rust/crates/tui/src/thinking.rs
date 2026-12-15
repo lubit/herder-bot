@@ -215,6 +215,43 @@ fn next_shell_word(input: &mut &str) -> Option<String> {
     (!remaining.is_empty()).then_some(word)
 }
 
+/// Provides a concise Chinese progress hint for common non-shell tools
+/// (MCP resource queries, file reads, code search, edits, orchestration)
+/// when the model does not emit plaintext `thinking_delta`.
+pub fn semantic_tool_hint(tool_name: &str) -> Option<&'static str> {
+    let trimmed = tool_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "list_mcp_resources" | "list_mcp_resource_templates" | "read_mcp_resource" | "mcp_tool_call"
+    ) || lower.starts_with("mcp_")
+        || lower.starts_with("mcp__")
+    {
+        return Some("正在查询 MCP 资源");
+    }
+    match lower.as_str() {
+        "read_file" | "read" | "view_file" | "view_file_outline" | "view_code_item" => {
+            Some("正在阅读源码")
+        }
+        "grep_files" | "grep" | "grep_search" | "glob" | "find_by_name" | "list_dir" => {
+            Some("正在检索代码与文件")
+        }
+        "file_change"
+        | "edit_file"
+        | "write_file"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "write_to_file" => Some("正在修改文件"),
+        "worker_dispatch" | "run_dispatch" => Some("正在派发后台任务"),
+        "board_upsert_item" => Some("正在更新看板事项"),
+        "memory_search" | "memory_recall" | "repo_pitfalls" => Some("正在检索记忆"),
+        _ => None,
+    }
+}
+
 /// Provides a concise stage hint when the model does not emit plaintext `thinking_delta`
 /// (e.g., encrypted reasoning or tool-only reasoning).
 pub fn stage_fallback_hint(
@@ -229,7 +266,11 @@ pub fn stage_fallback_hint(
             if has_running_command {
                 Some("执行命令中…".to_string())
             } else if let Some(tool) = active_tool {
-                Some(format!("调用 {tool} 中…"))
+                if let Some(hint) = semantic_tool_hint(tool) {
+                    Some(hint.to_string())
+                } else {
+                    Some(format!("调用 {tool} 中…"))
+                }
             } else {
                 Some("调用工具中…".to_string())
             }
@@ -459,5 +500,32 @@ mod tests {
         assert_eq!(ThinkingMode::parse("on"), Some(ThinkingMode::On));
         assert_eq!(ThinkingMode::parse("off"), Some(ThinkingMode::Off));
         assert_eq!(ThinkingMode::parse("bogus"), None);
+    }
+
+    #[test]
+    fn classifies_common_non_shell_tools() {
+        for tool in [
+            "list_mcp_resources",
+            "list_mcp_resource_templates",
+            "mcp_tool_call",
+            "mcp__herdr-bot__memory_search",
+        ] {
+            assert_eq!(semantic_tool_hint(tool), Some("正在查询 MCP 资源"), "{tool}");
+        }
+        for tool in ["read_file", "Read", "view_file"] {
+            assert_eq!(semantic_tool_hint(tool), Some("正在阅读源码"), "{tool}");
+        }
+        for tool in ["grep_files", "Grep", "Glob"] {
+            assert_eq!(semantic_tool_hint(tool), Some("正在检索代码与文件"), "{tool}");
+        }
+        assert_eq!(semantic_tool_hint("custom_unknown_tool"), None);
+        assert_eq!(
+            stage_fallback_hint("tool", false, true, Some("list_mcp_resources")).as_deref(),
+            Some("正在查询 MCP 资源")
+        );
+        assert_eq!(
+            stage_fallback_hint("tool", false, true, Some("custom_tool")).as_deref(),
+            Some("调用 custom_tool 中…")
+        );
     }
 }

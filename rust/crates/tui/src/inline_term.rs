@@ -644,9 +644,9 @@ mod tests {
             now,
         );
 
-        let dock = vec![Line::from("bot> ")];
+        let dock = vec![Line::from("you> ")];
 
-        // 1. Thinking + 2 command_execution events render in bottom dynamic viewport.
+        // 1. Thinking + command_execution + MCP + file tools render in bottom dynamic viewport.
         let mk = |seq, kind: &str, payload| ChatEventRecord {
             seq,
             chat_id: "default".into(),
@@ -657,31 +657,36 @@ mod tests {
         };
         turn.handle_event(&mk(1, "thinking_delta", json!({"text": "**Scanning files**\nChecking src/chat"})), 80, now);
         turn.handle_event(&mk(2, "tool_event", json!({"id": "c1", "tool": "command_execution", "summary": "rg -n live src/", "state": "running"})), 80, now);
-        turn.handle_event(&mk(3, "tool_event", json!({"id": "c2", "tool": "command_execution", "summary": "git status -sb", "state": "done"})), 80, now);
+        turn.handle_event(&mk(3, "tool_event", json!({"id": "m1", "tool": "list_mcp_resources", "state": "done"})), 80, now);
+        turn.handle_event(&mk(4, "tool_event", json!({"id": "m2", "tool": "list_mcp_resource_templates", "state": "done"})), 80, now);
+        turn.handle_event(&mk(5, "tool_event", json!({"id": "r1", "tool": "read_file", "summary": "README.md", "state": "done"})), 80, now);
 
         let mut vp = turn.render_live_lines(80, 10, now);
         vp.extend(dock.clone());
         term.draw(&vp, Some((5, (vp.len() - 1) as u16))).unwrap();
         let h_during = term.viewport_height();
-        assert!(h_during >= 5, "viewport should expand to hold commands + thinking + spinner + dock");
+        assert!(h_during >= 6, "viewport should expand to hold tools + thinking + spinner + dock");
 
-        // Snapshot mid-turn virtual screen: commands & thinking ARE visible right now!
+        // Snapshot mid-turn virtual screen: all tools & thinking ARE visible right now!
         let mut vt_mid = VirtualTerminal::new(80, 20);
         vt_mid.feed(term.writer.as_slice());
         let mid_text = vt_mid.all_visible_text();
         assert!(mid_text.contains("rg -n live src/"));
-        assert!(mid_text.contains("git status -sb"));
+        assert!(mid_text.contains("list_mcp_resources"));
+        assert!(mid_text.contains("list_mcp_resource_templates"));
+        assert!(mid_text.contains("read_file"));
         assert!(mid_text.contains("Scanning files"));
+        assert!(mid_text.contains("you>"));
 
-        // 2. Assistant emits delta + turn_done -> viewport shrinks back to 1 row (`bot> `),
-        //    and NEITHER scrollback NOR screen retains any command_execution or thinking!
-        let u_delta = turn.handle_event(&mk(4, "delta", json!({"text": "所有检查完成，一切正常。\n"})), 80, now);
+        // 2. Assistant emits delta + turn_done -> viewport shrinks back to 1 row (`you> `),
+        //    and NEITHER scrollback NOR screen retains any tool_event or thinking!
+        let u_delta = turn.handle_event(&mk(6, "delta", json!({"text": "所有检查完成，一切正常。\n"})), 80, now);
         let mut vp2 = turn.render_live_lines(80, 10, now);
         vp2.extend(dock.clone());
         term.commit_and_draw(&u_delta.committed_lines, &vp2, Some((5, (vp2.len() - 1) as u16))).unwrap();
 
         let u_done = turn.handle_event(
-            &mk(5, "turn_done", json!({"status": "succeeded", "provider": "codex", "model": "gpt-6.2-sol", "duration_ms": 900})),
+            &mk(7, "turn_done", json!({"status": "succeeded", "provider": "codex", "model": "gpt-6.2-sol", "duration_ms": 900})),
             80,
             now,
         );
@@ -694,9 +699,17 @@ mod tests {
         let final_text = vt_final.all_visible_text();
         assert!(final_text.contains("assistant> 所有检查完成，一切正常。"));
         assert!(final_text.contains("[codex · gpt-6.2-sol · 0.9s]"));
-        assert!(!final_text.contains("rg -n live src/"), "command leaked into final screen:\n{final_text}");
-        assert!(!final_text.contains("git status -sb"), "command leaked into final screen:\n{final_text}");
-        assert!(!final_text.contains("Scanning files"), "thinking leaked into final screen:\n{final_text}");
+        assert!(final_text.contains("you>"));
+        for leaked in [
+            "rg -n live src/",
+            "list_mcp_resources",
+            "list_mcp_resource_templates",
+            "read_file",
+            "README.md",
+            "Scanning files",
+        ] {
+            assert!(!final_text.contains(leaked), "{leaked} leaked into final screen:\n{final_text}");
+        }
     }
 
     #[test]
@@ -712,7 +725,7 @@ mod tests {
             true,
             now,
         );
-        let dock = vec![Line::from("bot> ")];
+        let dock = vec![Line::from("you> ")];
         let mk = |seq, kind: &str, payload| ChatEventRecord {
             seq,
             chat_id: "default".into(),
@@ -799,7 +812,7 @@ mod tests {
 
         let mut term = InlineTerminal::new(Vec::<u8>::new(), 80, 12, false);
         let committed = vec![Line::from("assistant> ok")];
-        let dock = vec![Line::from("bot> ")];
+        let dock = vec![Line::from("you> ")];
         term.commit_and_draw(&committed, &dock, Some((5, 0))).unwrap();
 
         let bytes = term.into_inner();
@@ -827,7 +840,7 @@ mod tests {
         let vp_200 = vec![
             Line::from("⠧ 正在连接 codex… 7.7s"),
             Line::from("─".repeat(199)),
-            Line::from("bot> "),
+            Line::from("you> "),
         ];
         term.draw(&vp_200, Some((5, 2))).unwrap();
         vt.feed(&std::mem::take(term.writer_mut()));
@@ -837,7 +850,7 @@ mod tests {
 
         // Commit assistant reply + shrink viewport atomically at new width 161.
         let committed = vec![Line::from("assistant> 当前分支是 模型选择。")];
-        let vp_161 = vec![Line::from("─".repeat(160)), Line::from("bot> ")];
+        let vp_161 = vec![Line::from("─".repeat(160)), Line::from("you> ")];
         term.resize_and_commit_and_draw(161, 20, &committed, &vp_161, Some((5, 1)))
             .unwrap();
         vt.feed(&std::mem::take(term.writer_mut()));
@@ -866,7 +879,7 @@ mod tests {
             Line::from("  /thinking  toggle thinking"),
             Line::from("  /copy      copy reply"),
             Line::from("─".repeat(59)),
-            Line::from("bot> line1"),
+            Line::from("you> line1"),
             Line::from("     line2"),
             Line::from("     line3"),
         ];
@@ -878,7 +891,7 @@ mod tests {
         // Popup closes -> collapses cleanly to 1 divider + 3 input rows = 4 rows, cursor at row 2 col 7.
         let vp_closed = vec![
             Line::from("─".repeat(59)),
-            Line::from("bot> line1"),
+            Line::from("you> line1"),
             Line::from("     line2"),
             Line::from("     line3"),
         ];
@@ -890,7 +903,7 @@ mod tests {
         let text = vt.all_visible_text();
         assert!(!text.contains("/model"), "popup ghost row leaked:\n{text}");
         assert!(!text.contains("/copy"), "popup ghost row leaked:\n{text}");
-        assert!(text.contains("bot> line1"));
+        assert!(text.contains("you> line1"));
         assert!(text.contains("line2"));
         assert!(text.contains("line3"));
     }

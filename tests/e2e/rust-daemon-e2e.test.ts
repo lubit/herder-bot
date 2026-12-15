@@ -184,7 +184,7 @@ rustStackTest("runs the Rust TUI in a PTY against herdr-botd, including model, b
     const terminal = child.terminal;
     if (!terminal) throw new Error("Bun failed to attach a PTY");
     await waitForFrame(0, "the Rust TUI's WebSocket connection", (plain) =>
-      plain.includes("bot>") && / · ws(?: |\r|\n)/u.test(plain),
+      plain.includes("you>") && / · ws(?: |\r|\n)/u.test(plain),
     );
 
     const send = (command: string) => {
