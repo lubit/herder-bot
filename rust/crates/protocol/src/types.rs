@@ -9,7 +9,7 @@ pub struct EndpointFile {
     pub generation: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {
     #[serde(default)]
     pub ok: bool,
@@ -115,7 +115,7 @@ pub struct ModelSelectionPatch {
     pub effort: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectModelRequest {
     pub patch: ModelSelectionPatch,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -124,7 +124,7 @@ pub struct SelectModelRequest {
     pub bot_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectModelResponse {
     #[serde(default)]
     pub ok: bool,
@@ -136,7 +136,7 @@ pub struct SelectModelResponse {
     pub effective_effort: Option<EffectiveEffort>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendChatRequest {
     pub chat_id: String,
     pub client_msg_id: String,
@@ -152,7 +152,64 @@ pub struct SendChatRequest {
     pub effort: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextRefKind {
+    Space,
+    Agent,
+    Repo,
+    Terminal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextRef {
+    pub kind: ContextRefKind,
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+/// Message fields shared by HTTP and WebSocket chat submission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub client_msg_id: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_space_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_refs: Vec<ContextRef>,
+    #[serde(flatten)]
+    pub model_selection: ModelSelectionPatch,
+}
+
+/// Full daemon input. The TUI's smaller SendChatRequest serializes to this wire shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendChatInput {
+    #[serde(default = "default_chat_id")]
+    pub chat_id: String,
+    #[serde(default = "default_channel")]
+    pub channel: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_thread_id: Option<String>,
+    #[serde(flatten)]
+    pub message: ChatMessage,
+}
+
+fn default_chat_id() -> String {
+    "default".to_string()
+}
+
+fn default_channel() -> String {
+    "herdr_local".to_string()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendChatResponse {
     #[serde(default)]
     pub ok: bool,
@@ -166,14 +223,14 @@ pub struct SendChatResponse {
     pub duplicate: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelChatRequest {
     pub chat_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelChatResponse {
     #[serde(default)]
     pub ok: bool,
@@ -181,6 +238,41 @@ pub struct CancelChatResponse {
     pub cancelled: bool,
     #[serde(default)]
     pub turn_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrectionRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    pub quoted_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_slug: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_range: Option<SourceRange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrectionRecord {
+    pub correction_id: String,
+    pub chat_id: String,
+    pub turn_id: Option<String>,
+    pub message_id: Option<String>,
+    pub quoted_text: String,
+    pub note: Option<String>,
+    pub repo_slug: Option<String>,
+    pub created_at: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -197,7 +289,7 @@ pub struct ChatEventRecord {
     pub created_at: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EventsPage {
     #[serde(default)]
     pub ok: bool,
@@ -333,7 +425,8 @@ pub struct ChatTurnRecord {
     pub turn_id: String,
     #[serde(default)]
     pub chat_id: String,
-    #[serde(default)]
+    // Stored for idempotency, but omitted from the /v1/chat/turns wire format.
+    #[serde(default, skip_serializing)]
     pub client_msg_id: Option<String>,
     #[serde(default = "default_turn_kind")]
     pub turn_kind: String,
@@ -353,7 +446,7 @@ fn default_turn_kind() -> String {
     "user".to_string()
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatTurnsResponse {
     #[serde(default)]
     pub ok: bool,
@@ -371,7 +464,7 @@ fn default_bot_id() -> String {
     "main".to_string()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatEnsureRequest {
     pub chat_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -380,7 +473,7 @@ pub struct ChatEnsureRequest {
     pub scope_repo: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatEnsureResponse {
     #[serde(default)]
     pub ok: bool,
@@ -392,7 +485,7 @@ pub struct ChatEnsureResponse {
     pub last_seq: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecallPitfall {
     #[serde(default)]
     pub episode_id: String,
@@ -406,7 +499,7 @@ pub struct RecallPitfall {
     pub summary_md: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecallEpisode {
     #[serde(default)]
     pub episode_id: String,
@@ -418,7 +511,7 @@ pub struct RecallEpisode {
     pub summary_md: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryRecallResponse {
     #[serde(default)]
     pub ok: bool,
@@ -457,7 +550,7 @@ pub struct WorkerDispatchResponse {
     pub worktree_path: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OrcaBoardItem {
     #[serde(default)]
     pub item_id: String,
@@ -477,7 +570,7 @@ pub struct OrcaBoardItem {
     pub chat_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OrcaBoardLanes {
     #[serde(default)]
     pub needs_you: Vec<OrcaBoardItem>,
@@ -491,7 +584,7 @@ pub struct OrcaBoardLanes {
     pub remaining_closed: usize,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardWorker {
     #[serde(default)]
     pub work_id: String,
@@ -513,7 +606,7 @@ pub struct BoardWorker {
     pub human_kept: u8,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotHomeChat {
     #[serde(default)]
     pub chat_id: String,
@@ -523,7 +616,7 @@ pub struct BotHomeChat {
     pub workers: Vec<BoardWorker>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardBotEntry {
     #[serde(default)]
     pub id: String,
@@ -539,7 +632,7 @@ pub struct BoardBotEntry {
     pub home_chat: BotHomeChat,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardSkillEntry {
     #[serde(default)]
     pub skill_slug: String,
@@ -559,7 +652,7 @@ fn default_skill_level() -> u64 {
     1
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpisodesSummary {
     #[serde(default)]
     pub total: usize,
@@ -571,7 +664,7 @@ pub struct EpisodesSummary {
     pub unverified: usize,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BlockerCount {
     #[serde(default)]
     pub tag: String,
@@ -579,7 +672,17 @@ pub struct BlockerCount {
     pub count: usize,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryEvolutionStats {
+    pub category: String,
+    pub total_runs: usize,
+    pub independent_completion_rate: f64,
+    pub avg_human_interventions: f64,
+    pub first_pass_acceptance_rate: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EvolutionStatsReport {
     #[serde(default, rename = "totalRuns")]
     pub total_runs: usize,
@@ -591,9 +694,11 @@ pub struct EvolutionStatsReport {
     pub first_pass_acceptance_rate: f64,
     #[serde(default, rename = "topBlockers")]
     pub top_blockers: Vec<BlockerCount>,
+    #[serde(default, rename = "byCategory")]
+    pub by_category: Vec<CategoryEvolutionStats>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StatsResponse {
     #[serde(default)]
     pub ok: bool,
@@ -601,7 +706,47 @@ pub struct StatsResponse {
     pub stats: EvolutionStatsReport,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummaryPendingItem {
+    pub item_id: String,
+    pub kind: String,
+    pub status: String,
+    pub title: String,
+    pub payload: Value,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SummaryEpisodeDigest {
+    pub episode_id: String,
+    pub repo_slug: Option<String>,
+    pub title: String,
+    pub verified_level: String,
+    pub summary_md: String,
+    pub pitfalls_md: Option<String>,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SummaryChatDigest {
+    pub chat_id: String,
+    pub channel: String,
+    pub scope_repo: Option<String>,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SummaryResponse {
+    pub ok: bool,
+    pub episodes_count: usize,
+    pub active_skills_count: usize,
+    pub pending_items: Vec<SummaryPendingItem>,
+    pub recent_episodes: Vec<SummaryEpisodeDigest>,
+    pub recent_chats: Vec<SummaryChatDigest>,
+    pub stats: EvolutionStatsReport,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OrcaBoardResponse {
     #[serde(default)]
     pub ok: bool,
@@ -619,7 +764,7 @@ pub struct OrcaBoardResponse {
     pub stats: EvolutionStatsReport,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrcaItemActionRequest {
     pub item_id: String,
     pub action: String,
@@ -627,7 +772,26 @@ pub struct OrcaItemActionRequest {
     pub choice: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+/// Full daemon input, including optimistic concurrency and an optional note.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OrcaItemActionInput {
+    #[serde(flatten)]
+    pub request: OrcaItemActionRequest,
+    pub expected_version: Option<u64>,
+    pub note: Option<String>,
+}
+
+impl From<OrcaItemActionRequest> for OrcaItemActionInput {
+    fn from(request: OrcaItemActionRequest) -> Self {
+        Self {
+            request,
+            expected_version: None,
+            note: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrcaItemActionResponse {
     #[serde(default)]
     pub ok: bool,
@@ -637,7 +801,7 @@ pub struct OrcaItemActionResponse {
     pub status: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunProgress {
     #[serde(default)]
     pub total: usize,
@@ -651,7 +815,7 @@ pub struct RunProgress {
     pub queued: usize,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRecord {
     #[serde(default)]
     pub run_id: String,
@@ -667,7 +831,7 @@ pub struct RunRecord {
     pub summary_attempts: usize,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchRecord {
     #[serde(default)]
     pub dispatch_id: String,
@@ -687,7 +851,7 @@ pub struct DispatchRecord {
     pub result_json: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionView {
     #[serde(default)]
     pub question_id: String,
@@ -707,7 +871,7 @@ pub struct QuestionView {
     pub delivered_at: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunSnapshotView {
     #[serde(default)]
     pub run: RunRecord,
@@ -719,7 +883,7 @@ pub struct RunSnapshotView {
     pub progress: RunProgress,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListRunsResponse {
     #[serde(default)]
     pub ok: bool,
@@ -793,27 +957,60 @@ pub struct RunCancelResponse {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalAction {
+    Adopt,
+    Edit,
+    Ignore,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsClientFrame {
     Auth {
         token: String,
-        chat_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chat_id: Option<String>,
+        #[serde(default)]
         after_seq: u64,
     },
     Subscribe {
-        chat_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chat_id: Option<String>,
+        #[serde(default)]
         after_seq: u64,
     },
     Ping,
+    ChatSend {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chat_id: Option<String>,
+        #[serde(flatten)]
+        message: ChatMessage,
+    },
     ChatCancel {
-        chat_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chat_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         turn_id: Option<String>,
     },
+    WorkerKeep {
+        terminal_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        work_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    ProposalAction {
+        proposal_id: String,
+        action: ProposalAction,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        edited_content: Option<String>,
+    },
+    Correction(CorrectionRequest),
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsServerFrame {
     AuthOk {
@@ -863,6 +1060,9 @@ pub enum WsServerFrame {
         turn_id: Option<String>,
         #[serde(default)]
         cancelled: bool,
+    },
+    CorrectionOk {
+        correction: CorrectionRecord,
     },
     Error {
         #[serde(default)]
@@ -943,7 +1143,12 @@ mod tests {
 
     #[test]
     fn classifies_ephemeral_command_tools() {
-        for tool in ["command_execution", "Bash", "run_command", "run_shell_command"] {
+        for tool in [
+            "command_execution",
+            "Bash",
+            "run_command",
+            "run_shell_command",
+        ] {
             let ev: ToolEventPayload = serde_json::from_value(json!({
                 "tool": tool,
                 "state": "running"
@@ -971,7 +1176,7 @@ mod tests {
     fn roundtrips_ws_frames_and_ignores_unknown() {
         let auth = serde_json::to_value(WsClientFrame::Auth {
             token: "tok".into(),
-            chat_id: "default".into(),
+            chat_id: Some("default".into()),
             after_seq: 42,
         })
         .unwrap();
@@ -980,7 +1185,7 @@ mod tests {
             json!({"type": "auth", "token": "tok", "chat_id": "default", "after_seq": 42})
         );
 
-        let ev: WsServerFrame = serde_json::from_value(json!({
+        let event = json!({
             "type": "event",
             "seq": 99,
             "chat_id": "default",
@@ -988,8 +1193,9 @@ mod tests {
             "kind": "thinking_delta",
             "payload": {"text": "checking", "source": "summary"},
             "created_at": 1700000000
-        }))
-        .unwrap();
+        });
+        let ev: WsServerFrame = serde_json::from_value(event.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&ev).unwrap(), event);
         let rec = ev.into_event().expect("event record");
         assert_eq!(rec.seq, 99);
         assert_eq!(rec.kind, "thinking_delta");
@@ -997,6 +1203,71 @@ mod tests {
         let unknown: WsServerFrame =
             serde_json::from_value(json!({"type": "future_frame", "x": 1})).unwrap();
         assert_eq!(unknown, WsServerFrame::Unknown);
+    }
+
+    #[test]
+    fn accepts_ts_client_frames_with_optional_chat_scope() {
+        for frame in [
+            json!({"type": "auth", "token": "tok", "after_seq": 0}),
+            json!({"type": "subscribe", "after_seq": 0}),
+            json!({"type": "chat_cancel", "turn_id": "turn_1"}),
+            json!({
+                "type": "chat_send", "client_msg_id": "m1", "text": "测试",
+                "provider": "codex", "scope_space_id": "space_1", "scope_repo": "herdr-bot",
+                "context_refs": [{"kind": "repo", "id": "herdr-bot"}]
+            }),
+            json!({"type": "worker_keep", "terminal_id": "t1", "reason": "review"}),
+            json!({"type": "proposal_action", "proposal_id": "p1", "action": "adopt"}),
+            json!({"type": "correction", "quoted_text": "before", "note": "after"}),
+        ] {
+            let decoded: WsClientFrame = serde_json::from_value(frame.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), frame);
+        }
+
+        let auth: WsClientFrame =
+            serde_json::from_value(json!({"type": "auth", "token": "tok"})).unwrap();
+        assert!(matches!(
+            auth,
+            WsClientFrame::Auth {
+                chat_id: None,
+                after_seq: 0,
+                ..
+            }
+        ));
+        let subscribe: WsClientFrame =
+            serde_json::from_value(json!({"type": "subscribe"})).unwrap();
+        assert_eq!(
+            subscribe,
+            WsClientFrame::Subscribe {
+                chat_id: None,
+                after_seq: 0
+            }
+        );
+    }
+
+    #[test]
+    fn http_chat_input_accepts_tui_payload_and_ts_defaults() {
+        let request = SendChatRequest {
+            chat_id: "chat_1".into(),
+            client_msg_id: "m1".into(),
+            text: "hello".into(),
+            channel: "herdr_local".into(),
+            scope_repo: Some("herdr-bot".into()),
+            model: Some("model_1".into()),
+            provider: None,
+            effort: None,
+        };
+        let input: SendChatInput =
+            serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
+        assert_eq!(input.chat_id, request.chat_id);
+        assert_eq!(input.message.scope_repo, request.scope_repo);
+        assert_eq!(input.message.model_selection.model, request.model);
+
+        let input: SendChatInput =
+            serde_json::from_value(json!({"client_msg_id": "m2", "text": "hello"})).unwrap();
+        assert_eq!(input.chat_id, "default");
+        assert_eq!(input.channel, "herdr_local");
+        assert!(input.message.context_refs.is_empty());
     }
 
     #[test]

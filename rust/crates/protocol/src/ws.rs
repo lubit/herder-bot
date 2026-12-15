@@ -234,7 +234,7 @@ async fn run_single_connection(
     let (chat_id, after_seq) = dedup.snapshot();
     let auth_frame = WsClientFrame::Auth {
         token: endpoint.token.clone(),
-        chat_id,
+        chat_id: Some(chat_id),
         after_seq,
     };
     let Ok(auth_json) = serde_json::to_string(&auth_frame) else {
@@ -334,14 +334,14 @@ async fn run_single_connection(
                     }
                     Some(WsCommand::Subscribe { chat_id, after_seq }) => {
                         dedup.switch_chat(chat_id.clone(), after_seq);
-                        if let Ok(payload) = serde_json::to_string(&WsClientFrame::Subscribe { chat_id, after_seq })
+                        if let Ok(payload) = serde_json::to_string(&WsClientFrame::Subscribe { chat_id: Some(chat_id), after_seq })
                             && sink.send(Message::Text(payload.into())).await.is_err()
                         {
                             return ConnectionExit::Disconnected { was_connected: true };
                         }
                     }
                     Some(WsCommand::Cancel { chat_id, turn_id }) => {
-                        if let Ok(payload) = serde_json::to_string(&WsClientFrame::ChatCancel { chat_id, turn_id })
+                        if let Ok(payload) = serde_json::to_string(&WsClientFrame::ChatCancel { chat_id: Some(chat_id), turn_id })
                             && sink.send(Message::Text(payload.into())).await.is_err()
                         {
                             return ConnectionExit::Disconnected { was_connected: true };

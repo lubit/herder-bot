@@ -79,27 +79,83 @@ async function runDaemonForeground(): Promise<void> {
   process.exit(0);
 }
 
-async function startDaemonBackground(): Promise<void> {
-  const config = loadConfig(process.env);
-  const existing = readEndpoint(config.stateDir);
+interface RustDaemonLaunch {
+  readonly binary: string;
+  readonly args: string[];
+}
+
+function rustExecutables(override: string | undefined, name: string): string[] {
+  return [override, resolve(import.meta.dir, "../rust/target/release", name),
+    resolve(import.meta.dir, "../rust/target/debug", name)].flatMap((candidate) => {
+    if (!candidate?.trim()) return [];
+    const binary = resolve(candidate);
+    try {
+      accessSync(binary, constants.X_OK);
+      return statSync(binary).isFile() ? [binary] : [];
+    } catch { return []; }
+  });
+}
+
+function selectRustDaemon(args: readonly string[]): RustDaemonLaunch | undefined {
+  if (!args.includes("--rust") && process.env.HERDR_BOT_RUST_DAEMON !== "1") return undefined;
+  const [binary] = rustExecutables(process.env.HERDR_BOT_DAEMON_BIN, "herdr-botd");
+  if (!binary) throw new Error("Rust daemon binary herdr-botd not found. Run bun run build:daemon or set HERDR_BOT_DAEMON_BIN.");
+  return { binary, args: args.filter((arg) => arg !== "--rust") };
+}
+
+async function runRustDaemonForeground({ binary, args }: RustDaemonLaunch): Promise<void> {
+  const child = spawn(binary, args, { stdio: "inherit", env: process.env });
+  const interrupt = () => { child.kill("SIGINT"); };
+  const terminate = () => { child.kill("SIGTERM"); };
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", terminate);
+  try {
+    process.exitCode = await new Promise<number>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", (code, signal) => resolve(code ?? (signal ? 128 + osConstants.signals[signal] : 1)));
+    });
+  } finally {
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", terminate);
+  }
+}
+
+async function startDaemonBackground(rust?: RustDaemonLaunch): Promise<void> {
+  const stateDir = rust
+    ? resolve(parseFlags(rust.args).flags.get("state-dir")?.[0] ??
+      (process.env.HERDR_BOT_STATE_DIR || join(homedir(), ".local", "state", "herdr-bot")))
+    : loadConfig(process.env).stateDir;
+  const existing = readEndpoint(stateDir);
   if (existing && isProcessAlive(existing.pid) && (await probeHealth(existing))?.ok === true) {
     writeOut({ ok: true, already_running: true, pid: existing.pid, port: existing.port });
     return;
   }
-  const child = spawn(process.execPath, ["run", fileURLToPath(import.meta.url), "daemon", "run"], {
-    env: process.env, detached: true, stdio: "ignore",
-  });
+  const child = spawn(rust?.binary ?? process.execPath,
+    rust?.args ?? ["run", fileURLToPath(import.meta.url), "daemon", "run"],
+    { env: process.env, detached: true, stdio: "ignore" });
+  let startupError: Error | undefined;
+  if (rust) child.once("error", (error) => { startupError = error; });
   child.unref();
 
   const deadline = Date.now() + 8_000;
   while (Date.now() < deadline) {
-    const ep = readEndpoint(config.stateDir);
-    if (ep && isProcessAlive(ep.pid) && (await probeHealth(ep))?.ok === true) {
-      writeOut({ ok: true, pid: ep.pid, port: ep.port, endpoint_path: join(config.stateDir, "endpoint.json") });
-      return;
+    if (startupError) throw startupError;
+    if (rust && (child.exitCode !== null || child.signalCode !== null)) {
+      throw new Error(
+        "herdr-botd exited during startup (" + (child.exitCode ?? child.signalCode) + "). Use hc-bot daemon run --rust for details.",
+      );
+    }
+    const ep = readEndpoint(stateDir);
+    if (ep && (!rust || ep.pid === child.pid) && isProcessAlive(ep.pid)) {
+      const health = await probeHealth(ep);
+      if (health?.ok === true && (!rust || (health.pid === ep.pid && health.generation === ep.generation))) {
+        writeOut({ ok: true, pid: ep.pid, port: ep.port, endpoint_path: join(stateDir, "endpoint.json") });
+        return;
+      }
     }
     await Bun.sleep(50);
   }
+  if (rust) child.kill("SIGTERM");
   writeErr("Timed out waiting for herdr-botd to become healthy");
   process.exit(1);
 }
@@ -599,15 +655,7 @@ async function runTuiCommand(args: readonly string[]): Promise<void> {
     ...(configDir === undefined ? {} : { HERDR_BOT_CONFIG_DIR: configDir }),
   };
   if (process.stdin.isTTY && process.stdout.isTTY && env.HERDR_BOT_LEGACY_TUI !== "1") {
-    const candidates = [env.HERDR_BOT_TUI_BIN, resolve(import.meta.dir, "../rust/target/release/hc-bot-tui"),
-      resolve(import.meta.dir, "../rust/target/debug/hc-bot-tui")].flatMap((candidate) => {
-      if (!candidate?.trim()) return [];
-      const binary = resolve(candidate);
-      try {
-        accessSync(binary, constants.X_OK);
-        return statSync(binary).isFile() ? [binary] : [];
-      } catch { return []; }
-    });
+    const candidates = rustExecutables(env.HERDR_BOT_TUI_BIN, "hc-bot-tui");
     const endpoint = candidates.length ? readEndpoint(resolve(env.HERDR_BOT_STATE_DIR ?? join(homedir(), ".local", "state", "herdr-bot"))) : null;
     const health = endpoint && isProcessAlive(endpoint.pid) ? await probeHealth(endpoint) : null;
     if (endpoint && health?.ok === true && health.pid === endpoint.pid && health.generation === endpoint.generation) {
@@ -639,11 +687,14 @@ async function runTuiCommand(args: readonly string[]): Promise<void> {
 async function main(): Promise<void> {
   const [command, ...rest] = process.argv.slice(2);
   if (command === "daemon") {
-    if (rest[0] === "run") return runDaemonForeground();
-    if (rest[0] === "start") return startDaemonBackground();
+    if (rest[0] === "run") {
+      const rust = selectRustDaemon(rest.slice(1));
+      return rust ? runRustDaemonForeground(rust) : runDaemonForeground();
+    }
+    if (rest[0] === "start") return startDaemonBackground(selectRustDaemon(rest.slice(1)));
     if (rest[0] === "stop") return stopDaemon();
     if (rest[0] === "status") return daemonStatus();
-    writeErr("Usage: hc-bot daemon <run|start|stop|status>");
+    writeErr("Usage: hc-bot daemon <run|start|stop|status> (run/start accept --rust)");
     process.exit(1);
   }
   if (command === "chat") return runChatCommand(rest);

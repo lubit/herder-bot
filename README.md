@@ -54,6 +54,12 @@ hc-bot daemon status
 
 状态中的 `running: true` 表示 daemon 已通过健康检查。首次启动会初始化默认 Bot `main` 的配置和记忆文件。需要停止服务时执行 `hc-bot daemon stop`。
 
+Rust daemon（Phase 2）可通过 `bun run build:daemon` 构建。执行 `hc-bot daemon start --rust` 或 `HERDR_BOT_RUST_DAEMON=1 hc-bot daemon start` 启用，前台运行时使用 `daemon run --rust`。启动器依次查找 `HERDR_BOT_DAEMON_BIN`、release 和 debug 的 `herdr-botd`，找不到可执行文件时会报错。`bun run build:rust` 同时构建 daemon 和 TUI。
+
+默认使用 TypeScript daemon。在同一状态目录切换实现前，先用 `hc-bot daemon stop` 停止当前实例。Rust 和 TypeScript 共用 `botd.sqlite`、会话历史和事件游标，`daemon status`、`daemon stop` 对两者通用。
+
+Rust daemon 提供聊天、模型选择、看板、记忆召回、统计和 Run 查询。网关 Provider 计划在 Phase 2b 迁移。Chat Thread 管理、项目同步、Worker 调度和保留、提案操作、Run 答复和取消、Hook 采集仍由 TypeScript daemon 提供。Rust daemon 对这些尚未迁移的 HTTP 操作返回 `503`。
+
 ### 3. 在 TUI 收到第一条回复
 
 ```bash
