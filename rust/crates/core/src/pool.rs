@@ -236,9 +236,16 @@ fn spawn_isolated_command(
         cmd.envs(env);
     }
 
+    // A login shell must not inherit the daemon's controlling terminal.
     #[cfg(unix)]
-    {
-        cmd.process_group(0);
+    // SAFETY: The child hook only calls the async-signal-safe setsid and reads errno on failure.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
 
     cmd.spawn()
@@ -254,7 +261,7 @@ pub async fn kill_process_tree(child: &mut Child) {
 
     #[cfg(unix)]
     if let Some(pg) = pgid {
-        // SAFETY: Negative pgid targets the isolated process group created by `.process_group(0)`.
+        // SAFETY: setsid creates an isolated process group whose ID is the child's PID.
         let rc = unsafe { libc::kill(-pg, libc::SIGTERM) };
         if rc != 0 {
             let _ = child.start_kill();
@@ -2143,39 +2150,50 @@ for raw in sys.stdin:
         let _ = fs::remove_dir_all(bin.parent().unwrap());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn kill_process_tree_kills_child_and_grandchild() {
-        let dir = std::env::temp_dir().join(format!("herdr-pgkill-{}", Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
+    async fn cli_process_starts_new_session_and_kills_entire_group() {
+        // Reap the grandchild before exiting so the check also works when PID 1 does not reap orphans.
+        let script = r#"
+trap 'wait "$grandchild"; exit' TERM
+/bin/sleep 30 >/dev/null 2>&1 &
+grandchild=$!
+printf '%s\n' "$grandchild"
+wait "$grandchild"
+"#;
         let mut child = spawn_isolated_command(
             "/bin/sh",
-            &[
-                "-c".to_string(),
-                "/bin/sleep 30 >/dev/null 2>&1 & echo $!; wait".to_string(),
-            ],
-            &dir,
+            &["-c".to_string(), script.to_string()],
+            &std::env::temp_dir(),
             "main",
             &BTreeMap::new(),
         )
         .unwrap();
+        let pid = libc::pid_t::try_from(child.id().expect("child pid")).unwrap();
+        // SAFETY: These syscalls read the child's session and process group IDs.
+        let (sid, pgid) = unsafe { (libc::getsid(pid), libc::getpgid(pid)) };
 
         let stdout = child.stdout.take().expect("stdout piped");
         let mut lines = BufReader::new(stdout).lines();
-        let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
-            .await
+        let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await;
+        kill_process_tree(&mut child).await;
+
+        let line = line
             .expect("timed out waiting for grandchild pid")
             .expect("read stdout")
             .expect("grandchild pid line");
-        let gpid: i32 = line.trim().parse().expect("valid numeric grandchild pid");
+        let gpid: libc::pid_t = line.trim().parse().expect("valid numeric grandchild pid");
         assert!(gpid > 0);
-
-        kill_process_tree(&mut child).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
+        assert_eq!(sid, pid, "child must lead its own session");
+        assert_eq!(pgid, pid, "child must lead its own process group");
+        assert!(child.id().is_none(), "session leader must be reaped");
         // SAFETY: signal 0 checks if the grandchild PID is still alive.
         let rc = unsafe { libc::kill(gpid, 0) };
-        assert_ne!(rc, 0, "grandchild process {gpid} must be terminated");
-
-        let _ = fs::remove_dir_all(&dir);
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        assert_eq!(
+            (rc, errno),
+            (-1, Some(libc::ESRCH)),
+            "grandchild process {gpid} must be gone"
+        );
     }
 }

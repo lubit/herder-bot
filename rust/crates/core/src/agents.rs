@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -481,6 +483,18 @@ fn default_probe_shell(
     cmd.env("HOME", home_dir);
     if let Some(zd) = zdotdir {
         cmd.env("ZDOTDIR", zd);
+    }
+
+    // Detach the interactive probe from the daemon's controlling terminal.
+    #[cfg(unix)]
+    // SAFETY: The child hook only calls the async-signal-safe setsid and reads errno on failure.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
 
     let mut child = cmd.spawn().ok()?;
