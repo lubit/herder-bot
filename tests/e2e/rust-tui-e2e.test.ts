@@ -52,6 +52,7 @@ rustTest("renders turns, clears live tool calls, and handles completion, multili
   const secondReply = "The reused session replied once.";
   const footer = "[codex · e2e-model · ";
   const clearToEnd = "\x1b[0J";
+  const userForeground = "\x1b[0;33m";
   const gates = {
     ready: Promise.withResolvers<void>(),
     commandDone: Promise.withResolvers<void>(),
@@ -106,6 +107,11 @@ rustTest("renders turns, clears live tool calls, and handles completion, multili
   let db: ReturnType<typeof openDatabase> | undefined;
   let brain: BrainEngine | undefined;
   let server: ChatServer | undefined;
+
+  function scrollbackRows(transcript: string): string[] {
+    // Scrollback writes clear each row before its text. Live redraws clear only after the text.
+    return transcript.match(/\r\x1b\[0K[^\r\n]*\r+\n/gu) ?? [];
+  }
 
   async function waitForFrame(offset: number, description: string, matches: (plain: string) => boolean): Promise<string> {
     const deadline = Date.now() + 4_000;
@@ -203,6 +209,7 @@ rustTest("renders turns, clears live tool calls, and handles completion, multili
       plain.includes("assistant>") && plain.includes(heading),
     );
     expect(replyFrame.slice(0, replyFrame.indexOf("assistant>"))).toContain(clearToEnd);
+    expect(replyFrame).toContain("\x1b[0;1;36massistant>");
     const plainReply = stripVTControlCharacters(replyFrame);
     expect(plainReply).toContain("┌");
     expect(plainReply).toContain("└");
@@ -219,10 +226,9 @@ rustTest("renders turns, clears live tool calls, and handles completion, multili
     const firstDoneFrame = await waitForFrame(firstDoneOffset, "the first turn footer", (plain) => plain.includes(footer));
     expect(stripVTControlCharacters(firstDoneFrame)).toContain("╰─");
     const replyFrameOffset = output.indexOf(replyFrame, firstReplyOffset);
-    // Scrollback writes clear each row before its text. Live redraws clear only after the text.
-    const committedBeforeReply = stripVTControlCharacters(
-      output.slice(firstOffset, replyFrameOffset).match(/\r\x1b\[0K[^\r\n]*\r+\n/gu)?.join("") ?? "",
-    );
+    const rawBeforeReply = scrollbackRows(output.slice(firstOffset, replyFrameOffset)).join("");
+    expect(rawBeforeReply).toContain(userForeground + firstInput);
+    const committedBeforeReply = stripVTControlCharacters(rawBeforeReply);
     expect(committedBeforeReply).toContain("you> " + firstInput);
     const afterFirstReply = stripVTControlCharacters(output.slice(replyFrameOffset));
     for (const transient of [command, ...mcpTools, thinking, semanticHint, resultsHint]) {
@@ -247,11 +253,14 @@ rustTest("renders turns, clears live tool calls, and handles completion, multili
 
     const secondOffset = output.length;
     terminal.write("\x1b[200~" + secondInput + "\x1b[201~");
-    await waitForFrame(secondOffset, "the pasted multiline input with CJK wrapping", (plain) => {
+    const draftFrame = await waitForFrame(secondOffset, "the pasted multiline input with CJK wrapping", (plain) => {
       const lines = plain.split(/\r*\n/u).map((line) => line.trim());
       const start = lines.indexOf("you> " + firstInputRow);
       return start >= 0 && lines[start + 1] === wrappedInputRow && lines[start + 2] === pastedInputRow;
     });
+    for (const row of [firstInputRow, wrappedInputRow, pastedInputRow]) {
+      expect(draftFrame).toContain(userForeground + row);
+    }
     expect(store.listTurns(chatId)).toHaveLength(1);
     terminal.write("\r");
     await waitForFrame(secondOffset, "the second turn's single-line preview", (plain) => plain.includes("assistant> " + secondReply));
@@ -260,6 +269,19 @@ rustTest("renders turns, clears live tool calls, and handles completion, multili
     const secondDoneFrame = await waitForFrame(secondDoneOffset, "the second turn's scrollback commit", (plain) => plain.includes(footer));
     // The line can appear in multiple redraws of the preview, but the final commit must contain it once.
     expect(stripVTControlCharacters(secondDoneFrame).split(secondReply)).toHaveLength(2);
+    const committedRows = scrollbackRows(output.slice(firstDoneOffset));
+    const plainRows = committedRows.map((row) => stripVTControlCharacters(row).trim());
+    const firstFooterRow = plainRows.findIndex((row) => row.startsWith(footer));
+    const secondUserRow = plainRows.findIndex((row) => row === "you> " + firstInputRow);
+    expect(firstFooterRow).toBeGreaterThanOrEqual(0);
+    expect(secondUserRow - 3).toBeGreaterThan(firstFooterRow);
+    const separator = "┄".repeat(48);
+    expect(plainRows.slice(secondUserRow - 3, secondUserRow)).toEqual(["", separator, ""]);
+    expect(committedRows[secondUserRow - 2]).toContain("\x1b[0;2;90m" + separator);
+    expect(plainRows.slice(secondUserRow + 1, secondUserRow + 4)).toEqual([wrappedInputRow, pastedInputRow, ""]);
+    for (const [offset, row] of [firstInputRow, wrappedInputRow, pastedInputRow].entries()) {
+      expect(committedRows[secondUserRow + offset]).toContain(userForeground + row);
+    }
     expect(stripVTControlCharacters(output.slice(secondOffset))).not.toContain("正在连接");
     const events = store.listEventsAfter(chatId, 0);
     expect(events.some(({ kind, payload }) => kind === "turn_status" && payload.session_state === "reused"

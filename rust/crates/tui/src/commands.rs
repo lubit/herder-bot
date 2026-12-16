@@ -13,7 +13,7 @@ use crate::editor::{RepoCandidate, SpaceCandidate, TerminalCandidate};
 use crate::markdown::{extract_last_code_block, render_markdown};
 use crate::text::{
     Palette, display_width, osc_52_copy, single_line, strip_vt, truncate_display_width,
-    wrap_styled_line,
+    turn_separator_lines, wrap_styled_line,
 };
 use crate::thinking::ThinkingMode;
 
@@ -1550,6 +1550,9 @@ pub fn format_history_turns(
         let Some(reply_md) = turn.reply_md.as_deref() else {
             continue;
         };
+        if !out.is_empty() {
+            out.extend(turn_separator_lines(width, palette));
+        }
         if turn.turn_kind == "run_summary" {
             out.push(Line::from(Span::styled(
                 "[run 汇总]".to_string(),
@@ -1564,13 +1567,17 @@ pub fn format_history_turns(
             out.extend(render_markdown(reply_md, width, palette));
         } else {
             let user_line = Line::from(vec![
-                Span::styled("you> ".to_string(), palette.user_prompt()),
-                Span::raw(truncate_display_width(&single_line(&turn.user_text), 200)),
+                Span::styled("you> ", palette.user_prompt()),
+                Span::styled(
+                    truncate_display_width(&single_line(&turn.user_text), 200),
+                    palette.user_text(),
+                ),
             ]);
             out.extend(wrap_styled_line(&user_line, width.max(12), "     ", Style::default()));
+            out.push(Line::default());
             let preview = truncate_display_width(&single_line(reply_md), 360);
             let reply_line = Line::from(vec![
-                Span::styled("assistant> ".to_string(), palette.dim()),
+                Span::styled("assistant> ", palette.cyan()),
                 Span::styled(preview, palette.dim()),
             ]);
             out.extend(wrap_styled_line(&reply_line, width.max(12), "  ", palette.dim()));
@@ -1857,6 +1864,55 @@ pub fn plain_block(text: &str, width: usize, style: Style) -> Vec<Line<'static>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_colors_roles_and_separates_only_displayed_turns() {
+        let palette = Palette::new(true);
+        let turn = |user: &str, reply: &str| ChatTurnRecord {
+            turn_kind: "user".into(),
+            status: "succeeded".into(),
+            user_text: user.into(),
+            reply_md: Some(reply.into()),
+            ..ChatTurnRecord::default()
+        };
+        let turns = [
+            turn("第一个问题", "第一个回答"),
+            ChatTurnRecord {
+                status: "interrupted".into(),
+                ..turn("跳过", "跳过")
+            },
+            ChatTurnRecord {
+                reply_md: None,
+                ..turn("跳过", "跳过")
+            },
+            turn("第二个问题", "第二个回答"),
+        ];
+        let lines = format_history_turns(&turns, 80, palette);
+        assert_eq!(
+            lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            format!(
+                "you> 第一个问题\n\nassistant> 第一个回答\n\n{}\n\nyou> 第二个问题\n\nassistant> 第二个回答",
+                "┄".repeat(48),
+            ),
+        );
+        assert_eq!(lines[0].spans[0].style, palette.user_prompt());
+        assert_eq!(lines[0].spans[1].style, palette.user_text());
+        assert_eq!(lines[2].spans[0].style, palette.cyan());
+        assert_eq!(lines[2].spans[1].style, palette.dim());
+        assert_eq!(lines[4].spans[0].style, palette.turn_separator());
+
+        let plain = format_history_turns(&turns, 80, Palette::new(false));
+        assert!(
+            plain
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style == Style::default())
+        );
+    }
 
     #[test]
     fn parses_model_agent_and_effort_patches() {

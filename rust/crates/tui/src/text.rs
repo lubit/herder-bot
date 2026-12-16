@@ -68,6 +68,20 @@ impl Palette {
         }
     }
 
+    pub fn user_text(&self) -> Style {
+        self.yellow()
+    }
+
+    pub fn turn_separator(&self) -> Style {
+        if self.color {
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::DIM)
+        } else {
+            Style::default()
+        }
+    }
+
     pub fn assistant_label(&self) -> Style {
         if self.color {
             Style::default()
@@ -177,6 +191,17 @@ impl Palette {
     pub fn border(&self) -> Style {
         self.dim()
     }
+}
+
+pub fn turn_separator_lines(width: usize, palette: Palette) -> [Line<'static>; 3] {
+    [
+        Line::default(),
+        Line::from(Span::styled(
+            "┄".repeat(width.clamp(16, 48)),
+            palette.turn_separator(),
+        )),
+        Line::default(),
+    ]
 }
 
 pub fn osc_7501(state: &str) -> String {
@@ -461,6 +486,30 @@ pub fn truncate_styled_line(line: &Line<'static>, max_cols: usize) -> Line<'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversation_styles_respect_the_no_color_palette() {
+        let palette = Palette::new(true);
+        assert_eq!(palette.user_text(), Style::default().fg(Color::Yellow));
+        assert_eq!(
+            palette.turn_separator(),
+            Style::default().fg(Color::DarkGray).add_modifier(Modifier::DIM),
+        );
+        let [before, separator, after] = turn_separator_lines(120, palette);
+        assert_eq!(before, Line::default());
+        assert_eq!(
+            separator.spans,
+            vec![Span::styled("┄".repeat(48), palette.turn_separator())],
+        );
+        assert_eq!(after, Line::default());
+
+        let no_color = Palette::new(false);
+        assert_eq!(no_color.user_text(), Style::default());
+        let [before, separator, after] = turn_separator_lines(10, no_color);
+        assert_eq!(before, Line::default());
+        assert_eq!(separator.spans, vec![Span::raw("┄".repeat(16))]);
+        assert_eq!(after, Line::default());
+    }
 
     #[test]
     fn osc52_uses_standard_padded_base64_for_utf8_bytes() {

@@ -24,7 +24,8 @@ use crate::editor::{ActiveCompletion, CompletionSources, InputEditor};
 use crate::inline_term::InlineTerminal;
 use crate::live_region::ActiveTurnRenderer;
 use crate::text::{
-    Palette, display_width, osc_7501, single_line, truncate_display_width, wrap_styled_line,
+    Palette, display_width, osc_7501, single_line, truncate_display_width, turn_separator_lines,
+    wrap_styled_line,
 };
 use crate::thinking::ThinkingMode;
 
@@ -176,16 +177,17 @@ pub async fn run_app<W: Write>(
         usize::from(w),
         config.palette,
     );
-    startup_lines.extend(format_history_turns(
-        &history_turns,
-        usize::from(w),
-        config.palette,
-    ));
+    let history_lines = format_history_turns(&history_turns, usize::from(w), config.palette);
+    if !history_lines.is_empty() {
+        startup_lines.push(Line::default());
+        startup_lines.extend(history_lines);
+    }
 
     let mut editor = InputEditor::new();
     let mut thinking_mode = ThinkingMode::Summary;
     let mut active_turn: Option<ActiveTurn> = None;
     let mut has_established_session = false;
+    let mut has_conversation_history = !history_turns.is_empty();
     let mut last_ctrl_c: Option<Instant> = None;
     let mut running_cmd = false;
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<CmdTaskMsg>();
@@ -274,6 +276,7 @@ pub async fn run_app<W: Write>(
                             &explicit_model,
                             thinking_mode,
                             has_established_session,
+                            has_conversation_history,
                             &mut running_cmd,
                             &cmd_tx,
                             width,
@@ -283,6 +286,7 @@ pub async fn run_app<W: Write>(
                             term.write_raw(seq.as_bytes())?;
                         }
                         if action.started_turn && active_turn.is_some() && !has_turn {
+                            has_conversation_history = true;
                             term.write_raw(osc_7501("working").as_bytes())?;
                         }
                     }
@@ -406,6 +410,7 @@ pub async fn run_app<W: Write>(
                         chat_id = next_chat.clone();
                         bot_id = infer_bot_id(&chat_id);
                         has_established_session = false;
+                        has_conversation_history = false;
                         last_reply_md = None;
                         let (repos, spaces) = load_projects_candidates(
                             &config.config_dir,
@@ -559,6 +564,7 @@ async fn handle_key_event(
     explicit_model: &Option<String>,
     thinking_mode: ThinkingMode,
     has_established_session: bool,
+    has_conversation_history: bool,
     running_cmd: &mut bool,
     cmd_tx: &mpsc::UnboundedSender<CmdTaskMsg>,
     width: usize,
@@ -697,19 +703,13 @@ async fn handle_key_event(
                 return KeyAction::default();
             }
 
-            // Blank line separator + permanent `you>` echo in scrollback.
-            pending_commit.push(Line::default());
-            for (idx, line_text) in trimmed.lines().enumerate() {
-                let l = if idx == 0 {
-                    Line::from(vec![
-                        Span::styled("you> ".to_string(), config.palette.user_prompt()),
-                        Span::raw(line_text.to_string()),
-                    ])
-                } else {
-                    Line::from(format!("     {line_text}"))
-                };
-                pending_commit.extend(wrap_styled_line(&l, width.max(12), "     ", Style::default()));
-            }
+            append_user_echo(
+                pending_commit,
+                trimmed,
+                has_conversation_history,
+                width,
+                config.palette,
+            );
 
             let disp = effective_display_model(active_model, explicit_provider, explicit_model);
             let client_msg_id = format!("tui-{}", Uuid::new_v4());
@@ -790,6 +790,35 @@ async fn handle_key_event(
         _ => {}
     }
     KeyAction::default()
+}
+
+fn append_user_echo(
+    out: &mut Vec<Line<'static>>,
+    text: &str,
+    has_history: bool,
+    width: usize,
+    palette: Palette,
+) {
+    if has_history {
+        out.extend(turn_separator_lines(width, palette));
+    } else {
+        out.push(Line::default());
+    }
+
+    for (idx, line_text) in text.lines().enumerate() {
+        let prefix = if idx == 0 {
+            Span::styled("you> ", palette.user_prompt())
+        } else {
+            Span::raw("     ")
+        };
+        let line = Line::from(vec![
+            prefix,
+            Span::styled(line_text.to_owned(), palette.user_text()),
+        ]);
+        out.extend(wrap_styled_line(&line, width.max(12), "     ", Style::default()));
+    }
+
+    out.push(Line::default());
 }
 
 fn cancel_active_turn(
@@ -1062,8 +1091,8 @@ fn build_viewport(
     for (idx, row_text) in rendered_input.lines.iter().enumerate() {
         let prefix = if idx == 0 { prompt_label } else { prompt_cont };
         lines.push(Line::from(vec![
-            Span::styled(prefix.to_string(), palette.user_prompt()),
-            Span::raw(row_text.clone()),
+            Span::styled(prefix, palette.user_prompt()),
+            Span::styled(row_text.clone(), palette.user_text()),
         ]));
     }
 
@@ -1213,6 +1242,46 @@ mod tests {
 
     use super::*;
     use crate::inline_term::VirtualTerminal;
+
+    #[test]
+    fn user_echo_styles_all_rows_and_separates_subsequent_turns() {
+        let palette = Palette::new(true);
+        let message = format!("{}\n下一行", "中".repeat(8));
+        let mut lines = Vec::new();
+        append_user_echo(&mut lines, &message, false, 20, palette);
+        assert_eq!(
+            lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            format!("\nyou> {}\n     中\n     下一行\n", "中".repeat(7)),
+        );
+        for line in &lines[1..4] {
+            assert_eq!(line.spans.last().unwrap().style, palette.user_text());
+        }
+
+        lines.clear();
+        append_user_echo(&mut lines, "下一轮", true, 20, palette);
+        assert_eq!(
+            lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            format!("\n{}\n\nyou> 下一轮\n", "┄".repeat(20)),
+        );
+        assert_eq!(lines[1].spans[0].style, palette.turn_separator());
+
+        lines.clear();
+        append_user_echo(&mut lines, &message, true, 20, Palette::new(false));
+        assert!(
+            lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style == Style::default())
+        );
+    }
 
     #[test]
     fn redraw_frame_syncs_tty_shrink_before_spinner_tick_and_dedups_single_line_reply() {
@@ -1533,5 +1602,37 @@ mod tests {
         );
         assert!(done);
         assert_eq!(last_reply_md.as_deref(), Some("```rs\nfn ok() {}\n```"));
+    }
+
+    #[test]
+    fn viewport_input_area_colors_draft_yellow_and_resets_under_no_color() {
+        let now = Instant::now();
+        let sources = CompletionSources::default();
+        let model = ModelSelection::default();
+        let mut editor = InputEditor::new();
+        editor.insert_str("草稿内容");
+
+        for palette in [Palette::new(true), Palette::new(false)] {
+            let (viewport, _) = build_viewport(
+                None,
+                &editor,
+                &sources,
+                &model,
+                &WsConnectionState::Connected,
+                ThinkingMode::Summary,
+                false,
+                80,
+                24,
+                palette,
+                now,
+            );
+            assert_eq!(
+                viewport.last().unwrap().spans,
+                vec![
+                    Span::styled("you> ", palette.user_prompt()),
+                    Span::styled("草稿内容", palette.user_text()),
+                ],
+            );
+        }
     }
 }

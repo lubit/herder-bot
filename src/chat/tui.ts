@@ -564,8 +564,11 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
       "Workers " + bot.homeChat.workers.filter((worker) => worker.status === "working").length,
       "记忆 " + initial.skillsAndStats.episodes.total, "/model · /runs · /dispatch · /help"].join(" · "));
     if (terminal) {
+      let hasReplayedTurn = false;
       for (const turn of store.listTurns(chatId, 6)) {
         if (turn.status !== "succeeded" || turn.reply_md === null) continue;
+        if (hasReplayedTurn) output.write("\n");
+        hasReplayedTurn = true;
         if (turn.turn_kind !== "user") {
           output.write(formatHistoryTurnForTui(turn, styler, secrets) + "\n");
         } else {
@@ -582,6 +585,7 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
       const request = SendChatRequestSchema.parse({
         chat_id: chatId, client_msg_id: "tui-" + randomUUID(), text: line, channel: "herdr_local", scope_repo: repoSlug, ...override,
       });
+      if (terminal && turnsExecuted > 1) output.write("\n");
       const renderer = createTurnRenderer(output, terminal, styler, spinner, models.current(), showThinking);
       const turn: ActiveTurn = { request, renderer, completion: Promise.withResolvers(), notices: [], cancelling: false, done: false };
       activeTurn = turn;
