@@ -750,6 +750,28 @@ describe("Stage 1 WS Stream & Brain Integration", () => {
     } finally { recallGate.resolve([]); }
   });
 
+  for (const { id, timeoutMs } of [{ id: "deterministic", timeoutMs: 0 }, { id: "claude", timeoutMs: 50 }]) {
+    it("streams a slow " + id + " turn with timeout_ms=" + timeoutMs, async () => {
+      const modelProvider: ModelProvider = { id, async *stream() {
+        await Bun.sleep(150);
+        yield { kind: "delta", text: "slow reply" };
+      } };
+      const { server } = createHarness({ timeoutMs, modelProvider });
+      const { port, token } = await server.start();
+      const client = await connectWs("ws://127.0.0.1:" + port + "/v1/ws");
+      try {
+        const chat_id = "slow-turn";
+        client.sendJson({ type: "auth", token, chat_id });
+        await client.waitFor((frame) => frame.type === "auth_ok");
+        client.sendJson({ type: "chat_send", chat_id, client_msg_id: "slow", text: "wait for the reply" });
+        const { turn_id } = await client.waitFor((frame) => frame.type === "ack");
+        const { payload } = await client.waitFor((frame) => frame.kind === "turn_done" && frame.turn_id === turn_id);
+        expect(payload).toMatchObject({ status: "succeeded", provider: id, reply_md: "slow reply" });
+        expect((payload as { duration_ms: number }).duration_ms).toBeGreaterThan(120);
+      } finally { client.close(); }
+    });
+  }
+
   it("recalls FTS results with a long input while passing the whole message to the model", async () => {
     const db = openDatabase(":memory:");
     cleanups.push(() => db.close());

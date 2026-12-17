@@ -253,6 +253,60 @@ describe("Stage 6 native Bot REPL", () => {
     expect(session.text()).not.toContain("wrong-turn");
   });
 
+  it("waits for a daemon turn beyond the old default deadline", async () => {
+    endpoint();
+    writeFileSync(join(config.botDir, "bot.toml"), "[model]\ntimeout_ms = 1\n");
+    let sent = false;
+    let reads = 0;
+    const now = Date.now;
+    const fetchImpl = (async (input) => {
+      const { pathname } = new URL(String(input));
+      if (pathname === "/v1/health") return Response.json({ ok: true });
+      if (pathname === "/v1/chat/send") {
+        sent = true;
+        return Response.json({ turn_id: "slow" }, { status: 202 });
+      }
+      if (!sent) return Response.json({ last_seq: 0, events: [] });
+      if (++reads === 1) {
+        // Advance past the former five-second grace period between polls.
+        Date.now = () => now() + 5_100;
+        return Response.json({ last_seq: 0, events: [] });
+      }
+      return Response.json({ events: [
+        { seq: 1, turn_id: "slow", kind: "turn_done", payload: { status: "succeeded", reply_md: "late reply" } },
+      ] });
+    }) as typeof fetch;
+    try {
+      const session = terminal(["Wait", "/exit"], { fetchImpl });
+      expect(await session.done).toMatchObject({ usedDaemon: true, turnsExecuted: 1, commandsExecuted: 1 });
+      expect(session.text()).toContain("late reply");
+      expect(session.text()).not.toContain("[timeout waiting for botd reply]");
+    } finally { Date.now = now; }
+  });
+
+  it("returns to the prompt when the daemon becomes unreachable after submission", async () => {
+    endpoint();
+    let sent = false;
+    let failedPolls = 0;
+    const fetchImpl = (async (input) => {
+      const { pathname } = new URL(String(input));
+      if (pathname === "/v1/health" && !sent) return Response.json({ ok: true });
+      if (pathname === "/v1/chat/send") {
+        sent = true;
+        return Response.json({ turn_id: "lost" }, { status: 202 });
+      }
+      if (!sent) return Response.json({ last_seq: 0, events: [] });
+      if (pathname === "/v1/chat/events") failedPolls++;
+      throw new Error("connection refused");
+    }) as typeof fetch;
+    const session = terminal(["Wait", "/exit"], { fetchImpl });
+    expect(await session.done).toMatchObject({ usedDaemon: true, turnsExecuted: 1, commandsExecuted: 1 });
+    expect(failedPolls).toBeGreaterThan(1);
+    expect(session.text()).toContain("[lost connection to botd while waiting for reply]");
+    expect(session.text()).toContain(formatOsc7501("idle"));
+    expect(session.text()).toContain("Bye.");
+  });
+
   it("falls back offline before submission, and avoids replay after an ambiguous POST", async () => {
     endpoint();
     const offline = terminal(["Local fallback"], { fetchImpl: (async () => { throw new Error("down"); }) as typeof fetch });

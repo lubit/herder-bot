@@ -10,7 +10,7 @@ import {
 import { InboundHub } from "../../src/chat/channel.ts";
 import { claudeStreamArgs } from "../../src/chat/cli-adapters.ts";
 import { InMemoryChatStore, type ModelProvider, type ModelStreamChunk, type ModelStreamRequest } from "../../src/chat/contracts.ts";
-import { loadConfig, modelConfigSchema, writeModelSelection } from "../../src/core/config.ts";
+import { loadConfig, modelConfigSchema, resolveGatewayConfig, writeModelSelection } from "../../src/core/config.ts";
 
 const request: ModelStreamRequest = {
   chatId: "test", turnId: "turn", model: "chosen-model", frozenPrefix: "Fixed instructions", prefixHash: "hash",
@@ -531,6 +531,65 @@ it("lists Gemini launch details and starts a fresh process per turn in persisten
   } finally {
     registry.closeAll();
   }
+});
+
+it("accepts zero and rejects negative turn timeouts", () => {
+  expect(modelConfigSchema.parse({}).timeout_ms).toBe(180_000);
+  expect(modelConfigSchema.parse({ timeout_ms: 0 }).timeout_ms).toBe(0);
+  expect(modelConfigSchema.safeParse({ timeout_ms: -1 }).success).toBe(false);
+});
+
+it("leaves CLI turns unbounded for both explicit providers and auto", async () => {
+  const binary = mockCli('emit({ type: "result", result: "ready" });');
+  const registry = new ProviderRegistry(modelConfigSchema.parse({ timeout_ms: 180_000 }), {
+    env: {}, detectExecutable: () => binary,
+  });
+  for (const provider of ["claude", "claude-carbon", "codex", "agy", "gemini"] as const) {
+    const turn = registry.forTurn({ provider });
+    expect(turn.adapter?.id).toBe(provider);
+    expect(turn.timeoutMs).toBeNull();
+  }
+
+  const auto = registry.forTurn({ provider: "auto" });
+  expect(auto.timeoutMs).toBeNull();
+  expect((await collect(auto.adapter!))[0]).toMatchObject({ kind: "meta", provider: "claude" });
+});
+
+it("applies a positive timeout to non-CLI engines and disables it at zero", () => {
+  const env = { HERDR_BOT_GATEWAY_URL: "http://127.0.0.1:42420" };
+  const gateway = resolveGatewayConfig(undefined, env);
+  expect(gateway).not.toBeNull();
+  const modelProvider: ModelProvider = { id: "custom-test", async *stream() { yield { kind: "delta", text: "ready" }; } };
+  const binary = mockCli('emit({ type: "result", result: "ready" });');
+  for (const timeout_ms of [180_000, 0]) {
+    const config = modelConfigSchema.parse({ timeout_ms });
+    const expected = timeout_ms || null;
+    const registry = new ProviderRegistry(config, { gateway, env, detectExecutable: () => binary });
+    expect(registry.forTurn({ provider: "auto" }).timeoutMs).toBe(expected);
+    expect(registry.forTurn({ provider: "gateway" }).timeoutMs).toBe(expected);
+    expect(registry.forTurn({ provider: "deterministic" }).timeoutMs).toBe(expected);
+    const injected = new ProviderRegistry(config, { modelProvider, env });
+    expect(injected.forTurn({})).toMatchObject({ adapter: modelProvider, timeoutMs: expected });
+  }
+});
+
+it("reloads turn timeouts with a model override and keeps the last valid timeout through invalid edits", () => {
+  const env = {
+    HERDR_BOT_CONFIG_DIR: join(root, "config"), HERDR_BOT_STATE_DIR: join(root, "state"),
+    HOME: root, PATH: root, HERDR_BOT_MODEL: "deterministic",
+  };
+  const config = loadConfig(env);
+  const registry = createProviderRegistry(config, { env });
+  const toml = join(config.botDir, "bot.toml");
+  expect(registry.forTurn({})).toMatchObject({ provider: "deterministic", timeoutMs: 180_000 });
+  writeFileSync(toml, '[model]\nprovider = "gateway"\ntimeout_ms = 75\n');
+  expect(registry.forTurn({})).toMatchObject({ provider: "deterministic", timeoutMs: 75 });
+  writeFileSync(toml, '[model]\ntimeout_ms = "');
+  expect(registry.forTurn({}).timeoutMs).toBe(75);
+  writeFileSync(toml, '[model]\ntimeout_ms = -1\n');
+  expect(registry.forTurn({}).timeoutMs).toBe(75);
+  writeFileSync(toml, '[model]\ntimeout_ms = 0\n');
+  expect(registry.forTurn({}).timeoutMs).toBeNull();
 });
 
 it("merges selection patches and remembers models when switching providers", () => {

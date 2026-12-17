@@ -654,7 +654,9 @@ export class BrainEngine {
       this.emitEvent(task, "thinking_delta", { text, index, ...(thinkingSource ? { source: thinkingSource } : {}) });
     };
 
-    const timer = setTimeout(() => controller.abort(new Error("Turn timed out after " + timeoutMs + " ms")), timeoutMs);
+    const timer = timeoutMs !== null && timeoutMs > 0
+      ? setTimeout(() => controller.abort(new Error("Turn timed out after " + timeoutMs + " ms")), timeoutMs)
+      : undefined;
     try {
       emitStatus();
       if (!adapter) throw new Error("Unsupported model provider: " + activeProvider);
@@ -776,7 +778,7 @@ export class BrainEngine {
         error: reason instanceof Error ? reason.message : String(reason),
       };
     } finally {
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
     }
     return this.completeTurn(task, outcome, model, Math.max(0, Date.now() - startedAt), {
       recalled_count: recalledCount,

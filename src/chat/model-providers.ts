@@ -174,7 +174,7 @@ export interface ModelCatalog {
 }
 export type TurnModel = TurnSelection & {
   readonly adapter?: ModelProvider;
-  readonly timeoutMs: number;
+  readonly timeoutMs: number | null;
   readonly effectiveEffort: EffectiveEffort;
 };
 
@@ -182,6 +182,7 @@ const modelFileSelectionSchema = modelConfigSchema.pick({ provider: true, model:
 
 export class ProviderRegistry {
   private active: ModelSelection;
+  private turnTimeoutMs: number;
   private customDefaultProvider?: string;
   private readonly botId: string;
   private cliPermissions: CliPermissions;
@@ -197,10 +198,11 @@ export class ProviderRegistry {
   private readonly pool?: PersistentCliPool;
 
   constructor(
-    private readonly config: ModelConfig = modelConfigSchema.parse({}),
+    config: ModelConfig = modelConfigSchema.parse({}),
     private readonly options: ProviderRegistryOptions = {},
   ) {
     this.botId = options.botId ?? options.botDescriptor?.botId ?? "main";
+    this.turnTimeoutMs = config.timeout_ms;
     this.cliPermissions = {
       strictMcp: config.strict_mcp,
       extraAllowedTools: this.botId === "main" ? config.extra_allowed_tools : [],
@@ -285,7 +287,8 @@ export class ProviderRegistry {
   forTurn(input: TurnSelectionInput): TurnModel {
     const selection = this.turnSelection(input);
     const { adapter, engine } = this.turnAdapter(selection.provider);
-    return { ...selection, adapter, timeoutMs: this.config.timeout_ms, effectiveEffort: this.effectiveEffort(engine, selection.effort) };
+    const timeoutMs = isBuiltinCliAgentId(engine) || this.turnTimeoutMs === 0 ? null : this.turnTimeoutMs;
+    return { ...selection, adapter, timeoutMs, effectiveEffort: this.effectiveEffort(engine, selection.effort) };
   }
 
   private turnSelection(input: TurnSelectionInput): TurnSelection {
@@ -321,6 +324,7 @@ export class ProviderRegistry {
         if (!isDeepStrictEqual(previousModels, by_agent)) this.rememberedModels = by_agent;
       }
       this.diskSelection = { ...selection, by_agent };
+      this.turnTimeoutMs = model.timeout_ms;
       this.cliPermissions = { strictMcp: model.strict_mcp, extraAllowedTools: model.extra_allowed_tools };
       this.modelConfigError = undefined;
     } catch (error) {

@@ -174,6 +174,10 @@ fn compute_mcp_config_hash(mcp_path: Option<&Path>) -> String {
     }
 }
 
+fn is_cli_engine(engine: &str) -> bool {
+    BUILTIN_CLI_AGENT_IDS.contains(&engine)
+}
+
 fn cli_engine(id: &str, launch: Option<&ResolvedCliLaunch>) -> String {
     if id == "claude-carbon" && launch.map(|l| l.protocol.as_str()) == Some("claude") {
         return "claude-carbon".to_string();
@@ -515,7 +519,7 @@ impl ProviderRegistry {
     pub fn resolve_turn_selection(
         &self,
         override_patch: &ModelSelectionPatch,
-    ) -> CoreResult<(String, String, String, u64)> {
+    ) -> CoreResult<(String, String, String, Option<u64>)> {
         let base = self.model_config_snapshot();
 
         let provider_raw = override_patch
@@ -567,7 +571,12 @@ impl ProviderRegistry {
             }
         }
 
-        Ok((provider, model, effort, base.timeout_ms))
+        let timeout_ms = if is_cli_engine(&provider) || base.timeout_ms == 0 {
+            None
+        } else {
+            Some(base.timeout_ms)
+        };
+        Ok((provider, model, effort, timeout_ms))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1930,7 +1939,7 @@ impl BrainEngine {
         turn_kind: String,
         user_text: String,
         context_refs: Vec<ContextRef>,
-        selection: (String, String, String, u64),
+        selection: (String, String, String, Option<u64>),
         handle: Arc<ActiveTurnHandle>,
     ) {
         let Ok(Some(latest)) = self.db.get_turn(&turn_id) else {
@@ -2126,8 +2135,8 @@ impl BrainEngine {
         let mut thinking_deadline: Option<tokio::time::Instant> = None;
         let mut running_tools: HashMap<String, usize> = HashMap::new();
         let mut timed_out = false;
-        let turn_deadline =
-            tokio::time::Instant::now() + Duration::from_millis(timeout_ms.max(1000));
+        let turn_deadline: Option<tokio::time::Instant> =
+            timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
 
         let flush_thinking = |pending: &mut String,
                               parts: &mut Vec<String>,
@@ -2160,6 +2169,12 @@ impl BrainEngine {
         };
 
         loop {
+            let sleep_turn = async {
+                match turn_deadline {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
             let sleep_thinking = async {
                 match thinking_deadline {
                     Some(dl) => tokio::time::sleep_until(dl).await,
@@ -2168,7 +2183,7 @@ impl BrainEngine {
             };
 
             tokio::select! {
-                _ = tokio::time::sleep_until(turn_deadline), if !timed_out => {
+                _ = sleep_turn, if !timed_out => {
                     timed_out = true;
                     handle.cancel.cancel();
                 }
@@ -2424,7 +2439,10 @@ impl BrainEngine {
             }
             Err(StreamError::Cancelled) | Ok(()) => {
                 let (status, err_msg) = if timed_out {
-                    ("failed", format!("Turn timed out after {timeout_ms} ms"))
+                    (
+                        "failed",
+                        format!("Turn timed out after {} ms", timeout_ms.unwrap_or(0)),
+                    )
                 } else if handle.user_cancelled.load(Ordering::Acquire) {
                     ("interrupted", "Cancelled by user".to_string())
                 } else {
@@ -2618,6 +2636,191 @@ impl BotRuntimeManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use herdr_bot_protocol::ChatMessage;
+
+    fn timeout_test_engine(root: &Path, bot_toml: &str) -> Arc<BrainEngine> {
+        let config_dir = root.join("config");
+        let bot_dir = config_dir.join("bots/main");
+        fs::create_dir_all(&bot_dir).unwrap();
+        fs::write(bot_dir.join("bot.toml"), bot_toml).unwrap();
+
+        let core = CoreConfig {
+            state_dir: root.join("state"),
+            config_dir,
+            cwd: root.to_path_buf(),
+            env: BTreeMap::from([
+                ("HOME".into(), root.display().to_string()),
+                ("PATH".into(), root.join("bin").display().to_string()),
+            ]),
+        };
+        let (wakeups, _) = broadcast::channel(16);
+        BotRuntimeManager::new(core, DbHandle::open_in_memory().unwrap(), wakeups)
+            .get_or_init("main")
+            .unwrap()
+    }
+
+    #[test]
+    fn resolve_turn_selection_uses_no_timeout_for_cli_and_auto() {
+        let root = std::env::temp_dir().join(format!("herdr-cli-selection-{}", uuid::Uuid::new_v4()));
+        let engine = timeout_test_engine(
+            &root,
+            r#"
+allow_shell_launcher = false
+[model]
+timeout_ms = 180000
+[agents.claude]
+command = "/bin/sh"
+"#,
+        );
+
+        for (requested, expected) in [
+            ("claude", "claude"),
+            ("claude-carbon", "claude-carbon"),
+            ("codex", "codex"),
+            ("agy", "agy"),
+            ("antigravity", "agy"),
+            ("gemini", "gemini"),
+            ("auto", "claude"),
+        ] {
+            let (provider, _, _, timeout_ms) = engine
+                .providers
+                .resolve_turn_selection(&ModelSelectionPatch {
+                    provider: Some(requested.to_string()),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(provider, expected, "requested provider: {requested}");
+            assert_eq!(timeout_ms, None, "requested provider: {requested}");
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resolve_turn_selection_hot_reloads_timeout_for_non_cli_engines() {
+        let root = std::env::temp_dir().join(format!("herdr-timeout-reload-{}", uuid::Uuid::new_v4()));
+        let engine = timeout_test_engine(
+            &root,
+            "[model]\nprovider = \"deterministic\"\ntimeout_ms = 50\n",
+        );
+        let bot_toml = engine.bot_dir.join("bot.toml");
+        let assert_timeout = |expected| {
+            for provider in ["deterministic", "gateway"] {
+                let (_, _, _, timeout_ms) = engine
+                    .providers
+                    .resolve_turn_selection(&ModelSelectionPatch {
+                        provider: Some(provider.to_string()),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert_eq!(timeout_ms, expected, "provider: {provider}");
+            }
+        };
+
+        assert_timeout(Some(50));
+        fs::write(&bot_toml, "[model]\nprovider = \"deterministic\"\ntimeout_ms = 0\n").unwrap();
+        assert_timeout(None);
+        fs::write(&bot_toml, "[model]\nprovider = \"deterministic\"\ntimeout_ms = 180000\n").unwrap();
+        assert_timeout(Some(180_000));
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cli_turn_outlives_bot_timeout_and_can_be_cancelled() {
+        let root = std::env::temp_dir().join(format!("herdr-cli-timeout-{}", uuid::Uuid::new_v4()));
+        let engine = timeout_test_engine(
+            &root,
+            r#"
+allow_shell_launcher = false
+[model]
+provider = "gemini"
+timeout_ms = 50
+[agents.gemini]
+argv = ["/bin/sh", "mock-gemini.sh"]
+"#,
+        );
+        fs::write(
+            root.join("mock-gemini.sh"),
+            r#"
+prompt=$(/bin/cat)
+/bin/sleep 0.18
+case "$prompt" in
+    *"cancel this turn")
+        printf '%s\n' '{"type":"tool_use","tool_id":"wait","tool_name":"mock_wait"}'
+        exec /bin/sleep 10
+        ;;
+esac
+printf '%s\n' '{"type":"result","status":"success","response":"mock reply"}'
+"#,
+        )
+        .unwrap();
+
+        let chat_id = "timeout-chat";
+        let enqueue = async |text: &str| {
+            engine
+                .enqueue_turn(SendChatInput {
+                    chat_id: chat_id.to_string(),
+                    channel: "herdr_local".to_string(),
+                    external_thread_id: None,
+                    message: ChatMessage {
+                        client_msg_id: text.to_string(),
+                        text: text.to_string(),
+                        scope_space_id: None,
+                        scope_repo: None,
+                        context_refs: Vec::new(),
+                        model_selection: ModelSelectionPatch::default(),
+                    },
+                })
+                .await
+                .unwrap()
+                .turn_id
+                .unwrap()
+        };
+        let wait_for_event = async |turn_id: &str, kind: &str| {
+            let mut wakeups = engine.wakeups.subscribe();
+            loop {
+                let page = engine.db.list_events_after(Some(chat_id), 0, 100).unwrap();
+                if let Some(event) = page.events.into_iter().find(|event| {
+                    event.kind == kind && event.turn_id.as_deref() == Some(turn_id)
+                }) {
+                    return event;
+                }
+                wakeups.recv().await.unwrap();
+            }
+        };
+
+        let completed_id = enqueue("finish this turn").await;
+        let done = tokio::time::timeout(
+            Duration::from_secs(3),
+            wait_for_event(&completed_id, "turn_done"),
+        )
+        .await
+        .expect("the delayed CLI reply should complete");
+        assert_eq!(done.payload["status"], "succeeded");
+        assert_eq!(done.payload["reply_md"], "mock reply");
+
+        let interrupted_id = enqueue("cancel this turn").await;
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            wait_for_event(&interrupted_id, "tool_event"),
+        )
+        .await
+        .expect("the CLI should be running its tool before cancellation");
+        let done = tokio::time::timeout(Duration::from_secs(1), async {
+            let cancelled = engine.cancel_turn(chat_id, Some(&interrupted_id)).await.unwrap();
+            assert!(cancelled.cancelled);
+            wait_for_event(&interrupted_id, "turn_done").await
+        })
+        .await
+        .expect("cancel_turn should interrupt the CLI while its tool is running");
+        assert_eq!(done.payload["status"], "interrupted");
+        assert_eq!(done.payload["error"], "Cancelled by user");
+        assert_eq!(engine.db.get_turn(&interrupted_id).unwrap().unwrap().status, "interrupted");
+
+        engine.shutdown().await;
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn parse_mention_refs_deduplicates_and_extracts_all_kinds() {

@@ -512,25 +512,41 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
         if (!turn.id) throw new Error("botd submission could not be confirmed", { cause });
       }
       usedDaemon = true;
-      const deadline = Date.now() + (options.turnTimeoutMs ?? defaults.timeout_ms + 5_000);
-      while (!turn.done && Date.now() < deadline) {
+      const deadline = options.turnTimeoutMs === undefined ? null : Date.now() + options.turnTimeoutMs;
+      let failedPolls = 0;
+      while (!turn.done && !exiting && (deadline === null || Date.now() < deadline)) {
         const current = remote ?? session;
         const events = current.events;
         if (events?.isOpen()) {
-          const { promise, resolve } = Promise.withResolvers<void>();
-          const timeout = setTimeout(resolve, Math.max(0, deadline - Date.now()));
-          try { await Promise.race([turn.completion.promise, events.closed, promise]); }
-          finally { clearTimeout(timeout); }
+          failedPolls = 0;
+          if (deadline === null) {
+            await Promise.race([turn.completion.promise, events.closed]);
+          } else {
+            const { promise, resolve } = Promise.withResolvers<void>();
+            const timeout = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+            try { await Promise.race([turn.completion.promise, events.closed, promise]); }
+            finally { clearTimeout(timeout); }
+          }
           continue;
         }
-        const page = await readEvents(current.api, request.chat_id, chatCursor.seq ?? 0, 200, Math.min(1_500, Math.max(1, deadline - Date.now())))
-          .catch(() => null);
-        for (const event of page?.events ?? []) receiveRemote(current, { ...event, chat_id: event.chat_id ?? request.chat_id });
-        if (!turn.done && page?.events?.length !== 200) {
-          await Bun.sleep(Math.max(0, Math.min(options.pollIntervalMs ?? 25, deadline - Date.now())));
+        const page = await readEvents(current.api, request.chat_id, chatCursor.seq ?? 0, 200, 1_500).catch(() => null);
+        if (page) {
+          failedPolls = 0;
+          for (const event of page.events ?? []) receiveRemote(current, { ...event, chat_id: event.chat_id ?? request.chat_id });
+        } else if (++failedPolls === 3 && !turn.done && !exiting) {
+          failedPolls = 0;
+          const live = await refreshDaemon();
+          if (!live && !turn.done && !exiting) {
+            turn.renderer.finish();
+            writeLine("[lost connection to botd while waiting for reply]");
+            return;
+          }
+        }
+        if (!turn.done && !exiting && page?.events?.length !== 200) {
+          await Bun.sleep(options.pollIntervalMs ?? 25);
         }
       }
-      if (!turn.done) { turn.renderer.finish(); writeLine("[timeout waiting for botd reply]"); }
+      if (!turn.done && !exiting) { turn.renderer.finish(); writeLine("[timeout waiting for botd reply]"); }
     };
 
     const snapshot = () => buildOrcaBoardSnapshot(db, baseConfig, { botId: bot.botId });

@@ -14,6 +14,7 @@ use crate::redact::{extract_proxy_secrets, redact_text};
 use crate::{CoreError, CoreResult};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 180_000;
+pub const MAX_TIMEOUT_MS: u64 = 2_147_483_647;
 pub const DEFAULT_SESSION_IDLE_MS: u64 = 1_800_000;
 pub const MAX_EXTRA_ALLOWED_TOOLS_COUNT: usize = 32;
 pub const MAX_EXTRA_ALLOWED_TOOL_BYTES: usize = 512;
@@ -568,7 +569,9 @@ pub fn read_bot_settings(bot_dir: &Path) -> CoreResult<BotSettings> {
     }
     settings.model.extra_allowed_tools =
         normalize_extra_allowed_tools(&settings.model.extra_allowed_tools)?;
-    settings.model.timeout_ms = settings.model.timeout_ms.clamp(1_000, 2_147_483_647);
+    if settings.model.timeout_ms > 0 {
+        settings.model.timeout_ms = settings.model.timeout_ms.min(MAX_TIMEOUT_MS);
+    }
     settings.model.session_idle_ms = settings.model.session_idle_ms.clamp(1_000, 3_600_000);
     settings.model.env.retain(|k, v| {
         ALLOWED_CLI_CREDENTIAL_KEYS.contains(&k.as_str()) && v.len() <= 4096
@@ -1558,6 +1561,34 @@ extra_allowed_tools = [
             parsed3.model.extra_allowed_tools,
             vec!["Bash(km --version)", "Bash(km search *)"]
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_bot_settings_handles_zero_small_and_capped_timeout_ms() {
+        let dir = std::env::temp_dir().join(format!("herdr-timeout-cfg-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Default when omitted.
+        fs::write(dir.join("bot.toml"), "[model]\nprovider = \"gateway\"\n").unwrap();
+        assert_eq!(read_bot_settings(&dir).unwrap().model.timeout_ms, DEFAULT_TIMEOUT_MS);
+
+        // 0 disables turn timeout (must NOT be clamped to 1_000).
+        fs::write(dir.join("bot.toml"), "[model]\ntimeout_ms = 0\n").unwrap();
+        assert_eq!(read_bot_settings(&dir).unwrap().model.timeout_ms, 0);
+
+        // Small positive integer is preserved verbatim (aligned with TS schema).
+        fs::write(dir.join("bot.toml"), "[model]\ntimeout_ms = 80\n").unwrap();
+        assert_eq!(read_bot_settings(&dir).unwrap().model.timeout_ms, 80);
+
+        // Values above MAX_TIMEOUT_MS are capped cleanly.
+        fs::write(dir.join("bot.toml"), "[model]\ntimeout_ms = 5000000000\n").unwrap();
+        assert_eq!(read_bot_settings(&dir).unwrap().model.timeout_ms, MAX_TIMEOUT_MS);
+
+        // Negative values are rejected.
+        fs::write(dir.join("bot.toml"), "[model]\ntimeout_ms = -1\n").unwrap();
+        assert!(matches!(read_bot_settings(&dir), Err(CoreError::InvalidInput(_))));
 
         let _ = fs::remove_dir_all(&dir);
     }

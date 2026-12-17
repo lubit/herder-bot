@@ -234,20 +234,28 @@ async function runChatCommand(args: readonly string[]): Promise<void> {
 
   if (ep && isProcessAlive(ep.pid) && (await probeHealth(ep))?.ok === true) {
     const headers = { "Content-Type": "application/json", Authorization: `Bearer ${ep.token}` };
-    const before = (await (await fetch(`http://127.0.0.1:${ep.port}/v1/chat/events?chat_id=${encodeURIComponent(chatId)}&after_seq=0`, { headers })).json()) as { last_seq?: number };
+    const eventsUrl = `http://127.0.0.1:${ep.port}/v1/chat/events?chat_id=${encodeURIComponent(chatId)}`;
+    const readEvents = async (cursor: number) => {
+      try {
+        const response = await fetch(eventsUrl + "&after_seq=" + cursor, { headers, signal: AbortSignal.timeout(5_000) });
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        return await response.json() as { last_seq?: number; events?: readonly ChatEventRecord[] };
+      } catch (cause) {
+        const detail = cause instanceof Error ? cause.message : String(cause);
+        throw new Error("Could not read botd chat events: " + detail, { cause });
+      }
+    };
+    const before = await readEvents(0);
     let cursor = before.last_seq ?? 0;
     const sendRes = await fetch(`http://127.0.0.1:${ep.port}/v1/chat/send`, {
-      method: "POST", headers,
+      method: "POST", headers, signal: AbortSignal.timeout(5_000),
       body: JSON.stringify({ chat_id: chatId, client_msg_id: `cli-${randomUUID()}`, text: message, channel: "cli", scope_repo: repoSlug }),
     });
     const sendBody = (await sendRes.json()) as { turn_id?: string };
     if (!sendRes.ok || !sendBody.turn_id) { writeErr(`Chat send failed: ${JSON.stringify(sendBody)}`); process.exit(1); }
 
-    const deadline = Date.now() + config.bot.model.timeout_ms + 5_000;
-    while (Date.now() < deadline) {
-      const evData = (await (await fetch(`http://127.0.0.1:${ep.port}/v1/chat/events?chat_id=${encodeURIComponent(chatId)}&after_seq=${cursor}`, { headers })).json()) as {
-        events?: readonly ChatEventRecord[];
-      };
+    while (true) {
+      const evData = await readEvents(cursor);
       for (const ev of evData.events ?? []) {
         cursor = Math.max(cursor, ev.seq);
         if (ev.turn_id === sendBody.turn_id && ev.kind === "turn_done") {
@@ -257,8 +265,6 @@ async function runChatCommand(args: readonly string[]): Promise<void> {
       }
       await Bun.sleep(30);
     }
-    writeErr("Timed out waiting for chat reply");
-    process.exit(1);
   }
 
   const db = openDatabase(config.dbPath, { recoverRunning: false });

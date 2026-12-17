@@ -116,7 +116,7 @@ export const modelConfigSchema = persistedModelSelectionSchema.extend({
       return z.NEVER;
     }
   }),
-  timeout_ms: z.number().int().positive().max(2_147_483_647).default(180_000),
+  timeout_ms: z.number().int().min(0).max(2_147_483_647).default(180_000),
   session_idle_ms: z.number().int().min(1_000).max(3_600_000).default(1_800_000),
   env: z.record(cliCredentialKeys, z.string().max(4096)).readonly().optional(),
 }).passthrough();

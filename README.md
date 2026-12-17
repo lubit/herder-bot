@@ -228,7 +228,7 @@ model = ""                            # 空字符串使用引擎默认模型
 effort = "medium"                     # 空字符串使用引擎默认档位
 strict_mcp = true                     # Claude 适配器启用严格 MCP 配置
 # extra_allowed_tools = []            # Claude CLI 额外工具白名单，仅 main Bot 支持
-timeout_ms = 180000                    # 单轮模型请求超时
+timeout_ms = 180000                    # 非 CLI 引擎的整轮超时（毫秒）
 session_idle_ms = 1800000              # CLI 持久会话空闲回收时间，默认 30 分钟
 
 [model.by_agent]                      # 每个智能体上次选择的模型
@@ -267,6 +267,8 @@ repo = "repo"
 [dlp]
 secrets = []                          # 额外需要遮盖的字符串
 ```
+
+`[model]` 的 `timeout_ms` 仅对网关（`gateway`）及其他非 CLI 引擎生效，`0` 表示不限时。CLI 智能体（`claude`、`claude-carbon`、`codex`、`agy`、`gemini`）自行管理上游连接、重试与工具超时，运行期间可随时通过 `/stop` 或 `Ctrl+C` 取消。
 
 `[model.env]` 支持 `ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_BASE_URL`、`OPENAI_API_KEY`、`OPENAI_BASE_URL`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`。`[agents.<id>.env]` 用来补充或覆盖该启动器的环境。启动器 ID 使用 `/model` 目录中的内置 CLI ID。
 
