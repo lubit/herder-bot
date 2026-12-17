@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use herdr_bot_protocol::ToolEventPayload;
@@ -211,6 +211,51 @@ pub fn agy_stream_json_input(text: &str) -> String {
     format!("{v}\n")
 }
 
+const BASE_CLAUDE_MCP_ALLOWED_TOOLS: &[&str] = &["Read", "Glob", "Grep", "mcp__herdr-bot__*"];
+
+pub fn extract_builtin_tool_names(rules: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for rule in rules {
+        let trimmed = rule.trim_matches(' ');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let name = trimmed
+            .split_once('(')
+            .map(|(n, _)| n)
+            .unwrap_or(trimmed)
+            .trim_matches(' ');
+        if name.is_empty() || name.starts_with("mcp__") {
+            continue;
+        }
+        if seen.insert(name.to_string()) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+pub fn build_claude_allowed_tools(has_mcp: bool, extra_allowed_tools: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if has_mcp {
+        for base in BASE_CLAUDE_MCP_ALLOWED_TOOLS {
+            if seen.insert((*base).to_string()) {
+                out.push((*base).to_string());
+            }
+        }
+    }
+    for entry in extra_allowed_tools {
+        let trimmed = entry.trim_matches(' ');
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn claude_stream_args(
     provider_id: &str,
     model: &str,
@@ -218,6 +263,7 @@ pub fn claude_stream_args(
     effort: &str,
     strict_mcp: bool,
     mcp_config_path: Option<&Path>,
+    extra_allowed_tools: &[String],
     extra_args: &[String],
 ) -> Vec<String> {
     let mut args = vec![
@@ -232,13 +278,21 @@ pub fn claude_stream_args(
         "none".to_string(),
     ];
 
-    if let Some(mcp) = mcp_config_path
-        && mcp.exists()
-    {
+    let has_mcp = mcp_config_path.is_some_and(Path::exists);
+    let normalized_extra = build_claude_allowed_tools(false, extra_allowed_tools);
+
+    if has_mcp && let Some(mcp) = mcp_config_path {
+        let allowed = build_claude_allowed_tools(true, &normalized_extra);
         args.push("--mcp-config".to_string());
         args.push(mcp.display().to_string());
         args.push("--allowedTools".to_string());
-        args.push("Read,Glob,Grep,mcp__herdr-bot__*".to_string());
+        args.push(allowed.join(","));
+    } else if !normalized_extra.is_empty() {
+        let builtin_tools = extract_builtin_tool_names(&normalized_extra);
+        args.push("--tools".to_string());
+        args.push(builtin_tools.join(","));
+        args.push("--allowedTools".to_string());
+        args.push(normalized_extra.join(","));
     } else {
         args.push("--tools".to_string());
         args.push(String::new());
@@ -1371,5 +1425,119 @@ mod tests {
             &parsed_gem.chunks[0],
             ModelStreamChunk::ToolEvent(p) if p.tool_kind.as_deref() == Some("command_execution")
         ));
+    }
+
+    #[test]
+    fn claude_stream_args_handles_all_four_mcp_and_extra_allowed_tools_quadrants() {
+        let dir = std::env::temp_dir().join(format!("herdr-adapters-q-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcp_existing = dir.join(".mcp.json");
+        std::fs::write(&mcp_existing, r#"{"mcpServers":{}}"#).unwrap();
+        let mcp_missing = dir.join("missing.mcp.json");
+
+        // Quadrant 1: no MCP (None or missing file) && extra empty -> --tools "" only.
+        for path in [None, Some(mcp_missing.as_path())] {
+            let args = claude_stream_args("claude", "sonnet", "PREFIX", "", true, path, &[], &[]);
+            let idx = args.iter().position(|a| a == "--tools").expect("--tools missing");
+            assert_eq!(args[idx + 1], "");
+            assert_eq!(args[idx + 2], "--no-session-persistence");
+            assert!(!args.iter().any(|a| a == "--mcp-config"));
+            assert!(!args.iter().any(|a| a == "--allowedTools"));
+        }
+
+        // Quadrant 2: existing MCP && extra empty -> --mcp-config + default allowedTools, no --tools.
+        let q2 = claude_stream_args(
+            "claude",
+            "sonnet",
+            "PREFIX",
+            "",
+            true,
+            Some(mcp_existing.as_path()),
+            &[],
+            &[],
+        );
+        let mcp_idx = q2.iter().position(|a| a == "--mcp-config").unwrap();
+        assert_eq!(q2[mcp_idx + 1], mcp_existing.display().to_string());
+        assert_eq!(q2[mcp_idx + 2], "--allowedTools");
+        assert_eq!(q2[mcp_idx + 3], "Read,Glob,Grep,mcp__herdr-bot__*");
+        assert_eq!(q2[mcp_idx + 4], "--no-session-persistence");
+        assert!(!q2.iter().any(|a| a == "--tools"));
+
+        // Quadrant 3: existing MCP && extra non-empty -> dedup merged allowedTools, no --tools.
+        let extra_q3 = vec![
+            "Read".to_string(),
+            "Bash(km --version)".to_string(),
+            "Bash(km get *)".to_string(),
+            "Bash(km --version)".to_string(),
+        ];
+        let q3 = claude_stream_args(
+            "claude",
+            "sonnet",
+            "PREFIX",
+            "high",
+            true,
+            Some(mcp_existing.as_path()),
+            &extra_q3,
+            &[],
+        );
+        let mcp_idx = q3.iter().position(|a| a == "--mcp-config").unwrap();
+        assert_eq!(q3[mcp_idx + 2], "--allowedTools");
+        assert_eq!(
+            q3[mcp_idx + 3],
+            "Read,Glob,Grep,mcp__herdr-bot__*,Bash(km --version),Bash(km get *)"
+        );
+        assert_eq!(q3[mcp_idx + 4], "--no-session-persistence");
+        assert_eq!(q3.iter().filter(|a| a.as_str() == "--allowedTools").count(), 1);
+        assert!(!q3.iter().any(|a| a == "--tools"));
+
+        // Quadrant 4a: no MCP && extra with built-in + mcp__* -> --tools <builtins> + --allowedTools <extra>.
+        let extra_q4a = vec![
+            "Bash(km --version)".to_string(),
+            "Bash(km get *)".to_string(),
+            "Bash(km --version)".to_string(),
+            "WebFetch(domain:example.com)".to_string(),
+            "mcp__custom__*".to_string(),
+        ];
+        let q4a = claude_stream_args(
+            "claude",
+            "sonnet",
+            "PREFIX",
+            "",
+            false,
+            Some(mcp_missing.as_path()),
+            &extra_q4a,
+            &[],
+        );
+        let tools_idx = q4a.iter().position(|a| a == "--tools").unwrap();
+        assert_eq!(q4a[tools_idx + 1], "Bash,WebFetch");
+        assert_eq!(q4a[tools_idx + 2], "--allowedTools");
+        assert_eq!(
+            q4a[tools_idx + 3],
+            "Bash(km --version),Bash(km get *),WebFetch(domain:example.com),mcp__custom__*"
+        );
+        assert_eq!(q4a[tools_idx + 4], "--no-session-persistence");
+        assert_eq!(q4a.iter().filter(|a| a.as_str() == "--allowedTools").count(), 1);
+        assert!(!q4a.iter().any(|a| a == "--mcp-config"));
+
+        // Quadrant 4b: no MCP && extra contains ONLY mcp__* -> --tools "" + --allowedTools <extra>.
+        let extra_q4b = vec!["mcp__custom__*".to_string(), "mcp__other__read".to_string()];
+        let q4b = claude_stream_args(
+            "claude",
+            "",
+            "PREFIX",
+            "",
+            false,
+            None,
+            &extra_q4b,
+            &[],
+        );
+        let tools_idx = q4b.iter().position(|a| a == "--tools").unwrap();
+        assert_eq!(q4b[tools_idx + 1], "");
+        assert_eq!(q4b[tools_idx + 2], "--allowedTools");
+        assert_eq!(q4b[tools_idx + 3], "mcp__custom__*,mcp__other__read");
+        assert_eq!(q4b[tools_idx + 4], "--no-session-persistence");
+        assert!(!q4b.iter().any(|a| a == "--mcp-config"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

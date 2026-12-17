@@ -20,6 +20,7 @@ export interface CliModelOptions extends CliProcessOptions {
 export interface ClaudeStreamJsonOptions extends CliModelOptions {
   readonly strictMcp?: boolean; readonly extraArgs?: readonly string[];
   readonly providerId?: string; readonly mcpConfigPath?: string;
+  readonly extraAllowedTools?: readonly string[];
 }
 
 export function buildFollowUpPromptBody(request: ModelStreamRequest): string {
@@ -124,12 +125,30 @@ function effortArgs(provider: "claude" | "claude-carbon" | "agy", effort: ModelE
   return applied ? ["--effort", applied] : [];
 }
 
+const BASE_CLAUDE_MCP_ALLOWED_TOOLS = ["Read", "Glob", "Grep", "mcp__herdr-bot__*"] as const;
+
+function claudeToolArgs(mcpConfig: string | undefined, extraAllowedTools: readonly string[] = []): readonly string[] {
+  const extra = [...new Set(extraAllowedTools.map((rule) => rule.replace(/^ +| +$/g, "")).filter(Boolean))];
+  if (mcpConfig) {
+    const merged = new Set([...BASE_CLAUDE_MCP_ALLOWED_TOOLS, ...extra]);
+    return ["--mcp-config", mcpConfig, "--allowedTools", [...merged].join(",")];
+  }
+  if (extra.length === 0) return ["--tools", ""];
+
+  const builtinNames = new Set<string>();
+  for (const rule of extra) {
+    const name = rule.split("(", 1)[0]!.replace(/^ +| +$/g, "");
+    if (name && !name.startsWith("mcp__")) builtinNames.add(name);
+  }
+  return ["--tools", [...builtinNames].join(","), "--allowedTools", extra.join(",")];
+}
+
 export function claudeStreamArgs(model: string, frozenPrefix: string, options: ClaudeStreamJsonOptions, effort?: ModelEffort): readonly string[] {
-  const mcpConfig = options.mcpConfigPath;
+  const path = options.mcpConfigPath;
+  const mcpConfig = path && existsSync(path) ? path : undefined;
   return [
     ...STREAM_JSON_ARGS, "--verbose", "--include-partial-messages", "--permission-prompts", "none",
-    ...(mcpConfig && existsSync(mcpConfig)
-      ? ["--mcp-config", mcpConfig, "--allowedTools", "Read,Glob,Grep,mcp__herdr-bot__*"] : ["--tools", ""]),
+    ...claudeToolArgs(mcpConfig, options.extraAllowedTools),
     "--no-session-persistence", "--settings", '{"disableAllHooks":true}',
     ...(options.strictMcp === false ? [] : ["--strict-mcp-config"]),
     ...(model ? ["--model", model] : []),

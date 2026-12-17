@@ -44,7 +44,7 @@ export function findBotDirectory(configDir: string, botId: string): string | nul
 }
 
 function describeBot(botDir: string, botId: BotId): BotDescriptor {
-  const settings = readBotSettings(botDir);
+  const settings = readBotSettings(botDir, botId);
   const soul = readBotFile(join(botDir, "SOUL.md"))?.trim() ?? "";
   const [first = "", second = ""] = soul.split(/\r?\n[ \t]*\r?\n/u, 2);
   const heading = /^#{1,6}[ \t]+([^\r\n]+)/u.exec(first);

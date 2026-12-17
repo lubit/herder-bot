@@ -1,11 +1,12 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { closeSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SendChatRequestSchema, WsClientMessageSchema } from "../../src/chat/contracts.ts";
+import { getBot, listBots } from "../../src/core/bot-registry.ts";
 import {
-  gatewayConfigSchema, mergeModelSelectionPatch, modelConfigSchema, ModelProviderIdSchema,
+  gatewayConfigSchema, loadBotConfig, mergeModelSelectionPatch, modelConfigSchema, ModelProviderIdSchema,
   ModelSelectionPatchSchema, ModelSelectionSchema, normalizeProviderId, readBotSettings, resolveGatewayConfig,
   writeModelSelection, type ModelProviderId,
 } from "../../src/core/config.ts";
@@ -107,6 +108,81 @@ function withBotToml(source: string, verify: (botDir: string, path: string) => v
   } finally { rmSync(botDir, { recursive: true, force: true }); }
 }
 
+test("normalizes extra model tool rules in first-seen order and defaults to an empty list", () => {
+  expect(modelConfigSchema.parse({}).extra_allowed_tools).toEqual([]);
+  const raw = [
+    "  Bash(km get *) ", "Read", "Read(/docs/(draft))", "mcp__herdr-bot__*", "Widget.v2:read-*",
+    "Bash(km --version)", "Bash(km get *)", " Read ",
+  ];
+  const { extra_allowed_tools } = modelConfigSchema.parse({ extra_allowed_tools: raw });
+  expect(extra_allowed_tools).toEqual([
+    "Bash(km get *)", "Read", "Read(/docs/(draft))", "mcp__herdr-bot__*", "Widget.v2:read-*", "Bash(km --version)",
+  ]);
+  expect(raw[0]).toBe("  Bash(km get *) ");
+  expect(Object.isFrozen(extra_allowed_tools)).toBe(true);
+});
+
+test("limits raw rule count, trimmed rule bytes, and deduplicated comma-joined bytes", () => {
+  const parse = (rules: string[]) => modelConfigSchema.parse({ extra_allowed_tools: rules }).extra_allowed_tools;
+  const maxCount = Array.from({ length: 32 }, (_, i) => "Tool" + i);
+  expect(parse(maxCount)).toEqual(maxCount);
+  expect(() => parse(Array<string>(33).fill("Read"))).toThrow(/at most 32 entries/u);
+
+  const spec = "界".repeat(168) + "ab";
+  const maxRule = "Read(" + spec + ")";
+  expect(Buffer.byteLength(maxRule)).toBe(512);
+  expect(parse(["  " + maxRule + "  "])).toEqual([maxRule]);
+  expect(() => parse(["Read(" + spec + "c)"])).toThrow(/512 UTF-8 bytes/u);
+
+  const maxList = Array.from({ length: 16 }, (_, i) => {
+    const prefix = "Read(" + i + "界".repeat(160);
+    const ruleBytes = i === 15 ? 497 : 512;
+    return prefix + "x".repeat(ruleBytes - Buffer.byteLength(prefix) - 1) + ")";
+  });
+  expect(Buffer.byteLength(maxList.join(","))).toBe(8192);
+  expect(parse([...maxList, maxList[0]!])).toEqual(maxList);
+  const last = maxList.at(-1)!;
+  expect(() => parse([...maxList.slice(0, -1), last.slice(0, -1) + "x)"])).toThrow(/8192 UTF-8 bytes/u);
+});
+
+test("rejects invalid names, unbalanced specs, and unsafe Bash rules", () => {
+  const rules = [
+    "", "  ", "Read,Write", "Read(a,b)", "-flag", "*", "Read Write", "Read (file)", "Read()", "Read( )",
+    "Read(file", "Read(file))", "Read((file)", "Read(file)(other)", "Bash(km get *) Write", "Read(file) Write(other)",
+    "(file)", "\u00a0Read", "Bash", "Bash(*)", "Bash(:*)", "Bash(**)", "Bash( * )", "Bash(: * :)",
+    ...[";", "&&", "||", "|", "\x60", ">", "<"].map((op) => "Bash(km get 123 " + op + " fixture)"),
+    "Bash(km get $(fixture))",
+    ...Array.from({ length: 32 }, (_, code) => "Read(file" + String.fromCharCode(code) + ")"),
+    "Read\x7f", "\tRead ",
+  ];
+  for (const extra_allowed_tools of [...rules.map((rule) => [rule]), "Read", [1], null]) {
+    expect(() => modelConfigSchema.parse({ extra_allowed_tools })).toThrow(/extra_allowed_tools/u);
+  }
+});
+
+test("rejects non-empty extra tool rules for non-main bots when loading or describing them", () => {
+  const root = mkdtempSync(join(tmpdir(), "herdr-bot-extra-tools-"));
+  const env = { HERDR_BOT_CONFIG_DIR: join(root, "config"), HERDR_BOT_STATE_DIR: join(root, "state") };
+  try {
+    const main = loadBotConfig("main", env);
+    const qaDir = join(main.configDir, "bots", "qa");
+    mkdirSync(qaDir);
+    const source = '[model]\nextra_allowed_tools = ["Bash(km --version)"]\n';
+    writeFileSync(join(main.botDir, "bot.toml"), source);
+    writeFileSync(join(qaDir, "bot.toml"), source);
+
+    expect(loadBotConfig("main", env).bot.model.extra_allowed_tools).toEqual(["Bash(km --version)"]);
+    expect(() => loadBotConfig("qa", env)).toThrow(/model\.extra_allowed_tools.*main bot/u);
+    expect(() => readBotSettings(qaDir)).toThrow(/model\.extra_allowed_tools.*main bot/u);
+    expect(getBot(main.configDir, "qa")).toBeNull();
+    expect(listBots(main.configDir).map(({ botId }) => botId)).toEqual(["main"]);
+
+    writeFileSync(join(qaDir, "bot.toml"), "[model]\nextra_allowed_tools = []\n");
+    expect(loadBotConfig("qa", env).bot.model.extra_allowed_tools).toEqual([]);
+    expect(getBot(main.configDir, "qa")?.model.extra_allowed_tools).toEqual([]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("atomically replaces bot.toml and preserves unrelated content and settings", () => {
   const metadata = [
     "# Bot metadata", 'description = """', "[model]", 'provider = "literal text"', '"""', "allow_shell_launcher = false", "",
@@ -166,6 +242,33 @@ test("updates inline and dotted TOML with the same selection semantics", () => {
       expect(Bun.TOML.parse(readFileSync(path, "utf8"))).toEqual({
         model: { provider: "agy", model: "old, }", effort: "max", custom: ["a", "b"], by_agent: { codex: "initial", agy: "old, }" } },
       });
+    });
+  }
+});
+
+test("preserves extra tool rules and array comments when writing a model selection", () => {
+  const raw = ["  Bash(km get *) ", "Read", "Read"];
+  const single = "extra_allowed_tools = " + JSON.stringify(raw);
+  const multi = [
+    "extra_allowed_tools = [ # retain the original array", '  "  Bash(km get *) ", # command scope',
+    '  "Read",', '  "Read",', "] # tail comment",
+  ].join("\n");
+  const cases = [
+    { source: '[model]\nprovider = "claude"\n' + single + "\n", setting: single },
+    { source: '[model]\nprovider = "claude"\n' + multi + "\n", setting: multi },
+    { source: 'model = { provider = "claude", ' + single + " }\n", setting: single },
+    { source: 'model.provider = "claude"\nmodel.' + single + "\n", setting: "model." + single },
+  ];
+  for (const { source, setting } of cases) {
+    withBotToml(source, (botDir, path) => {
+      const selection = writeModelSelection(botDir, { model: "sonnet", effort: "high" });
+      expect(selection).toEqual({ provider: "claude", model: "sonnet", effort: "high" });
+      const updated = readFileSync(path, "utf8");
+      expect(updated).toContain(setting);
+      expect(Bun.TOML.parse(updated)).toEqual({
+        model: { ...selection, by_agent: { claude: "sonnet" }, extra_allowed_tools: raw },
+      });
+      expect(readBotSettings(botDir, "main").model.extra_allowed_tools).toEqual(["Bash(km get *)", "Read"]);
     });
   }
 });

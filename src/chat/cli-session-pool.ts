@@ -189,7 +189,7 @@ export class PersistentCliPool {
     return this.entries.size;
   }
 
-  warm(chatId: string, spec: PersistentSessionSpec, onlyIfMissing = false): void {
+  warm(chatId: string, spec: PersistentSessionSpec, _onlyIfMissing = false): void {
     const slot = chatSlot(chatId, spec.botId);
     const key = sessionKey(spec);
     const existing = this.entries.get(slot);
@@ -197,7 +197,8 @@ export class PersistentCliPool {
       if (!existing.busy) this.touchIdle(existing);
       return;
     }
-    if (existing?.busy || (onlyIfMissing && existing?.proc.alive)) return;
+    if (existing?.busy) return;
+    // Even a warmup requested only for missing sessions must replace a stale idle spec.
     if (existing) this.evict(slot);
     const entry = this.spawnEntry(slot, key, spec);
     if (spec.kind === "codex-app-server") {

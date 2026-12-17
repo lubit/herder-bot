@@ -80,6 +80,7 @@ pub enum PersistentSpecKind {
     ClaudeStream {
         strict_mcp: bool,
         mcp_config_path: Option<PathBuf>,
+        extra_allowed_tools: Vec<String>,
         extra_args: Vec<String>,
         frozen_prefix: String,
     },
@@ -151,6 +152,7 @@ impl PersistentSessionSpec {
             PersistentSpecKind::ClaudeStream {
                 strict_mcp,
                 mcp_config_path,
+                extra_allowed_tools,
                 extra_args,
                 frozen_prefix,
             } => {
@@ -161,6 +163,7 @@ impl PersistentSessionSpec {
                     &self.effort,
                     *strict_mcp,
                     mcp_config_path.as_deref(),
+                    extra_allowed_tools,
                     extra_args,
                 ));
             }

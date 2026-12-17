@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -15,6 +15,9 @@ use crate::{CoreError, CoreResult};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 180_000;
 pub const DEFAULT_SESSION_IDLE_MS: u64 = 1_800_000;
+pub const MAX_EXTRA_ALLOWED_TOOLS_COUNT: usize = 32;
+pub const MAX_EXTRA_ALLOWED_TOOL_BYTES: usize = 512;
+pub const MAX_EXTRA_ALLOWED_TOOLS_TOTAL_BYTES: usize = 8192;
 
 const ALLOWED_CLI_CREDENTIAL_KEYS: &[&str] = &[
     "ANTHROPIC_API_KEY",
@@ -87,6 +90,8 @@ pub struct ModelConfig {
     pub by_agent: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub strict_mcp: bool,
+    #[serde(default)]
+    pub extra_allowed_tools: Vec<String>,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default = "default_session_idle_ms")]
@@ -103,6 +108,7 @@ impl Default for ModelConfig {
             effort: String::new(),
             by_agent: BTreeMap::new(),
             strict_mcp: true,
+            extra_allowed_tools: Vec::new(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
             session_idle_ms: DEFAULT_SESSION_IDLE_MS,
             env: BTreeMap::new(),
@@ -408,6 +414,140 @@ pub fn read_bot_file(path: &Path) -> CoreResult<Option<String>> {
     read_bot_file_under(root, path)
 }
 
+fn is_valid_tool_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'*' | b':' | b'-'))
+}
+
+pub fn normalize_extra_allowed_tools(raw: &[String]) -> CoreResult<Vec<String>> {
+    if raw.len() > MAX_EXTRA_ALLOWED_TOOLS_COUNT {
+        return Err(CoreError::InvalidInput(format!(
+            "Invalid model.extra_allowed_tools: at most {MAX_EXTRA_ALLOWED_TOOLS_COUNT} entries are allowed (got {})",
+            raw.len()
+        )));
+    }
+
+    let mut out = Vec::with_capacity(raw.len());
+    let mut seen = HashSet::with_capacity(raw.len());
+
+    for entry in raw {
+        let trimmed = entry.trim_matches(' ');
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "Invalid model.extra_allowed_tools entry: must not be empty".to_string(),
+            ));
+        }
+        if trimmed.len() > MAX_EXTRA_ALLOWED_TOOL_BYTES {
+            return Err(CoreError::InvalidInput(format!(
+                "Invalid model.extra_allowed_tools entry: exceeds {MAX_EXTRA_ALLOWED_TOOL_BYTES} bytes"
+            )));
+        }
+        if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f || b == b',') {
+            return Err(CoreError::InvalidInput(format!(
+                "Invalid model.extra_allowed_tools entry: commas and ASCII control characters are not allowed ({trimmed:?})"
+            )));
+        }
+
+        if let Some(open_idx) = trimmed.find('(') {
+            let name = &trimmed[..open_idx];
+            if !is_valid_tool_name(name) || !trimmed.ends_with(')') {
+                return Err(CoreError::InvalidInput(format!(
+                    "Invalid model.extra_allowed_tools entry syntax: {trimmed}"
+                )));
+            }
+            let spec = &trimmed[open_idx + 1..trimmed.len() - 1];
+            if spec.trim_matches(' ').is_empty() {
+                return Err(CoreError::InvalidInput(format!(
+                    "Invalid model.extra_allowed_tools entry: empty specifier in {trimmed}"
+                )));
+            }
+            let mut depth: i32 = 0;
+            for b in spec.bytes() {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth < 0 {
+                            return Err(CoreError::InvalidInput(format!(
+                                "Invalid model.extra_allowed_tools entry: unbalanced parentheses in {trimmed}"
+                            )));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if depth != 0 {
+                return Err(CoreError::InvalidInput(format!(
+                    "Invalid model.extra_allowed_tools entry: unbalanced parentheses in {trimmed}"
+                )));
+            }
+
+            if name == "Bash" {
+                if spec.chars().all(|c| matches!(c, '*' | ':' | ' ')) {
+                    return Err(CoreError::InvalidInput(format!(
+                        "Invalid model.extra_allowed_tools entry: overly broad Bash wildcard is not allowed ({trimmed})"
+                    )));
+                }
+                if spec.contains(';')
+                    || spec.contains("&&")
+                    || spec.contains("||")
+                    || spec.contains('|')
+                    || spec.contains('`')
+                    || spec.contains("$(")
+                    || spec.contains('>')
+                    || spec.contains('<')
+                {
+                    return Err(CoreError::InvalidInput(format!(
+                        "Invalid model.extra_allowed_tools entry: shell chaining or redirection operators are not allowed ({trimmed})"
+                    )));
+                }
+            }
+        } else {
+            if !is_valid_tool_name(trimmed) {
+                return Err(CoreError::InvalidInput(format!(
+                    "Invalid model.extra_allowed_tools entry syntax: {trimmed}"
+                )));
+            }
+            if trimmed == "Bash" {
+                return Err(CoreError::InvalidInput(
+                    "Invalid model.extra_allowed_tools entry: bare Bash is not allowed; scope it like Bash(km get *)"
+                        .to_string(),
+                ));
+            }
+        }
+
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+
+    let total_bytes: usize =
+        out.iter().map(String::len).sum::<usize>() + out.len().saturating_sub(1);
+    if total_bytes > MAX_EXTRA_ALLOWED_TOOLS_TOTAL_BYTES {
+        return Err(CoreError::InvalidInput(format!(
+            "Invalid model.extra_allowed_tools: comma-joined list exceeds {MAX_EXTRA_ALLOWED_TOOLS_TOTAL_BYTES} bytes (got {total_bytes})"
+        )));
+    }
+
+    Ok(out)
+}
+
+pub fn validate_bot_extra_allowed_tools(
+    bot_id: &str,
+    extra_allowed_tools: &[String],
+) -> CoreResult<()> {
+    if bot_id != "main" && !extra_allowed_tools.is_empty() {
+        return Err(CoreError::InvalidInput(format!(
+            "model.extra_allowed_tools is only supported for the main bot (bot_id={bot_id})"
+        )));
+    }
+    Ok(())
+}
+
 pub fn read_bot_settings(bot_dir: &Path) -> CoreResult<BotSettings> {
     let raw = read_bot_file(&bot_dir.join("bot.toml"))?.unwrap_or_default();
     let mut settings: BotSettings = toml::from_str(&raw)
@@ -426,6 +566,8 @@ pub fn read_bot_settings(bot_dir: &Path) -> CoreResult<BotSettings> {
             settings.model.effort
         )));
     }
+    settings.model.extra_allowed_tools =
+        normalize_extra_allowed_tools(&settings.model.extra_allowed_tools)?;
     settings.model.timeout_ms = settings.model.timeout_ms.clamp(1_000, 2_147_483_647);
     settings.model.session_idle_ms = settings.model.session_idle_ms.clamp(1_000, 3_600_000);
     settings.model.env.retain(|k, v| {
@@ -556,6 +698,7 @@ pub fn load_bot_config(
     }
 
     let bot = read_bot_settings(&bot_dir)?;
+    validate_bot_extra_allowed_tools(bot_id, &bot.model.extra_allowed_tools)?;
     let home = match bot.home.as_deref() {
         Some(rel) => bot_dir.join(rel),
         None => bot_dir.clone(),
@@ -575,6 +718,7 @@ pub fn load_bot_config(
 
 pub fn describe_bot(bot_dir: &Path, bot_id: &str) -> CoreResult<BotDescriptor> {
     let settings = read_bot_settings(bot_dir)?;
+    validate_bot_extra_allowed_tools(bot_id, &settings.model.extra_allowed_tools)?;
     let soul = read_bot_file(&bot_dir.join("SOUL.md"))?
         .unwrap_or_default()
         .trim()
@@ -1069,6 +1213,7 @@ pub fn write_model_selection(
     if normalize_provider_id(&reparsed.model.provider) != next_sel.provider
         || reparsed.model.model != next_sel.model
         || reparsed.model.effort != next_sel.effort
+        || reparsed.model.extra_allowed_tools != current_settings.model.extra_allowed_tools
     {
         return Err(CoreError::Internal(
             "Updated bot.toml did not preserve expected [model] fields".to_string(),
@@ -1179,5 +1324,241 @@ secrets = [\"top-secret\"]
         assert!(matches!(esc, CoreError::InvalidInput(_)));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalize_extra_allowed_tools_validates_syntax_limits_and_dedups() {
+        // Valid rules, ASCII space trimming, balanced nested parens, and order-preserving dedup.
+        let valid = vec![
+            " Bash(km --version) ".to_string(),
+            "Bash(km get *)".to_string(),
+            "Read".to_string(),
+            "mcp__herdr-bot__*".to_string(),
+            "WebFetch(domain:example.com)".to_string(),
+            "Bash(km get (v1))".to_string(),
+            "Bash(km --version)".to_string(),
+        ];
+        assert_eq!(
+            normalize_extra_allowed_tools(&valid).unwrap(),
+            vec![
+                "Bash(km --version)",
+                "Bash(km get *)",
+                "Read",
+                "mcp__herdr-bot__*",
+                "WebFetch(domain:example.com)",
+                "Bash(km get (v1))",
+            ]
+        );
+
+        // Max count boundary: 32 allowed, 33 rejected.
+        let thirty_two: Vec<String> = (0..MAX_EXTRA_ALLOWED_TOOLS_COUNT)
+            .map(|i| format!("Bash(km get {i})"))
+            .collect();
+        assert_eq!(
+            normalize_extra_allowed_tools(&thirty_two).unwrap().len(),
+            MAX_EXTRA_ALLOWED_TOOLS_COUNT
+        );
+        let mut thirty_three = thirty_two.clone();
+        thirty_three.push("Bash(km get 32)".to_string());
+        assert!(matches!(
+            normalize_extra_allowed_tools(&thirty_three),
+            Err(CoreError::InvalidInput(_))
+        ));
+
+        // Single-item byte limit: 512 allowed, 513 rejected.
+        let prefix = "Bash(km get ";
+        let exact_512 = format!("{prefix}{})", "a".repeat(MAX_EXTRA_ALLOWED_TOOL_BYTES - prefix.len() - 1));
+        assert_eq!(exact_512.len(), MAX_EXTRA_ALLOWED_TOOL_BYTES);
+        assert!(normalize_extra_allowed_tools(&[exact_512]).is_ok());
+        let over_512 = format!("{prefix}{})", "a".repeat(MAX_EXTRA_ALLOWED_TOOL_BYTES - prefix.len()));
+        assert_eq!(over_512.len(), MAX_EXTRA_ALLOWED_TOOL_BYTES + 1);
+        assert!(matches!(
+            normalize_extra_allowed_tools(&[over_512]),
+            Err(CoreError::InvalidInput(_))
+        ));
+
+        // Total comma-joined byte limit: 8192 allowed, 8193 rejected.
+        // 16 entries * 511 + 15 commas = 8176 + 15 = 8191; make last entry 512 -> 8192 exact.
+        let mut total_8192: Vec<String> = (0..15)
+            .map(|i| {
+                let p = format!("Bash(km g{i:02} ");
+                format!("{p}{})", "x".repeat(511 - p.len() - 1))
+            })
+            .collect();
+        let last_p = "Bash(km g15 ";
+        total_8192.push(format!("{last_p}{})", "x".repeat(512 - last_p.len() - 1)));
+        let joined_len = normalize_extra_allowed_tools(&total_8192)
+            .unwrap()
+            .join(",")
+            .len();
+        assert_eq!(joined_len, MAX_EXTRA_ALLOWED_TOOLS_TOTAL_BYTES);
+
+        let mut total_over = total_8192;
+        total_over.push("Read".to_string());
+        assert!(matches!(
+            normalize_extra_allowed_tools(&total_over),
+            Err(CoreError::InvalidInput(_))
+        ));
+
+        // Invalid syntax, smuggling, control chars, bare Bash, wildcards, shell operators.
+        let rejected = [
+            "",
+            "   ",
+            "Read,Write",
+            "Bash(km get a,b)",
+            "\tRead",
+            "Read\n",
+            "Bash(km\rget)",
+            "Read\0",
+            "Read\x7f",
+            "--dangerously-skip-permissions",
+            "-p",
+            "*",
+            "123Tool",
+            "Read/Write",
+            "Bash()",
+            "Bash(   )",
+            "WebFetch(  )",
+            "Bash(km get *",
+            "Bash(km get *))",
+            "Bash(km (get *)",
+            "Read)",
+            "Bash(km get *) Write",
+            "Bash(km get *) Write(foo)",
+            "Bash",
+            " Bash ",
+            "Bash(*)",
+            "Bash(:*)",
+            "Bash(**)",
+            "Bash( * )",
+            "Bash( : * )",
+            "Bash(km get 1; rm -rf /)",
+            "Bash(km get 1 && rm -rf /)",
+            "Bash(km get 1 || true)",
+            "Bash(km get 1 | cat)",
+            "Bash(km get `id`)",
+            "Bash(km get $(id))",
+            "Bash(km get 1 > /tmp/out)",
+            "Bash(km get 1 < /tmp/in)",
+        ];
+        for bad in rejected {
+            let res = normalize_extra_allowed_tools(&[bad.to_string()]);
+            assert!(
+                matches!(res, Err(CoreError::InvalidInput(_))),
+                "expected InvalidInput for {bad:?}, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_main_bot_rejects_non_empty_extra_allowed_tools() {
+        let root = std::env::temp_dir().join(format!("herdr-nonmain-tools-{}", Uuid::new_v4()));
+        let state_dir = root.join("state");
+        let config_dir = root.join("config");
+        let main_dir = config_dir.join("bots/main");
+        let ops_dir = config_dir.join("bots/ops");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&main_dir).unwrap();
+        fs::create_dir_all(&ops_dir).unwrap();
+
+        // Main bot with valid extra_allowed_tools succeeds.
+        fs::write(
+            main_dir.join("bot.toml"),
+            "[model]\nprovider = \"claude\"\nextra_allowed_tools = [\"Bash(km --version)\", \"Bash(km get *)\"]\n",
+        )
+        .unwrap();
+        let main_cfg = load_bot_config(&config_dir, &state_dir, "main").unwrap();
+        assert_eq!(
+            main_cfg.bot.model.extra_allowed_tools,
+            vec!["Bash(km --version)", "Bash(km get *)"]
+        );
+
+        // Non-main bot with empty extra_allowed_tools succeeds.
+        fs::write(
+            ops_dir.join("bot.toml"),
+            "name = \"ops\"\n[model]\nextra_allowed_tools = []\n",
+        )
+        .unwrap();
+        assert!(load_bot_config(&config_dir, &state_dir, "ops").is_ok());
+        assert!(describe_bot(&ops_dir, "ops").is_ok());
+
+        // Non-main bot with non-empty extra_allowed_tools is rejected in both load_bot_config & describe_bot.
+        fs::write(
+            ops_dir.join("bot.toml"),
+            "name = \"ops\"\n[model]\nextra_allowed_tools = [\"Bash(km --version)\"]\n",
+        )
+        .unwrap();
+        let err_load = load_bot_config(&config_dir, &state_dir, "ops").unwrap_err();
+        assert!(matches!(err_load, CoreError::InvalidInput(_)));
+        let msg_load = err_load.to_string();
+        assert!(msg_load.contains("model.extra_allowed_tools"), "got {msg_load}");
+        assert!(msg_load.contains("main"), "got {msg_load}");
+
+        let err_desc = describe_bot(&ops_dir, "ops").unwrap_err();
+        assert!(matches!(err_desc, CoreError::InvalidInput(_)));
+        assert!(err_desc.to_string().contains("model.extra_allowed_tools"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_model_selection_preserves_extra_allowed_tools_in_all_toml_forms() {
+        let dir = std::env::temp_dir().join(format!("herdr-extra-tools-write-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let patch = ModelSelectionPatch {
+            provider: Some("claude".into()),
+            model: Some("sonnet".into()),
+            effort: Some("high".into()),
+        };
+
+        // 1. Single-line array under [model].
+        fs::write(
+            dir.join("bot.toml"),
+            "[model]\nprovider = \"codex\"\nextra_allowed_tools = [\"Bash(km --version)\", \"Bash(km get *)\"]\n",
+        )
+        .unwrap();
+        write_model_selection(&dir, &patch).unwrap();
+        let parsed1 = read_bot_settings(&dir).unwrap();
+        assert_eq!(parsed1.model.provider, "claude");
+        assert_eq!(
+            parsed1.model.extra_allowed_tools,
+            vec!["Bash(km --version)", "Bash(km get *)"]
+        );
+
+        // 2. Multi-line commented array under [model].
+        let multiline = "\
+[model]
+provider = \"codex\"
+extra_allowed_tools = [
+  # version check
+  \"Bash(km --version)\",
+  # read-only doc fetch
+  \"Bash(km get *)\",
+]
+";
+        fs::write(dir.join("bot.toml"), multiline).unwrap();
+        write_model_selection(&dir, &patch).unwrap();
+        let raw2 = fs::read_to_string(dir.join("bot.toml")).unwrap();
+        assert!(raw2.contains("# version check"));
+        assert!(raw2.contains("# read-only doc fetch"));
+        let parsed2 = read_bot_settings(&dir).unwrap();
+        assert_eq!(
+            parsed2.model.extra_allowed_tools,
+            vec!["Bash(km --version)", "Bash(km get *)"]
+        );
+
+        // 3. Inline [model] table.
+        let inline = "model = { provider = \"codex\", extra_allowed_tools = [\"Bash(km --version)\", \"Bash(km search *)\"] }\n";
+        fs::write(dir.join("bot.toml"), inline).unwrap();
+        write_model_selection(&dir, &patch).unwrap();
+        let parsed3 = read_bot_settings(&dir).unwrap();
+        assert_eq!(parsed3.model.provider, "claude");
+        assert_eq!(
+            parsed3.model.extra_allowed_tools,
+            vec!["Bash(km --version)", "Bash(km search *)"]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

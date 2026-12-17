@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -21,8 +23,9 @@ use crate::agents::{
 use crate::config::{
     BotAgentLaunchConfig, BotConfig, BotDescriptor, ModelConfig, bot_cli_environment,
     collect_runtime_secrets, describe_bot, is_valid_bot_id, load_bot_config,
-    merge_model_selection_patch, read_bot_file_bytes_under, read_bot_file_under,
-    resolve_gateway_config, resolve_model_config, write_model_selection,
+    merge_model_selection_patch, normalize_extra_allowed_tools, read_bot_file_bytes_under,
+    read_bot_file_under, read_bot_settings, resolve_gateway_config, resolve_model_config,
+    validate_bot_extra_allowed_tools, write_model_selection,
 };
 use crate::db::{
     ChatRow, DbHandle, EnsureChatParams, FrozenPrefixDbSnapshot, PublishedMemoryRev, now_ms,
@@ -80,7 +83,11 @@ fn short_hash(value: &str) -> String {
     full.chars().take(16).collect()
 }
 
-fn compute_permission_scope_hash(desc: &BotDescriptor) -> String {
+fn compute_permission_scope_hash(
+    desc: &BotDescriptor,
+    effective_extra_allowed_tools: &[String],
+    strict_mcp: bool,
+) -> String {
     let allowed_repos: Option<Vec<String>> = desc
         .allowed_repos
         .as_ref()
@@ -91,8 +98,67 @@ fn compute_permission_scope_hash(desc: &BotDescriptor) -> String {
         "allowedRepos": allowed_repos,
         "allowedTools": desc.allowed_tools,
         "canDelegateTo": desc.can_delegate_to,
+        "extraAllowedTools": effective_extra_allowed_tools,
+        "strictMcp": strict_mcp,
     });
     short_hash(&v.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BotTomlVersion {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mode: u32,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+fn stat_bot_toml_version(path: &Path) -> Option<BotTomlVersion> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        Some(BotTomlVersion {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mode: meta.mode(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+            .unwrap_or((0, 0));
+        Some(BotTomlVersion {
+            dev: 0,
+            ino: 0,
+            len: meta.len(),
+            mode: 0,
+            mtime: mtime.0,
+            mtime_nsec: mtime.1,
+            ctime: 0,
+            ctime_nsec: 0,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ModelRuntimeState {
+    config: ModelConfig,
+    disk_selection: ModelSelection,
+    disk_by_agent: BTreeMap<String, String>,
+    file_version: Option<BotTomlVersion>,
+    config_error: Option<String>,
 }
 
 fn compute_mcp_config_hash(mcp_path: Option<&Path>) -> String {
@@ -127,20 +193,20 @@ fn resolve_home_dir(env: &BTreeMap<String, String>) -> PathBuf {
 
 pub struct ProviderRegistry {
     pub bot_id: String,
+    bot_dir: PathBuf,
+    bot_descriptor: BotDescriptor,
+    env_model_override: bool,
     pub cwd: PathBuf,
     home_dir: PathBuf,
     base_env: BTreeMap<String, String>,
     pub secrets: Vec<String>,
     bot_agents: BTreeMap<String, BotAgentLaunchConfig>,
     allow_shell_launcher: bool,
-    strict_mcp: bool,
     mcp_config_path: Option<PathBuf>,
-    permission_scope_hash: String,
-    timeout_ms: u64,
     gateway_configured: bool,
     gateway_models: Vec<String>,
     pub pool: PersistentCliPool,
-    model_state: StdMutex<ModelConfig>,
+    model_state: StdMutex<ModelRuntimeState>,
 }
 
 impl ProviderRegistry {
@@ -152,8 +218,28 @@ impl ProviderRegistry {
         let cli_env_map = bot_cli_environment(bot_cfg, &core.env);
         let base_env: BTreeMap<String, String> = cli_env_map.into_iter().collect();
         let secrets = collect_runtime_secrets(bot_cfg, &core.env);
-        let initial_model =
-            resolve_model_config(bot_cfg.bot.model.clone(), &core.env, &bot_cfg.bot_id)?;
+        let env_model_override = bot_cfg.bot_id == "main"
+            && core
+                .env
+                .get("HERDR_BOT_MODEL")
+                .map(|s| s.trim())
+                .is_some_and(|s| !s.is_empty());
+
+        let mut raw_model = bot_cfg.bot.model.clone();
+        raw_model.extra_allowed_tools =
+            normalize_extra_allowed_tools(&raw_model.extra_allowed_tools)?;
+        validate_bot_extra_allowed_tools(&bot_cfg.bot_id, &raw_model.extra_allowed_tools)?;
+        if bot_cfg.bot_id != "main" {
+            raw_model.extra_allowed_tools.clear();
+        }
+        let disk_selection = ModelSelection {
+            provider: raw_model.provider.clone(),
+            model: raw_model.model.clone(),
+            effort: raw_model.effort.clone(),
+        };
+        let disk_by_agent = raw_model.by_agent.clone();
+        let initial_model = resolve_model_config(raw_model, &core.env, &bot_cfg.bot_id)?;
+        let file_version = stat_bot_toml_version(&bot_cfg.bot_dir.join("bot.toml"));
         let idle_ttl = Duration::from_millis(initial_model.session_idle_ms);
         let pool = PersistentCliPool::new(
             idle_ttl,
@@ -178,28 +264,112 @@ impl ProviderRegistry {
 
         Ok(Self {
             bot_id: bot_cfg.bot_id.clone(),
+            bot_dir: bot_cfg.bot_dir.clone(),
+            bot_descriptor: desc.clone(),
+            env_model_override,
             cwd: core.cwd.clone(),
             home_dir,
             base_env,
             secrets,
             bot_agents: bot_cfg.bot.agents.clone(),
             allow_shell_launcher,
-            strict_mcp: initial_model.strict_mcp,
             mcp_config_path,
-            permission_scope_hash: compute_permission_scope_hash(desc),
-            timeout_ms: initial_model.timeout_ms,
             gateway_configured,
             gateway_models,
             pool,
-            model_state: StdMutex::new(initial_model),
+            model_state: StdMutex::new(ModelRuntimeState {
+                config: initial_model,
+                disk_selection,
+                disk_by_agent,
+                file_version,
+                config_error: None,
+            }),
         })
     }
 
-    pub fn model_config_snapshot(&self) -> ModelConfig {
+    pub fn refresh_bot_settings_from_disk(&self) {
+        let toml_path = self.bot_dir.join("bot.toml");
+        let current_version = stat_bot_toml_version(&toml_path);
+
+        let needs_reload = {
+            let Ok(guard) = self.model_state.lock() else {
+                return;
+            };
+            guard.file_version != current_version
+        };
+        if !needs_reload {
+            return;
+        }
+
+        let loaded = read_bot_settings(&self.bot_dir).and_then(|settings| {
+            validate_bot_extra_allowed_tools(&self.bot_id, &settings.model.extra_allowed_tools)?;
+            Ok(settings)
+        });
+
+        let Ok(mut guard) = self.model_state.lock() else {
+            return;
+        };
+        guard.file_version = current_version;
+
+        match loaded {
+            Ok(settings) => {
+                guard.config_error = None;
+                let next_disk_sel = ModelSelection {
+                    provider: settings.model.provider.clone(),
+                    model: settings.model.model.clone(),
+                    effort: settings.model.effort.clone(),
+                };
+                let next_disk_by_agent = settings.model.by_agent.clone();
+
+                // Always refresh extra_allowed_tools & strict_mcp even when HERDR_BOT_MODEL is set.
+                guard.config.extra_allowed_tools = if self.bot_id == "main" {
+                    settings.model.extra_allowed_tools
+                } else {
+                    Vec::new()
+                };
+                guard.config.strict_mcp = settings.model.strict_mcp;
+                guard.config.timeout_ms = settings.model.timeout_ms;
+                guard.config.session_idle_ms = settings.model.session_idle_ms;
+
+                if !self.env_model_override {
+                    if guard.disk_selection != next_disk_sel {
+                        guard.config.provider = next_disk_sel.provider.clone();
+                        guard.config.model = next_disk_sel.model.clone();
+                        guard.config.effort = next_disk_sel.effort.clone();
+                    }
+                    if guard.disk_by_agent != next_disk_by_agent {
+                        guard.config.by_agent = next_disk_by_agent.clone();
+                    }
+                }
+                guard.disk_selection = next_disk_sel;
+                guard.disk_by_agent = next_disk_by_agent;
+            }
+            Err(err) => {
+                let msg = redact_text(&err.to_string(), &self.secrets);
+                eprintln!(
+                    "[herdr-bot] failed to reload bot.toml for bot={}: {msg}",
+                    self.bot_id
+                );
+                guard.config_error = Some(msg);
+            }
+        }
+    }
+
+    fn model_runtime_snapshot(&self) -> (ModelConfig, Option<String>) {
+        self.refresh_bot_settings_from_disk();
         self.model_state
             .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+            .map(|g| (g.config.clone(), g.config_error.clone()))
+            .unwrap_or_else(|_| {
+                (
+                    ModelConfig::default(),
+                    Some("model_state mutex poisoned".to_string()),
+                )
+            })
+    }
+
+    pub fn model_config_snapshot(&self) -> ModelConfig {
+        self.model_runtime_snapshot().0
     }
 
     pub fn active_selection(&self) -> ModelSelection {
@@ -333,10 +503,12 @@ impl ProviderRegistry {
             .model_state
             .lock()
             .map_err(|_| CoreError::Internal("model_state mutex poisoned".to_string()))?;
-        guard.provider = next_sel.provider.clone();
-        guard.model = next_sel.model.clone();
-        guard.effort = next_sel.effort.clone();
-        guard.by_agent = next_by_agent;
+        guard.config.provider = next_sel.provider.clone();
+        guard.config.model = next_sel.model.clone();
+        guard.config.effort = next_sel.effort.clone();
+        guard.config.by_agent = next_by_agent.clone();
+        guard.disk_selection = next_sel.clone();
+        guard.disk_by_agent = next_by_agent;
         Ok(next_sel)
     }
 
@@ -395,7 +567,7 @@ impl ProviderRegistry {
             }
         }
 
-        Ok((provider, model, effort, self.timeout_ms))
+        Ok((provider, model, effort, base.timeout_ms))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -411,6 +583,18 @@ impl ProviderRegistry {
         if !matches!(provider, "codex" | "claude" | "claude-carbon" | "agy") {
             return Ok(None);
         }
+        let (model_cfg, config_error) = self.model_runtime_snapshot();
+        if matches!(provider, "claude" | "claude-carbon")
+            && let Some(ref err_msg) = config_error
+        {
+            return Err(CoreError::InvalidInput(err_msg.clone()));
+        }
+        let effective_extra_allowed_tools = if self.bot_id == "main" {
+            model_cfg.extra_allowed_tools.clone()
+        } else {
+            Vec::new()
+        };
+
         let discovery = self.discover();
         let Some(launch) = discovery.launches.get(provider) else {
             return Err(CoreError::Unavailable {
@@ -436,17 +620,28 @@ impl ProviderRegistry {
             "codex" => PersistentSpecKind::CodexAppServer {
                 frozen_prefix: frozen_prefix.to_string(),
             },
-            "claude" | "claude-carbon" => PersistentSpecKind::ClaudeStream {
-                strict_mcp: self.strict_mcp,
-                mcp_config_path: self.mcp_config_path.clone(),
-                extra_args,
-                frozen_prefix: frozen_prefix.to_string(),
-            },
+            "claude" | "claude-carbon" => {
+                if let Some(err_msg) = config_error {
+                    return Err(CoreError::InvalidInput(err_msg));
+                }
+                PersistentSpecKind::ClaudeStream {
+                    strict_mcp: model_cfg.strict_mcp,
+                    mcp_config_path: self.mcp_config_path.clone(),
+                    extra_allowed_tools: effective_extra_allowed_tools.clone(),
+                    extra_args,
+                    frozen_prefix: frozen_prefix.to_string(),
+                }
+            }
             "agy" => PersistentSpecKind::AgyStream { extra_args },
             _ => return Ok(None),
         };
 
         let mcp_hash = compute_mcp_config_hash(self.mcp_config_path.as_deref());
+        let permission_scope_hash = compute_permission_scope_hash(
+            &self.bot_descriptor,
+            &effective_extra_allowed_tools,
+            model_cfg.strict_mcp,
+        );
         Ok(Some(PersistentSessionSpec {
             bot_id: self.bot_id.clone(),
             provider: provider.to_string(),
@@ -462,7 +657,7 @@ impl ProviderRegistry {
             context_epoch,
             prefix_hash: prefix_hash.to_string(),
             mcp_config_hash: mcp_hash,
-            permission_scope_hash: self.permission_scope_hash.clone(),
+            permission_scope_hash,
             kind,
         }))
     }
@@ -2554,7 +2749,10 @@ for raw in sys.stdin:
             state_dir: state_dir.clone(),
             config_dir: config_dir.clone(),
             cwd: root.clone(),
-            env: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            env: BTreeMap::from([
+                ("HOME".into(), root.display().to_string()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+            ]),
         };
         let db = DbHandle::open_in_memory().unwrap();
         let (wakeups, _) = broadcast::channel(16);
@@ -2763,7 +2961,10 @@ for raw in sys.stdin:
             state_dir: state_dir.clone(),
             config_dir: config_dir.clone(),
             cwd: root.clone(),
-            env: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            env: BTreeMap::from([
+                ("HOME".into(), root.display().to_string()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+            ]),
         };
         let db = DbHandle::open_in_memory().unwrap();
         let (wakeups, _) = broadcast::channel(16);
@@ -3285,6 +3486,367 @@ for raw in sys.stdin:
                 ..
             }
         ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn provider_registry_hot_reloads_extra_allowed_tools_rebuilds_session_and_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("herdr-hotreload-tools-{}", uuid::Uuid::new_v4()));
+        let state_dir = root.join("state");
+        let config_dir = root.join("config");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let mock_claude = bin_dir.join("mock-claude.py");
+        fs::write(
+            &mock_claude,
+            r#"#!/usr/bin/env python3
+import json, os, sys
+pid = os.getpid()
+argv_json = json.dumps(sys.argv[1:])
+print(json.dumps({"type": "system", "subtype": "init", "model": "sonnet"}), flush=True)
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    reply = f"pid={pid} argv={argv_json}"
+    print(json.dumps({"type": "assistant", "message": {"model": "sonnet", "content": [{"type": "text", "text": reply}]}}), flush=True)
+    print(json.dumps({"type": "result", "result": reply}), flush=True)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mock_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let main_bot_dir = config_dir.join("bots/main");
+        fs::create_dir_all(&main_bot_dir).unwrap();
+        let dlp_secret = "super-secret-dlp-token-999";
+        let write_bot_toml = |extra_toml: &str, strict_mcp: bool| {
+            fs::write(
+                main_bot_dir.join("bot.toml"),
+                format!(
+                    "allow_shell_launcher = false\n[model]\nprovider = \"claude\"\nmodel = \"sonnet\"\nstrict_mcp = {strict_mcp}\n{extra_toml}\n[dlp]\nsecrets = [\"{dlp_secret}\"]\n\n[agents.claude]\ncommand = \"{}\"\nprotocol = \"claude\"\n",
+                    mock_claude.display()
+                ),
+            )
+            .unwrap();
+        };
+
+        write_bot_toml("extra_allowed_tools = [\"Bash(km --version)\"]\n", true);
+
+        let core = CoreConfig {
+            state_dir: state_dir.clone(),
+            config_dir: config_dir.clone(),
+            cwd: root.clone(),
+            env: BTreeMap::from([
+                ("HOME".into(), root.display().to_string()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+            ]),
+        };
+        let bot_cfg = load_bot_config(&config_dir, &state_dir, "main").unwrap();
+        let desc = describe_bot(&bot_cfg.bot_dir, "main").unwrap();
+        let reg = ProviderRegistry::from_bot_config(&core, &bot_cfg, &desc).unwrap();
+
+        let reg_ref = &reg;
+        let run_turn = |turn_id: &str| {
+            let req = ModelStreamRequest {
+                chat_id: "chat-hot".to_string(),
+                turn_id: turn_id.to_string(),
+                turn_kind: "user".to_string(),
+                frozen_prefix: "SOUL".to_string(),
+                frozen_prefix_hash: "ph1".to_string(),
+                dynamic_context: String::new(),
+                history: vec![],
+                history_turn_ids: vec![],
+                previous_turn_id: None,
+                user_text: "ping".to_string(),
+                effort: None,
+            };
+            let cancel = CancelToken::new();
+            async move {
+                let mut reply = String::new();
+                reg_ref
+                    .stream_turn("claude", "sonnet", "", 1, &req, &[], &cancel, |chunk| {
+                        if let ModelStreamChunk::Delta { text } = chunk {
+                            reply.push_str(&text);
+                        }
+                    })
+                    .await
+                    .map(|()| reply)
+            }
+        };
+
+        // 1. Initial spec and turn 1.
+        let spec1 = reg
+            .build_persistent_spec("claude", "sonnet", "", 1, "SOUL", "ph1")
+            .unwrap()
+            .unwrap();
+        let key1 = spec1.session_key();
+        let reply1 = run_turn("t1").await.unwrap();
+        let pid1 = reg.pool.active_pid_for_chat("main", "chat-hot").await.unwrap();
+        assert!(reply1.contains("\"--tools\", \"Bash\""), "got {reply1}");
+        assert!(
+            reply1.contains("\"--allowedTools\", \"Bash(km --version)\""),
+            "got {reply1}"
+        );
+
+        // 2. Add another rule -> session_key changes and persistent process rebuilds with new argv.
+        write_bot_toml(
+            "extra_allowed_tools = [\"Bash(km --version)\", \"Bash(km get *)\"]\n",
+            true,
+        );
+        let spec2 = reg
+            .build_persistent_spec("claude", "sonnet", "", 1, "SOUL", "ph1")
+            .unwrap()
+            .unwrap();
+        let key2 = spec2.session_key();
+        assert_ne!(key1, key2, "adding extra_allowed_tools must change session_key");
+        let reply2 = run_turn("t2").await.unwrap();
+        let pid2 = reg.pool.active_pid_for_chat("main", "chat-hot").await.unwrap();
+        assert_ne!(pid1, pid2, "persistent process must rebuild after extra_allowed_tools change");
+        assert!(
+            reply2.contains("\"--allowedTools\", \"Bash(km --version),Bash(km get *)\""),
+            "got {reply2}"
+        );
+
+        // 3. Remove all rules -> session_key changes and process rebuilds with --tools "" and no --allowedTools.
+        write_bot_toml("extra_allowed_tools = []\n", true);
+        let spec3 = reg
+            .build_persistent_spec("claude", "sonnet", "", 1, "SOUL", "ph1")
+            .unwrap()
+            .unwrap();
+        let key3 = spec3.session_key();
+        assert_ne!(key2, key3, "clearing extra_allowed_tools must change session_key");
+        let reply3 = run_turn("t3").await.unwrap();
+        let pid3 = reg.pool.active_pid_for_chat("main", "chat-hot").await.unwrap();
+        assert_ne!(pid2, pid3);
+        assert!(reply3.contains("\"--tools\", \"\""), "got {reply3}");
+        assert!(!reply3.contains("--allowedTools"), "got {reply3}");
+
+        // 4. Edit to invalid rule -> fail-closed on build_persistent_spec, warm_chat_checked, and stream_turn!
+        write_bot_toml("extra_allowed_tools = [\"Bash(*)\"]\n", true);
+        let err = reg
+            .build_persistent_spec("claude", "sonnet", "", 1, "SOUL", "ph1")
+            .unwrap_err();
+        assert!(
+            matches!(err, CoreError::InvalidInput(_)),
+            "invalid hot-reloaded extra_allowed_tools must fail closed with InvalidInput, got {err:?}"
+        );
+        assert!(
+            !reg.warm_chat_checked("chat-hot", 1, "SOUL", "ph1", || true).await,
+            "warm_chat_checked must fail closed on invalid bot.toml"
+        );
+        let stream_err = run_turn("t4").await.unwrap_err();
+        assert!(matches!(stream_err, StreamError::Failed(_)));
+
+        // 4b. Corrupted bot.toml whose parse error snippet quotes a DLP secret must redact it.
+        fs::write(
+            main_bot_dir.join("bot.toml"),
+            format!("[model]\nprovider = \"claude\"\n[dlp]\nsecrets = [\"{dlp_secret}\n"),
+        )
+        .unwrap();
+        let corrupt_err = reg
+            .build_persistent_spec("claude", "sonnet", "", 1, "SOUL", "ph1")
+            .unwrap_err();
+        assert!(
+            matches!(corrupt_err, CoreError::InvalidInput(_)),
+            "corrupted bot.toml must fail closed with InvalidInput, got {corrupt_err:?}"
+        );
+        let corrupt_msg = corrupt_err.to_string();
+        assert!(
+            !corrupt_msg.contains(dlp_secret),
+            "config_error must never leak configured DLP secrets: {corrupt_msg}"
+        );
+        assert!(
+            corrupt_msg.contains("[REDACTED]"),
+            "corrupted TOML parse snippet should contain redacted placeholder: {corrupt_msg}"
+        );
+
+        // 5. Fix bot.toml -> automatic recovery and fresh process with updated rule!
+        write_bot_toml("extra_allowed_tools = [\"Bash(km search *)\"]\n", false);
+        let spec5 = reg
+            .build_persistent_spec("claude", "sonnet", "", 1, "SOUL", "ph1")
+            .unwrap()
+            .unwrap();
+        assert_ne!(spec5.session_key(), key3);
+        let reply5 = run_turn("t5").await.unwrap();
+        let pid5 = reg.pool.active_pid_for_chat("main", "chat-hot").await.unwrap();
+        assert_ne!(pid3, pid5);
+        assert!(
+            reply5.contains("\"--allowedTools\", \"Bash(km search *)\""),
+            "got {reply5}"
+        );
+        assert!(!reply5.contains("--strict-mcp-config"), "got {reply5}");
+
+        // 6. Changing strict_mcp alone changes permission_scope_hash / session_key.
+        write_bot_toml("extra_allowed_tools = [\"Bash(km search *)\"]\n", true);
+        let spec6 = reg
+            .build_persistent_spec("claude", "sonnet", "", 1, "SOUL", "ph1")
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            spec6.permission_scope_hash, spec5.permission_scope_hash,
+            "strict_mcp change must alter permission_scope_hash"
+        );
+
+        reg.pool.dispose_all().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn provider_registry_reloads_extra_allowed_tools_even_when_herdr_bot_model_is_set() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("herdr-env-override-tools-{}", uuid::Uuid::new_v4()));
+        let state_dir = root.join("state");
+        let config_dir = root.join("config");
+        let bin_dir = root.join("bin");
+        let main_bot_dir = config_dir.join("bots/main");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&main_bot_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let mock_claude = bin_dir.join("mock-claude.sh");
+        fs::write(&mock_claude, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&mock_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            main_bot_dir.join("bot.toml"),
+            format!(
+                "allow_shell_launcher = false\n[model]\nprovider = \"codex\"\nmodel = \"gpt-5.4\"\nstrict_mcp = true\nextra_allowed_tools = [\"Bash(km --version)\"]\n\n[agents.claude]\ncommand = \"{}\"\nprotocol = \"claude\"\n",
+                mock_claude.display()
+            ),
+        )
+        .unwrap();
+
+        let core = CoreConfig {
+            state_dir: state_dir.clone(),
+            config_dir: config_dir.clone(),
+            cwd: root.clone(),
+            env: BTreeMap::from([
+                ("HOME".into(), root.display().to_string()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("HERDR_BOT_MODEL".into(), "claude".into()),
+            ]),
+        };
+        let bot_cfg = load_bot_config(&config_dir, &state_dir, "main").unwrap();
+        let desc = describe_bot(&bot_cfg.bot_dir, "main").unwrap();
+        let reg = ProviderRegistry::from_bot_config(&core, &bot_cfg, &desc).unwrap();
+
+        assert_eq!(reg.active_selection().provider, "claude");
+        let spec1 = reg
+            .build_persistent_spec("claude", "", "", 1, "SOUL", "ph1")
+            .unwrap()
+            .unwrap();
+        match &spec1.kind {
+            PersistentSpecKind::ClaudeStream {
+                strict_mcp,
+                extra_allowed_tools,
+                ..
+            } => {
+                assert!(*strict_mcp);
+                assert_eq!(extra_allowed_tools, &vec!["Bash(km --version)".to_string()]);
+            }
+            other => panic!("expected ClaudeStream, got {other:?}"),
+        }
+
+        // Externally change provider, strict_mcp, and extra_allowed_tools on disk.
+        fs::write(
+            main_bot_dir.join("bot.toml"),
+            format!(
+                "allow_shell_launcher = false\n[model]\nprovider = \"agy\"\nmodel = \"gemini-4-neon-high\"\nstrict_mcp = false\nextra_allowed_tools = [\"Bash(km get *)\", \"Bash(km search *)\"]\n\n[agents.claude]\ncommand = \"{}\"\nprotocol = \"claude\"\n",
+                mock_claude.display()
+            ),
+        )
+        .unwrap();
+
+        // Provider/model remain protected by HERDR_BOT_MODEL, while extra_allowed_tools & strict_mcp hot-reload!
+        assert_eq!(reg.active_selection().provider, "claude");
+        assert_eq!(reg.active_selection().model, "");
+        let spec2 = reg
+            .build_persistent_spec("claude", "", "", 1, "SOUL", "ph1")
+            .unwrap()
+            .unwrap();
+        assert_ne!(spec1.session_key(), spec2.session_key());
+        match &spec2.kind {
+            PersistentSpecKind::ClaudeStream {
+                strict_mcp,
+                extra_allowed_tools,
+                ..
+            } => {
+                assert!(!*strict_mcp);
+                assert_eq!(
+                    extra_allowed_tools,
+                    &vec!["Bash(km get *)".to_string(), "Bash(km search *)".to_string()]
+                );
+            }
+            other => panic!("expected ClaudeStream, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_main_provider_registry_fails_closed_when_extra_allowed_tools_added_on_disk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("herdr-nonmain-hotreload-{}", uuid::Uuid::new_v4()));
+        let state_dir = root.join("state");
+        let config_dir = root.join("config");
+        let bin_dir = root.join("bin");
+        let ops_bot_dir = config_dir.join("bots/ops");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&ops_bot_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let mock_claude = bin_dir.join("mock-claude.sh");
+        fs::write(&mock_claude, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&mock_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            ops_bot_dir.join("bot.toml"),
+            format!(
+                "name = \"ops\"\n[model]\nprovider = \"claude\"\n\n[agents.claude]\ncommand = \"{}\"\nprotocol = \"claude\"\n",
+                mock_claude.display()
+            ),
+        )
+        .unwrap();
+
+        let core = CoreConfig {
+            state_dir: state_dir.clone(),
+            config_dir: config_dir.clone(),
+            cwd: root.clone(),
+            env: BTreeMap::from([
+                ("HOME".into(), root.display().to_string()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+            ]),
+        };
+        let ops_cfg = load_bot_config(&config_dir, &state_dir, "ops").unwrap();
+        let ops_desc = describe_bot(&ops_cfg.bot_dir, "ops").unwrap();
+        let reg = ProviderRegistry::from_bot_config(&core, &ops_cfg, &ops_desc).unwrap();
+        assert!(
+            reg.build_persistent_spec("claude", "", "", 1, "SOUL", "ph1")
+                .is_ok()
+        );
+
+        // Editing non-main bot.toml to add extra_allowed_tools must fail closed on reload.
+        fs::write(
+            ops_bot_dir.join("bot.toml"),
+            format!(
+                "name = \"ops\"\n[model]\nprovider = \"claude\"\nextra_allowed_tools = [\"Bash(km --version)\"]\n\n[agents.claude]\ncommand = \"{}\"\nprotocol = \"claude\"\n",
+                mock_claude.display()
+            ),
+        )
+        .unwrap();
+        let err = reg
+            .build_persistent_spec("claude", "", "", 1, "SOUL", "ph1")
+            .unwrap_err();
+        assert!(matches!(err, CoreError::InvalidInput(_)));
+        assert!(err.to_string().contains("model.extra_allowed_tools"));
 
         let _ = fs::remove_dir_all(&root);
     }

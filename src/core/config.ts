@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { BotIdSchema, findBotDirectory } from "./bot-registry.ts";
@@ -62,8 +62,60 @@ const persistedModelSelectionSchema = ModelSelectionSchema.extend({
   by_agent: z.record(ModelProviderIdSchema, ModelNameSchema).optional(),
 });
 
+function extraAllowedToolError(rule: string): string | undefined {
+  if (!rule) return "must not be empty";
+  if (Buffer.byteLength(rule, "utf8") > 512) return "exceeds 512 UTF-8 bytes";
+  if (/[\x00-\x1f\x7f,]/u.test(rule)) return "must not contain commas or ASCII control characters";
+
+  const open = rule.indexOf("(");
+  const name = open === -1 ? rule : rule.slice(0, open);
+  if (!/^[A-Za-z][A-Za-z0-9_.*:-]*$/u.test(name)) return "must use Name or Name(spec) syntax";
+  if (open === -1) return name === "Bash" ? "must scope Bash to a command" : undefined;
+  if (!rule.endsWith(")")) return "must end with a closing parenthesis";
+
+  const spec = rule.slice(open + 1, -1);
+  if (!spec.replace(/^ +| +$/g, "")) return "must have a non-empty specifier";
+  let depth = 0;
+  for (const char of spec) {
+    if (char === "(") depth++;
+    if (char === ")") depth--;
+    if (depth < 0) return "has unbalanced parentheses";
+  }
+  if (depth !== 0) return "has unbalanced parentheses";
+
+  if (name === "Bash") {
+    if (/^[*: ]+$/u.test(spec)) return "has an overly broad Bash wildcard";
+    if (/[;|`<>]|&&|\$\(/u.test(spec)) return "must not use shell chaining or redirection operators in Bash rules";
+  }
+}
+
+export function normalizeExtraAllowedTools(raw: readonly string[]): readonly string[] {
+  const field = "Invalid model.extra_allowed_tools";
+  if (raw.length > 32) throw new Error(field + ": at most 32 entries are allowed");
+  const rules = new Set<string>();
+  for (const [index, entry] of raw.entries()) {
+    const rule = entry.replace(/^ +| +$/g, "");
+    const error = extraAllowedToolError(rule);
+    if (error) throw new Error(field + " entry " + (index + 1) + ": " + error);
+    rules.add(rule);
+  }
+  const normalized = [...rules];
+  if (Buffer.byteLength(normalized.join(","), "utf8") > 8192) {
+    throw new Error(field + ": comma-joined rules exceed 8192 UTF-8 bytes");
+  }
+  return Object.freeze(normalized);
+}
+
 export const modelConfigSchema = persistedModelSelectionSchema.extend({
   strict_mcp: z.boolean().default(true),
+  extra_allowed_tools: z.array(z.string()).default([]).transform((raw, ctx) => {
+    try { return normalizeExtraAllowedTools(raw); }
+    catch (error) {
+      if (!(error instanceof Error)) throw error;
+      ctx.addIssue({ code: "custom", message: error.message });
+      return z.NEVER;
+    }
+  }),
   timeout_ms: z.number().int().positive().max(2_147_483_647).default(180_000),
   session_idle_ms: z.number().int().min(1_000).max(3_600_000).default(1_800_000),
   env: z.record(cliCredentialKeys, z.string().max(4096)).readonly().optional(),
@@ -195,8 +247,17 @@ export function readBotFile(path: string, root = dirname(path)): string | undefi
   return readBotFileBytes(path, root)?.toString("utf8");
 }
 
-export function readBotSettings(botDir: string): BotSettings {
-  return botSchema.parse(Bun.TOML.parse(readBotFile(join(botDir, "bot.toml")) ?? ""));
+export function parseBotSettings(source: Uint8Array | undefined, botId: string): BotSettings {
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(source);
+  const settings = botSchema.parse(Bun.TOML.parse(text));
+  if (botId !== "main" && settings.model.extra_allowed_tools.length > 0) {
+    throw new Error("model.extra_allowed_tools is only supported for the main bot (bot_id=" + botId + ")");
+  }
+  return settings;
+}
+
+export function readBotSettings(botDir: string, botId = basename(resolve(botDir))): BotSettings {
+  return parseBotSettings(readBotFileBytes(join(botDir, "bot.toml")), botId);
 }
 
 export function ensurePrivateDirectory(directory: string): void {
@@ -479,7 +540,7 @@ export function loadBotConfig(botId: string, env: NodeJS.ProcessEnv = process.en
     assertContainedPath(configDir, userFile);
     seed(userFile, "# User preferences\n");
   }
-  const bot = readBotSettings(botDir);
+  const bot = readBotSettings(botDir, botId);
   return {
     botId, configDir, botDir, memoryDir, stateDir, home: resolve(botDir, bot.home ?? "."), bot,
     dbPath: join(stateDir, "botd.sqlite"), socketPath: join(stateDir, "botd.sock"),

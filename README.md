@@ -227,6 +227,7 @@ provider = "codex"
 model = ""                            # 空字符串使用引擎默认模型
 effort = "medium"                     # 空字符串使用引擎默认档位
 strict_mcp = true                     # Claude 适配器启用严格 MCP 配置
+# extra_allowed_tools = []            # Claude CLI 额外工具白名单，仅 main Bot 支持
 timeout_ms = 180000                    # 单轮模型请求超时
 session_idle_ms = 1800000              # CLI 持久会话空闲回收时间，默认 30 分钟
 
@@ -270,6 +271,34 @@ secrets = []                          # 额外需要遮盖的字符串
 `[model.env]` 支持 `ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_BASE_URL`、`OPENAI_API_KEY`、`OPENAI_BASE_URL`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`。`[agents.<id>.env]` 用来补充或覆盖该启动器的环境。启动器 ID 使用 `/model` 目录中的内置 CLI ID。
 
 网关的 `effort_mode = "auto"` 对 Anthropic 格式使用 `output_config.effort`，对 OpenAI 格式使用 `reasoning_effort`。`output_config` 显式选择 Anthropic 的该字段，`anthropic_thinking` 在 Anthropic 格式下改用 `thinking.budget_tokens`。`off` 省略推理强度参数。
+
+#### Claude CLI 工具白名单（`[model].extra_allowed_tools`）
+
+`[model].extra_allowed_tools` 用于在默认只读/MCP 白名单之外，为 Claude 协议智能体（`claude`、`claude-carbon`）按规则追加 `--allowedTools` 条目；`codex`、`agy`、`gemini` 与网关会忽略该字段。该字段**仅 `main` Bot 可用**（非 `main` Bot 配置非空列表会直接报错拒绝），支持编辑 `bot.toml` 热重载，变更会自动使对应持久会话重建；若编辑为非法规则，Claude 会话会 fail-closed 拒绝启动，直到配置修复后自动恢复。
+
+规则上限为 32 条、单条不超过 512 字节、逗号拼接总长不超过 8192 字节，保序去重；系统会拒绝逗号、ASCII 控制字符、括号不配平或跨规则偷渡、裸 `Bash`、`Bash(*)` / `Bash(:*)`，以及含 `;`、`&&`、`||`、`|`、`` ` ``、`$(`、`>`、`<` 的规则。
+
+在 `~/.config/herdr-core/bots/main/bot.toml` 中按最小只读集合放行本机 `km` CLI 的示例：
+
+```toml
+[model]
+provider = "claude"
+extra_allowed_tools = [
+  "Bash(km --version)",
+  "Bash(km --help)",
+  "Bash(km get *)",
+  "Bash(km search *)",
+  "Bash(km search-space *)",
+  "Bash(km hierarchy-info *)",
+]
+```
+
+配置与安全注意事项：
+
+- **不要放行写操作与写盘命令**：不要放行 `km read-file`（支持写盘）以及 `create`、`copy`、`move`、`delete`、`restore`、`edit` 等写子命令。
+- **避免过宽规则与漏空格**：严禁写 `Bash(km *)`（会放行全部写命令），也不要写漏空格的 `Bash(km get*)`（可能匹配前缀相近的其他子命令）。
+- **确认 daemon 的 `PATH`**：`herdr-botd` 进程环境的 `PATH` 必须包含 `~/.local/bin`（通过 GUI 或 `launchd` 启动时尤其需要核对），否则 `Bash(km ...)` 会找不到可执行文件。
+- **间接 Prompt Injection 与数据外泄边界**：`main` Bot 具备本地 `Read` 与宿主环境变量访问能力，叠加可联网的 CLI 后，恶意文档内容理论上可能诱导模型将敏感信息经查询参数外泄；请仅放行最小必要的只读子命令。
 
 ### 关键环境变量
 

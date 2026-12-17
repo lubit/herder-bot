@@ -3,11 +3,11 @@ import type { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BrainEngine, ProviderRegistry, type ProviderRegistryOptions } from "../../src/chat/brain.ts";
+import { BrainEngine, createProviderRegistry, ProviderRegistry, type ProviderRegistryOptions } from "../../src/chat/brain.ts";
 import { InboundHub } from "../../src/chat/channel.ts";
 import { PersistentCliPool, type CodexAppServerSpec, type NdjsonSessionSpec } from "../../src/chat/cli-session-pool.ts";
 import { InMemoryChatStore, SqliteChatStore, type ModelStreamChunk } from "../../src/chat/contracts.ts";
-import { gatewayConfigSchema, modelConfigSchema, resolveGatewayConfig } from "../../src/core/config.ts";
+import { gatewayConfigSchema, loadConfig, modelConfigSchema, resolveGatewayConfig } from "../../src/core/config.ts";
 import { openDatabase } from "../../src/core/db.ts";
 import { SqliteRunStore } from "../../src/worker/run-store.ts";
 
@@ -71,6 +71,16 @@ async function waitExited(pid: number, timeoutMs = 1500): Promise<void> {
     await Bun.sleep(15);
   }
   throw new Error("Process still alive: " + pid);
+}
+
+async function waitForSpawn(logPath: string, count: number): Promise<{ pid: number; argv: string[] }> {
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    const entry = existsSync(logPath) ? readLog(logPath).filter(({ event }) => event === "spawn")[count - 1] : undefined;
+    if (entry) return { pid: Number(entry.pid), argv: entry.argv as string[] };
+    await Bun.sleep(15);
+  }
+  throw new Error("Expected " + count + " CLI launches");
 }
 
 function makeRegistry(provider: "claude" | "codex" | "agy", binary: string, extra?: Pick<
@@ -594,6 +604,89 @@ it("prewarms a chat session, evicts LRU idle sessions over maxSessions, and reap
   await waitExited(pid2, 2_500);
 });
 
+it("replaces idle Claude processes after a permission reload even with an environment model override", async () => {
+  const { logPath } = makeMockBinary("claude", [
+    "for await (const msg of readLines()) {",
+    '  log({ event: "turn", text: msg.message.content[0].text });',
+    '  emit({ type: "result", result: "pid:" + process.pid });',
+    "}",
+  ].join("\n"));
+  const env = {
+    HOME: root, PATH: root, HERDR_APP_HOME: root, HERDR_BOT_MODEL: "claude",
+    HERDR_BOT_CONFIG_DIR: join(root, "config"), HERDR_BOT_STATE_DIR: join(root, "state"),
+  };
+  const { botDir } = loadConfig(env);
+  const toml = join(botDir, "bot.toml");
+  writeFileSync(toml, '[model]\nprovider = "codex"\neffort = "low"\n[model.by_agent]\nclaude = "sonnet"\nagy = "remembered"\n');
+  const registry = createProviderRegistry(loadConfig(env), { env, persistent: true });
+  registries.push(registry);
+  const store = new InMemoryChatStore();
+  const brain = new BrainEngine({ store, hub: new InboundHub(), providerRegistry: registry });
+  const chatId = "permissions";
+  const prefix = await brain.getFrozenPrefix(chatId);
+  const input = { chatId, frozenPrefix: prefix.content, prefixHash: prefix.hash, contextEpoch: prefix.contextEpoch, scopeRepo: prefix.scopeRepo };
+  const editedConfig = (rules: string[], strictMcp = true) => [
+    "[model]", 'provider = "agy"', 'model = "from-disk"', 'effort = "max"', "strict_mcp = " + strictMcp,
+    ...(rules.length > 0 ? ["extra_allowed_tools = " + JSON.stringify(rules)] : []),
+    "[model.by_agent]", 'claude = "opus"', 'agy = "external"',
+  ].join("\n");
+  const runTurn = (id: string) => brain.runTurn({ chat_id: chatId, client_msg_id: id, text: id });
+  const warm = () => registry.warm(input, true);
+  const toolArgs = (argv: string[]) => argv.slice(argv.indexOf("--tools"), argv.indexOf("--no-session-persistence"));
+
+  warm();
+  const initial = await waitForSpawn(logPath, 1);
+  expect(toolArgs(initial.argv)).toEqual(["--tools", ""]);
+
+  const rule = "Bash(km --version)";
+  writeFileSync(toml, editedConfig([rule]));
+  warm();
+  const added = await waitForSpawn(logPath, 2);
+  await waitExited(initial.pid);
+  expect(toolArgs(added.argv)).toEqual(["--tools", "Bash", "--allowedTools", rule]);
+  expect(registry.activeSelection()).toEqual({ provider: "claude", model: "sonnet", effort: "low" });
+
+  writeFileSync(toml, editedConfig(["  " + rule + " ", rule]));
+  warm();
+  expect((await runTurn("normalized")).reply_md).toBe("pid:" + added.pid);
+  const previousLog = readLog(logPath);
+  expect(previousLog.filter(({ event }) => event === "spawn")).toHaveLength(2);
+
+  for (const [index, source] of [
+    '[model]\nextra_allowed_tools = "',
+    editedConfig(["Bash(*)"]),
+    editedConfig([rule]).replace("strict_mcp = true", 'strict_mcp = "true"'),
+  ].entries()) {
+    writeFileSync(toml, source);
+    const warmPool = PersistentCliPool.prototype.warm;
+    PersistentCliPool.prototype.warm = () => { throw new Error("Invalid config must skip the session pool"); };
+    try {
+      expect(warm).not.toThrow();
+    } finally { PersistentCliPool.prototype.warm = warmPool; }
+    const failed = await runTurn("invalid-" + index);
+    expect(failed.status).toBe("failed");
+    const done = store.listEventsAfter(chatId, 0).find((event) => event.kind === "turn_done" && event.turn_id === failed.turn_id);
+    expect(done?.payload.error).toContain("Invalid bot.toml");
+    expect(readLog(logPath)).toEqual(previousLog);
+  }
+
+  writeFileSync(toml, editedConfig([]));
+  warm();
+  const removed = await waitForSpawn(logPath, 3);
+  await waitExited(added.pid);
+  expect(toolArgs(removed.argv)).toEqual(["--tools", ""]);
+  expect(removed.argv).toContain("--strict-mcp-config");
+  expect((await runTurn("recovered")).reply_md).toBe("pid:" + removed.pid);
+
+  writeFileSync(toml, editedConfig([], false));
+  warm();
+  const relaxed = await waitForSpawn(logPath, 4);
+  await waitExited(removed.pid);
+  expect(toolArgs(relaxed.argv)).toEqual(["--tools", ""]);
+  expect(relaxed.argv).not.toContain("--strict-mcp-config");
+  expect(registry.select({ provider: "agy" }).model).toBe("remembered");
+});
+
 it("isolates non-main CLI child process env with explicit whitelist and separates pool keys by botId and permissionScopeHash", async () => {
   const { binary, logPath } = makeMockBinary("claude", `
     log({
@@ -613,7 +706,9 @@ it("isolates non-main CLI child process env with explicit whitelist and separate
   const prevSecret = process.env.AWS_SECRET_ACCESS_KEY;
   process.env.AWS_SECRET_ACCESS_KEY = "host-leaked-aws-secret";
   try {
-    const qaModel = modelConfigSchema.parse({ provider: "claude", env: { OPENAI_API_KEY: "qa-own-openai-key" } });
+    const qaModel = modelConfigSchema.parse({
+      provider: "claude", env: { OPENAI_API_KEY: "qa-own-openai-key" }, extra_allowed_tools: ["Bash(km --version)"],
+    });
     const qaRegistry = new ProviderRegistry(qaModel, {
       botId: "qa",
       cwd: qaHome,
@@ -632,7 +727,10 @@ it("isolates non-main CLI child process env with explicit whitelist and separate
     const turn = await brain.runTurn({ chat_id: "shared-chat", client_msg_id: "m-qa-1", text: "env check" });
     expect(turn.status).toBe("succeeded");
 
-    const envEntry = readLog(logPath).find((e) => e.event === "env")!;
+    const log = readLog(logPath);
+    const argv = log.find((e) => e.event === "spawn")!.argv as string[];
+    expect(argv.slice(argv.indexOf("--tools"), argv.indexOf("--no-session-persistence"))).toEqual(["--tools", ""]);
+    const envEntry = log.find((e) => e.event === "env")!;
     expect(envEntry.home).toBe(qaHome);
     expect(envEntry.codexHome).toBe(join(qaHome, ".codex"));
     expect(envEntry.anthropicKey).toBeNull();

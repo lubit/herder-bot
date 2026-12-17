@@ -8,6 +8,7 @@ import {
   createProviderRegistry, DeterministicStreamModelProvider, ProviderRegistry,
 } from "../../src/chat/brain.ts";
 import { InboundHub } from "../../src/chat/channel.ts";
+import { claudeStreamArgs } from "../../src/chat/cli-adapters.ts";
 import { InMemoryChatStore, type ModelProvider, type ModelStreamChunk, type ModelStreamRequest } from "../../src/chat/contracts.ts";
 import { loadConfig, modelConfigSchema, writeModelSelection } from "../../src/core/config.ts";
 
@@ -155,24 +156,35 @@ it("deduplicates Claude partial thinking per assistant message and emits later s
   ]);
 });
 
-it("enables the allowed Claude tools when the configured MCP file exists", async () => {
-  const binary = mockCli('emit({ type: "result", result: "ready" });');
+it("builds exact Claude tool arguments with and without an MCP config or extra rules", () => {
   const mcpConfigPath = join(root, ".mcp.json");
+  const missingPath = join(root, "missing.json");
   writeFileSync(mcpConfigPath, '{"mcpServers":{}}');
-  await collect(new ClaudeStreamJsonModelProvider({ binary, mcpConfigPath }));
-  const { argv } = invocation();
-  expect(argv.slice(argv.indexOf("--mcp-config"), argv.indexOf("--mcp-config") + 4)).toEqual([
-    "--mcp-config", mcpConfigPath, "--allowedTools", "Read,Glob,Grep,mcp__herdr-bot__*",
-  ]);
-  expect(argv).not.toContain("--tools");
-  expect(argv).toContain("--strict-mcp-config");
-
-  await collect(new ClaudeStreamJsonModelProvider({ binary, mcpConfigPath: join(root, "missing.json") }));
-  const fallback = invocation().argv;
-  expect(fallback.slice(fallback.indexOf("--tools"), fallback.indexOf("--tools") + 2)).toEqual(["--tools", ""]);
-  expect(fallback).toContain("--strict-mcp-config");
-  expect(fallback).not.toContain("--mcp-config");
-  expect(fallback).not.toContain("--allowedTools");
+  const extra = [
+    " Bash(km --version) ", "Read", "Bash(km get *)", "mcp__herdr-bot__*", "Bash(km --version)", "Read(/docs/*)",
+  ];
+  const cases = [
+    { path: missingPath, extraAllowedTools: [], expected: ["--tools", ""] },
+    { path: mcpConfigPath, extraAllowedTools: [], expected: [
+      "--mcp-config", mcpConfigPath, "--allowedTools", "Read,Glob,Grep,mcp__herdr-bot__*",
+    ] },
+    { path: mcpConfigPath, extraAllowedTools: extra, expected: [
+      "--mcp-config", mcpConfigPath, "--allowedTools", "Read,Glob,Grep,mcp__herdr-bot__*,Bash(km --version),Bash(km get *),Read(/docs/*)",
+    ] },
+    { path: missingPath, extraAllowedTools: extra, expected: [
+      "--tools", "Bash,Read", "--allowedTools", "Bash(km --version),Read,Bash(km get *),mcp__herdr-bot__*,Read(/docs/*)",
+    ] },
+    { path: missingPath, extraAllowedTools: ["mcp__herdr-bot__*"], expected: [
+      "--tools", "", "--allowedTools", "mcp__herdr-bot__*",
+    ] },
+  ];
+  for (const { path, extraAllowedTools, expected } of cases) {
+    expect(claudeStreamArgs("sonnet", "prefix", { mcpConfigPath: path, extraAllowedTools })).toEqual([
+      "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+      "--permission-prompts", "none", ...expected, "--no-session-persistence", "--settings", '{"disableAllHooks":true}',
+      "--strict-mcp-config", "--model", "sonnet", "--append-system-prompt", "prefix",
+    ]);
+  }
 });
 
 it("combines Claude partial and assistant tool frames without duplicating starts", async () => {
@@ -570,6 +582,42 @@ it("ignores external model selection edits with an environment override or injec
   writeModelSelection(config.botDir, { provider: "gateway", model: "external", effort: "high" });
   expect(overridden.catalog().active).toEqual({ provider: "codex", model: "", effort: "" });
   expect(injected.catalog().active).toEqual({ provider: "deterministic", model: "", effort: "" });
+});
+
+it("uses current Claude Carbon permissions for stateless turns queued before a config edit", async () => {
+  const binary = mockCli('emit({ type: "result", result: "ready" });');
+  const toml = join(root, "bot.toml");
+  const selection = '[model]\nprovider = "claude-carbon"\n';
+  writeFileSync(toml, selection + 'strict_mcp = false\nextra_allowed_tools = ["Bash(km --version)"]\n');
+  const registry = new ProviderRegistry(modelConfigSchema.parse({ provider: "claude-carbon" }), {
+    env: {}, modelConfigPath: toml, detectExecutable: (id) => id === "claude-carbon" ? binary : undefined,
+  });
+  const store = new InMemoryChatStore();
+  const brain = new BrainEngine({ store, hub: new InboundHub(), providerRegistry: registry });
+  const turn = { chat_id: "reload", text: "hello" };
+  try {
+    expect((await brain.runTurn({ ...turn, client_msg_id: "initial" })).status).toBe("succeeded");
+    const initial = invocation();
+    expect(initial.argv.slice(initial.argv.indexOf("--tools"), initial.argv.indexOf("--no-session-persistence"))).toEqual([
+      "--tools", "Bash", "--allowedTools", "Bash(km --version)",
+    ]);
+    expect(initial.argv).not.toContain("--strict-mcp-config");
+
+    const queued = brain.enqueueTurn({ ...turn, client_msg_id: "blocked" });
+    writeFileSync(toml, selection + 'extra_allowed_tools = ["Bash(*)"]\n');
+    const failed = await queued.done;
+    expect(failed.status).toBe("failed");
+    const done = store.listEventsAfter(turn.chat_id, 0).find((event) => event.kind === "turn_done" && event.turn_id === failed.turn_id);
+    expect(done?.payload.error).toMatch(/Invalid bot\.toml.*model\.extra_allowed_tools/su);
+    expect(invocation()).toEqual(initial);
+
+    const recovered = brain.enqueueTurn({ ...turn, client_msg_id: "recovered" });
+    writeFileSync(toml, selection);
+    expect((await recovered.done).status).toBe("succeeded");
+    const { argv } = invocation();
+    expect(argv.slice(argv.indexOf("--tools"), argv.indexOf("--no-session-persistence"))).toEqual(["--tools", ""]);
+    expect(argv).toContain("--strict-mcp-config");
+  } finally { await brain.closeAll(); }
 });
 
 it("finishes Agy within 500ms and reaps it when a success result precedes stdout closure", async () => {

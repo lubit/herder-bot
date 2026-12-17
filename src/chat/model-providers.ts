@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -8,7 +8,7 @@ import type { ToolAuthorizer } from "../core/bot-context.ts";
 import type { BotDescriptor } from "../core/bot-registry.ts";
 import {
   botCliEnvironment, collectRuntimeSecrets, mergeModelSelectionPatch, modelConfigSchema, ModelProviderIdSchema,
-  ModelSelectionPatchSchema, normalizeProviderId, readBotFile, resolveGatewayConfig, resolveModelConfig,
+  ModelSelectionPatchSchema, normalizeProviderId, parseBotSettings, readBotFileBytes, resolveGatewayConfig, resolveModelConfig,
   type BotConfig, type ModelConfig, type ModelProviderId, type ModelSelection, type ModelSelectionPatchInput, type ResolvedGatewayConfig,
 } from "../core/config.ts";
 import {
@@ -24,7 +24,7 @@ import {
   buildFollowUpPromptBody, ClaudeStreamJsonModelProvider, claudeStreamArgs, CodexExecJsonModelProvider, streamJsonInput, streamJsonParser,
   type ClaudeStreamJsonOptions,
 } from "./cli-adapters.ts";
-import { PersistentCliPool, type CliProcessOptions, type PersistentSessionSpec } from "./cli-session-pool.ts";
+import { errorMessage, PersistentCliPool, type CliProcessOptions, type PersistentSessionSpec } from "./cli-session-pool.ts";
 import type { ModelProvider, ModelStreamChunk, ModelStreamRequest, SendChatRequest } from "./contracts.ts";
 import { GatewayStreamModelProvider, type GatewayToolContext } from "./gateway-provider.ts";
 import { GeminiStreamJsonModelProvider } from "./gemini-provider.ts";
@@ -108,14 +108,18 @@ function hashSha256(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex").slice(0, 16);
 }
 
-function computePermissionScopeHash(descriptor?: BotDescriptor): string {
-  if (!descriptor) return "";
+type CliPermissions = Required<Pick<ClaudeStreamJsonOptions, "strictMcp" | "extraAllowedTools">>;
+
+function computePermissionScopeHash({ strictMcp, extraAllowedTools }: CliPermissions, descriptor?: BotDescriptor): string {
+  if (!descriptor && strictMcp && extraAllowedTools.length === 0) return "";
   return hashSha256(JSON.stringify({
-    botId: descriptor.botId,
-    home: descriptor.home,
-    allowedRepos: descriptor.allowedRepos ?? null,
-    allowedTools: descriptor.allowedTools ?? null,
-    canDelegateTo: descriptor.canDelegateTo,
+    allowedRepos: descriptor?.allowedRepos ?? null,
+    allowedTools: descriptor?.allowedTools ?? null,
+    botId: descriptor?.botId,
+    canDelegateTo: descriptor?.canDelegateTo,
+    extraAllowedTools,
+    home: descriptor?.home,
+    strictMcp,
   }));
 }
 
@@ -180,12 +184,14 @@ export class ProviderRegistry {
   private active: ModelSelection;
   private customDefaultProvider?: string;
   private readonly botId: string;
-  private readonly permissionScopeHash: string;
+  private cliPermissions: CliPermissions;
   private readonly cliEnv?: NodeJS.ProcessEnv;
+  private readonly envModelOverride: boolean;
   private readonly modelConfigPath?: string;
   private rememberedModels: ModelConfig["by_agent"];
   private diskSelection: ReturnType<typeof modelFileSelectionSchema.parse>;
   private modelFileVersion?: string;
+  private modelConfigError?: Error;
   private readonly deterministic = new DeterministicStreamModelProvider();
   private readonly gateway: ModelProvider;
   private readonly pool?: PersistentCliPool;
@@ -195,7 +201,10 @@ export class ProviderRegistry {
     private readonly options: ProviderRegistryOptions = {},
   ) {
     this.botId = options.botId ?? options.botDescriptor?.botId ?? "main";
-    this.permissionScopeHash = computePermissionScopeHash(options.botDescriptor);
+    this.cliPermissions = {
+      strictMcp: config.strict_mcp,
+      extraAllowedTools: this.botId === "main" ? config.extra_allowed_tools : [],
+    };
     this.cliEnv = this.botId === "main" ? options.env : botCliEnvironment({
       botId: this.botId, home: options.botDescriptor?.home ?? options.cwd, bot: { model: config },
     }, options.env ?? {});
@@ -205,8 +214,8 @@ export class ProviderRegistry {
     const { provider, model, effort, by_agent } = this.diskSelection = modelFileSelectionSchema.parse(config);
     this.active = { provider: builtin.success ? builtin.data : provider, model: !injected || injected === provider ? model : "", effort };
     this.rememberedModels = by_agent;
-    const envModelOverride = this.botId === "main" && Boolean((options.env ?? process.env).HERDR_BOT_MODEL?.trim());
-    if (!options.modelProvider && !envModelOverride) this.modelConfigPath = options.modelConfigPath;
+    this.envModelOverride = this.botId === "main" && Boolean((options.env ?? process.env).HERDR_BOT_MODEL?.trim());
+    if (!options.modelProvider) this.modelConfigPath = options.modelConfigPath;
     if (options.persistent) {
       this.pool = new PersistentCliPool({ idleTtlMs: options.sessionIdleMs ?? config.session_idle_ms, maxSessions: options.maxSessions });
     }
@@ -228,7 +237,7 @@ export class ProviderRegistry {
   }
 
   activeSelection(): ModelSelection {
-    this.refreshModelSelection();
+    this.refreshModelSettings();
     return this.active;
   }
 
@@ -264,7 +273,7 @@ export class ProviderRegistry {
   }
 
   select(input: ModelSelectionPatchInput): ModelSelection {
-    this.refreshModelSelection();
+    this.refreshModelSettings();
     const patch = ModelSelectionPatchSchema.parse(input);
     const { by_agent, ...active } = mergeModelSelectionPatch({ ...this.active, by_agent: this.rememberedModels }, patch);
     if (patch.provider !== undefined) this.customDefaultProvider = undefined;
@@ -280,7 +289,7 @@ export class ProviderRegistry {
   }
 
   private turnSelection(input: TurnSelectionInput): TurnSelection {
-    this.refreshModelSelection();
+    this.refreshModelSettings();
     const defaultProvider = this.customDefaultProvider ?? this.active.provider;
     const provider = input.provider === undefined ? defaultProvider : normalizeProviderId(input.provider);
     return { provider, model: input.model ?? (provider === defaultProvider ? this.active.model : ""), effort: input.effort ?? this.active.effort };
@@ -294,25 +303,32 @@ export class ProviderRegistry {
     return parsed.success ? resolveEffectiveEffort(parsed.data, requested) : { requested, applied: "", supported: false, note: null };
   }
 
-  private refreshModelSelection(): void {
+  private refreshModelSettings(): void {
     if (!this.modelConfigPath) return;
+    let readVersion: string | undefined;
     try {
-      const stat = statSync(this.modelConfigPath, { bigint: true, throwIfNoEntry: false });
-      if (!stat?.isFile()) { this.modelFileVersion = undefined; return; }
-      const version = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+      const stat = lstatSync(this.modelConfigPath, { bigint: true, throwIfNoEntry: false });
+      const version = stat ? [stat.dev, stat.ino, stat.size, stat.mode, stat.mtimeNs, stat.ctimeNs].join(":") : "missing";
       if (version === this.modelFileVersion) return;
-      const source = readBotFile(this.modelConfigPath);
-      if (source === undefined) return;
-      this.modelFileVersion = version;
-      const { model } = Bun.TOML.parse(source) as { model?: unknown };
-      const { by_agent, ...selection } = modelFileSelectionSchema.parse(model === undefined ? {} : model);
-      const { by_agent: previousModels, ...previous } = this.diskSelection;
-      if (!isDeepStrictEqual(previous, selection)) this.active = selection;
-      if (!isDeepStrictEqual(previousModels, by_agent)) this.rememberedModels = by_agent;
+      const source = readBotFileBytes(this.modelConfigPath);
+      readVersion = version;
+      const { model } = parseBotSettings(source, this.botId);
+      const selection = { provider: model.provider, model: model.model, effort: model.effort };
+      const { by_agent } = model;
+      if (!this.envModelOverride) {
+        const { by_agent: previousModels, ...previous } = this.diskSelection;
+        if (!isDeepStrictEqual(previous, selection)) this.active = selection;
+        if (!isDeepStrictEqual(previousModels, by_agent)) this.rememberedModels = by_agent;
+      }
       this.diskSelection = { ...selection, by_agent };
-    } catch {
-      // A partial or invalid external edit must leave the last valid selection active.
+      this.cliPermissions = { strictMcp: model.strict_mcp, extraAllowedTools: model.extra_allowed_tools };
+      this.modelConfigError = undefined;
+    } catch (error) {
+      // Keep the current selection visible, but never launch or reuse Claude with stale permissions.
+      const detail = redactText(errorMessage(error), this.options.secrets);
+      this.modelConfigError = new Error("Invalid bot.toml for bot=" + this.botId + ": " + detail);
     }
+    this.modelFileVersion = readVersion;
   }
 
   private discoverCli(): HerdrAgentDiscoveryResult | undefined {
@@ -362,8 +378,12 @@ export class ProviderRegistry {
     }
     if (!isBuiltinCliAgentId(provider)) return { engine: provider };
     const launch = this.detectCli(provider, this.discoverCli());
+    const registry = this;
     const adapter = launch ? this.cliAdapter(provider, launch) : {
-      id: provider, async *stream() { throw new Error(provider + ": no available CLI launcher"); },
+      id: provider, async *stream() {
+        registry.checkCliConfig(provider);
+        throw new Error(provider + ": no available CLI launcher");
+      },
     };
     return { adapter, engine: adapter.id };
   }
@@ -374,18 +394,30 @@ export class ProviderRegistry {
     if (provider === this.options.modelProvider?.id || provider === "gemini") return;
     const cli = provider === "auto" && !this.options.gateway ? this.firstAvailableCli()
       : isBuiltinCliAgentId(provider) ? { id: provider, launch: this.detectCli(provider, this.discoverCli()) } : undefined;
-    if (!cli?.launch || cliEngine(cli) === "gemini") return;
+    if (!cli?.launch) return;
+    const engine = cliEngine(cli);
+    if (engine === "gemini" || this.currentCliConfigError(engine)) return;
     this.pool.warm(input.chatId, this.sessionSpec(cli.id, cli.launch, model, effort, input), onlyIfMissing);
   }
 
   closeChat(chatId: string): void { this.pool?.closeChat(chatId, this.botId); }
   closeAll(): void { this.pool?.closeAll(); }
 
-  private cliOptions(engine: BuiltinCliAgentId, launch: ResolvedCliLaunch): ClaudeStreamJsonOptions {
+  private currentCliConfigError(engine: BuiltinCliAgentId): Error | undefined {
+    this.refreshModelSettings();
+    return engine === "claude" || engine === "claude-carbon" ? this.modelConfigError : undefined;
+  }
+
+  private checkCliConfig(engine: BuiltinCliAgentId): void {
+    const error = this.currentCliConfigError(engine);
+    if (error) throw error;
+  }
+
+  private cliOptions(engine: BuiltinCliAgentId, launch: ResolvedCliLaunch): ClaudeStreamJsonOptions & CliPermissions {
     const env = launch.envOverrides ? { ...this.cliEnv, ...launch.envOverrides } : this.cliEnv;
     return {
       botId: this.botId, cwd: this.options.cwd, secrets: this.options.secrets, providerId: engine,
-      mcpConfigPath: this.options.mcpConfigPath, strictMcp: this.config.strict_mcp,
+      mcpConfigPath: this.options.mcpConfigPath, ...this.cliPermissions,
       env: engine === "claude-carbon" ? carbonEnv(env, this.botId) : env,
     };
   }
@@ -396,8 +428,9 @@ export class ProviderRegistry {
     const options = this.cliOptions(engine, launch);
     const base = {
       ...options, binary: launch.command, argvPrefix: launch.argvPrefix, launchSignature: launch.launchSignature,
-      key: JSON.stringify([id, this.config.strict_mcp, contextEpoch ?? 1, scopeRepo ?? null]), model, effort, prefixHash,
-      permissionScopeHash: this.permissionScopeHash, mcpConfigHash: computeMcpConfigHash(this.options.mcpConfigPath),
+      key: JSON.stringify([id, contextEpoch ?? 1, scopeRepo ?? null]), model, effort, prefixHash,
+      permissionScopeHash: computePermissionScopeHash(options, this.options.botDescriptor),
+      mcpConfigHash: computeMcpConfigHash(this.options.mcpConfigPath),
     };
     const formatInput = (req: ModelStreamRequest, first: boolean) => first ? buildClaudePromptBody(req) : buildFollowUpPromptBody(req);
     if (engine === "codex") return { kind: "codex-app-server", provider: engine, ...base, frozenPrefix, formatInput };
@@ -413,16 +446,30 @@ export class ProviderRegistry {
 
   private cliAdapter(id: BuiltinCliAgentId, launch: ResolvedCliLaunch): ModelProvider {
     const engine = cliEngine({ id, launch });
-    const options = { ...this.cliOptions(engine, launch), launch: { ...launch, envOverrides: undefined } };
-    if (engine === "gemini") return new GeminiStreamJsonModelProvider(options);
-    const pool = this.pool;
-    if (pool && id !== "gemini") return {
-      id: engine, persistentSession: true, stream: (request, signal) => pool.stream(request.chatId,
-        this.sessionSpec(id, launch, request.model ?? "", request.effort ?? "", request), request, signal),
+    const options = () => {
+      this.checkCliConfig(engine);
+      return { ...this.cliOptions(engine, launch), launch: { ...launch, envOverrides: undefined } };
     };
-    if (engine === "codex") return new CodexExecJsonModelProvider(options);
-    if (engine === "agy") return new AgyStreamJsonModelProvider(options);
-    return new ClaudeStreamJsonModelProvider(options);
+    if (engine === "gemini") return new GeminiStreamJsonModelProvider(options());
+    const pool = this.pool;
+    const registry = this;
+    if (pool && id !== "gemini") return {
+      id: engine, persistentSession: true, async *stream(request, signal) {
+        signal?.throwIfAborted();
+        registry.checkCliConfig(engine);
+        const spec = registry.sessionSpec(id, launch, request.model ?? "", request.effort ?? "", request);
+        yield* pool.stream(request.chatId, spec, request, signal);
+      },
+    };
+    if (engine === "codex") return new CodexExecJsonModelProvider(options());
+    if (engine === "agy") return new AgyStreamJsonModelProvider(options());
+    return {
+      id: engine, async *stream(request, signal) {
+        signal?.throwIfAborted();
+        // A selected adapter can sit in the queue while its authorization changes.
+        yield* new ClaudeStreamJsonModelProvider(options()).stream(request, signal);
+      },
+    };
   }
 }
 
