@@ -239,6 +239,19 @@ async fn core_errors_map_to_json_statuses() {
             "invalid_payload",
         ),
         (
+            CoreError::InvalidInput("adopt_failed: Proposal is no longer pending".into()),
+            StatusCode::BAD_REQUEST,
+            "adopt_failed",
+        ),
+        (
+            CoreError::Conflict {
+                code: "invalid_proposal_action",
+                message: "Action 'start' is not allowed".into(),
+            },
+            StatusCode::CONFLICT,
+            "invalid_proposal_action",
+        ),
+        (
             CoreError::Unauthorized,
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -603,4 +616,410 @@ async fn websocket_controls_and_graceful_shutdown() {
         ));
     }
     assert!(daemon.get("/v1/health").send().await.is_err());
+}
+
+#[tokio::test]
+async fn chat_clear_and_threads_http_endpoints_and_daemon_client() {
+    let mut daemon = TestDaemon::start().await;
+
+    // Unauthenticated requests are rejected with 401.
+    request(
+        daemon.post("/v1/chat/clear", json!({})),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    request(daemon.get("/v1/chat/threads"), StatusCode::UNAUTHORIZED).await;
+
+    // Invalid query params and payloads are rejected with compact 400 JSON bodies.
+    assert_eq!(
+        request(
+            daemon
+                .get("/v1/chat/threads?include_archived=maybe")
+                .bearer_auth(TOKEN),
+            StatusCode::BAD_REQUEST,
+        )
+        .await,
+        json!({ "ok": false, "error": "invalid_query" })
+    );
+    assert_eq!(
+        request(
+            daemon
+                .get("/v1/chat/threads?chat_id=bad%20id")
+                .bearer_auth(TOKEN),
+            StatusCode::BAD_REQUEST,
+        )
+        .await,
+        json!({ "ok": false, "error": "invalid_query" })
+    );
+    for bad_body in [
+        json!({ "chat_id": "" }),
+        json!({ "chat_id": "   " }),
+        json!({ "chat_id": "bad id" }),
+        json!({ "chat_id": "bad\nid" }),
+        json!({ "chat_id": "bad\u{0007}id" }),
+        Value::Null,
+    ] {
+        assert_eq!(
+            request(
+                daemon.post("/v1/chat/clear", bad_body).bearer_auth(TOKEN),
+                StatusCode::BAD_REQUEST,
+            )
+            .await,
+            json!({ "ok": false, "error": "invalid_payload" })
+        );
+    }
+    for bad_turns_url in [
+        "/v1/chat/turns?chat_id=bad%20id",
+        "/v1/chat/turns?chat_id=bad%0Aid",
+        "/v1/chat/turns?chat_id=default&limit=",
+        "/v1/chat/turns?chat_id=default&limit=0",
+        "/v1/chat/turns?chat_id=default&limit=06",
+        "/v1/chat/turns?chat_id=default&limit=%2B5",
+        "/v1/chat/turns?chat_id=default&limit=-1",
+        "/v1/chat/turns?chat_id=default&limit=1.5",
+        "/v1/chat/turns?chat_id=default&limit=101",
+        "/v1/chat/turns?chat_id=default&limit=abc",
+    ] {
+        assert_eq!(
+            request(
+                daemon.get(bad_turns_url).bearer_auth(TOKEN),
+                StatusCode::BAD_REQUEST,
+            )
+            .await,
+            json!({ "ok": false, "error": "invalid_query" }),
+            "expected compact invalid_query for {bad_turns_url}"
+        );
+    }
+
+    // Unpersisted chat_id resolves consistently to "main" across turns & clear.
+    let ghost_turns = request(
+        daemon
+            .get("/v1/chat/turns?chat_id=ghost:thread&limit=6")
+            .bearer_auth(TOKEN),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(ghost_turns["bot_id"], "main");
+    let ghost_cleared = request(
+        daemon
+            .post("/v1/chat/clear", json!({ "chat_id": "ghost:thread" }))
+            .bearer_auth(TOKEN),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(ghost_cleared["ok"], true);
+    assert_eq!(ghost_cleared["chat_id"], "ghost:thread");
+    assert_eq!(ghost_cleared["context_epoch"], 2);
+
+    // Send a turn on Home Chat ("default") and on a named thread.
+    request(
+        daemon
+            .post(
+                "/v1/chat/send",
+                json!({
+                    "chat_id": "default",
+                    "client_msg_id": "home-1",
+                    "text": "你好 Home Chat",
+                    "scope_repo": "herdr-bot"
+                }),
+            )
+            .bearer_auth(TOKEN),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    request(
+        daemon
+            .post(
+                "/v1/chat/send",
+                json!({
+                    "chat_id": "main:topic-a",
+                    "client_msg_id": "topic-1",
+                    "text": "讨论专题 A",
+                    "scope_repo": "herdr-bot"
+                }),
+            )
+            .bearer_auth(TOKEN),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+
+    // Wait for both turns to complete via DaemonClient.
+    let ep = herdr_bot_protocol::EndpointFile {
+        port: daemon.port,
+        token: TOKEN.to_string(),
+        pid: std::process::id(),
+        generation: 7,
+    };
+    let cli = herdr_bot_protocol::DaemonClient::new(ep).unwrap();
+    timeout(DEADLINE, async {
+        loop {
+            let t_home = cli.chat_turns("default", 6).await.unwrap();
+            let t_topic = cli.chat_turns("main:topic-a", 6).await.unwrap();
+            if t_home
+                .turns
+                .first()
+                .is_some_and(|t| t.status == "succeeded")
+                && t_topic
+                    .turns
+                    .first()
+                    .is_some_and(|t| t.status == "succeeded")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("turns did not finish");
+
+    // GET /v1/chat/threads lists Home Chat first with preview and context_epoch = 1.
+    // Note: "ghost:thread" was also created under "main" by the clear test above.
+    let threads = cli.chat_threads(Some("main"), false).await.unwrap();
+    assert!(threads.ok);
+    assert_eq!(threads.bot_id, "main");
+    assert_eq!(threads.threads.len(), 3);
+    assert_eq!(threads.threads[0].chat_id, "default");
+    assert!(threads.threads[0].is_home);
+    assert_eq!(threads.threads[0].context_epoch, 1);
+    assert_eq!(
+        threads.threads[0].last_turn_preview.as_deref(),
+        Some("你好 Home Chat")
+    );
+    let topic = threads
+        .threads
+        .iter()
+        .find(|t| t.chat_id == "main:topic-a")
+        .expect("main:topic-a listed");
+    assert!(!topic.is_home);
+
+    // If legacy "main" thread also exists alongside "default", ONLY "default" is marked is_home.
+    request(
+        daemon
+            .post(
+                "/v1/chat/ensure",
+                json!({ "chat_id": "main", "bot_id": "main" }),
+            )
+            .bearer_auth(TOKEN),
+        StatusCode::OK,
+    )
+    .await;
+    let dual_home = cli.chat_threads(Some("main"), false).await.unwrap();
+    let homes: Vec<&str> = dual_home
+        .threads
+        .iter()
+        .filter(|t| t.is_home)
+        .map(|t| t.chat_id.as_str())
+        .collect();
+    assert_eq!(homes, vec!["default"]);
+
+    // POST /v1/chat/clear with omitted chat_id defaults to "default".
+    let cleared = cli.chat_clear(None).await.unwrap();
+    assert!(cleared.ok);
+    assert_eq!(cleared.chat_id, "default");
+    assert_eq!(cleared.context_epoch, 2);
+    assert_eq!(cleared.frozen_memory_epoch, 2);
+    assert!(cleared.cleared_after_rowid >= 1);
+    assert!(cleared.last_seq > 0);
+
+    // GET /v1/chat/turns after clear returns empty turns for "default", untouched for "main:topic-a".
+    let after_home = cli.chat_turns("default", 6).await.unwrap();
+    assert!(after_home.turns.is_empty());
+    let after_topic = cli.chat_turns("main:topic-a", 6).await.unwrap();
+    assert_eq!(after_topic.turns.len(), 1);
+
+    // Threads list reflects updated context_epoch=2 and cleared preview=None for Home Chat.
+    let threads_after = cli.chat_threads(Some("main"), false).await.unwrap();
+    assert_eq!(threads_after.threads[0].context_epoch, 2);
+    assert!(threads_after.threads[0].last_turn_preview.is_none());
+
+    // Empty body POST /v1/chat/clear also succeeds (advancing default to epoch 3).
+    let empty_body_res = request(
+        daemon
+            .client
+            .post(format!("http://127.0.0.1:{}/v1/chat/clear", daemon.port))
+            .bearer_auth(TOKEN),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(empty_body_res["context_epoch"], 3);
+
+    // Persisted chat owned by a removed bot returns compact 404 { ok: false, error: "bot_not_found" }.
+    let ephemeral_dir = daemon.root.join("config/bots/ephemeral");
+    fs::create_dir_all(&ephemeral_dir).unwrap();
+    fs::write(ephemeral_dir.join("bot.toml"), "name = \"ephemeral\"\n").unwrap();
+    request(
+        daemon
+            .post(
+                "/v1/chat/ensure",
+                json!({ "chat_id": "ephemeral:home", "bot_id": "ephemeral" }),
+            )
+            .bearer_auth(TOKEN),
+        StatusCode::OK,
+    )
+    .await;
+    fs::remove_dir_all(&ephemeral_dir).unwrap();
+    assert_eq!(
+        request(
+            daemon
+                .post("/v1/chat/clear", json!({ "chat_id": "ephemeral:home" }))
+                .bearer_auth(TOKEN),
+            StatusCode::NOT_FOUND,
+        )
+        .await,
+        json!({ "ok": false, "error": "bot_not_found" })
+    );
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn chat_clear_returns_409_while_turn_is_running_and_succeeds_after_cancel() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!(
+        "herdr-botd-clear409-{}",
+        crate::random_token().unwrap()
+    ));
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let mock_script = bin_dir.join("slow-codex.py");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+pid = os.getpid()
+thread_id = f"thr_{pid}"
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method", "")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"serverInfo": {"name": "slow-codex"}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "initialized":
+        continue
+    elif method == "thread/start":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"thread": {"id": thread_id}, "model": "slow-1"}}) + "\n")
+        sys.stdout.flush()
+    elif method == "turn/start":
+        tid = "ct_1"
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"turn": {"id": tid}}}) + "\n")
+        sys.stdout.flush()
+        time.sleep(8)
+    elif method == "turn/interrupt":
+        tid = params.get("turnId", "ct_1")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": thread_id, "turnId": tid, "turn": {"id": tid, "status": "interrupted"}}}) + "\n")
+        sys.stdout.flush()
+"#;
+    fs::write(&mock_script, script).unwrap();
+    fs::set_permissions(&mock_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let config_dir = root.join("config");
+    let main_bot_dir = config_dir.join("bots/main");
+    fs::create_dir_all(&main_bot_dir).unwrap();
+    fs::write(
+        main_bot_dir.join("bot.toml"),
+        format!(
+            "[model]\nprovider = \"codex\"\nmodel = \"slow-1\"\n\n[agents.codex]\ncommand = \"{}\"\n",
+            mock_script.display()
+        ),
+    )
+    .unwrap();
+
+    let core = CoreHandle::open(CoreConfig {
+        state_dir: root.join("state"),
+        config_dir,
+        cwd: root.clone(),
+        env: BTreeMap::from([
+            ("HOME".into(), root.join("home").display().to_string()),
+            ("PATH".into(), "/usr/bin:/bin".into()),
+        ]),
+    })
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stop, stopping) = oneshot::channel();
+    let state = ServerState::new(core.clone(), TOKEN, 9);
+    let task = tokio::spawn(crate::server::serve(listener, state, async move {
+        let _ = stopping.await;
+    }));
+    let http = Client::builder().no_proxy().timeout(DEADLINE).build().unwrap();
+
+    // Start slow turn.
+    request(
+        http.post(format!("http://127.0.0.1:{port}/v1/chat/send"))
+            .bearer_auth(TOKEN)
+            .json(&json!({
+                "chat_id": "default",
+                "client_msg_id": "slow-1",
+                "text": "SLOW_TURN"
+            })),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+
+    // Wait briefly for turn to enter running state, then call POST /v1/chat/clear -> 409!
+    sleep(Duration::from_millis(120)).await;
+    let conflict = request(
+        http.post(format!("http://127.0.0.1:{port}/v1/chat/clear"))
+            .bearer_auth(TOKEN)
+            .json(&json!({ "chat_id": "default" })),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(
+        conflict,
+        json!({ "ok": false, "error": "turn_in_progress" })
+    );
+
+    // Cancel turn, wait for terminal turn_done, then /v1/chat/clear succeeds with 200.
+    request(
+        http.post(format!("http://127.0.0.1:{port}/v1/chat/cancel"))
+            .bearer_auth(TOKEN)
+            .json(&json!({ "chat_id": "default" })),
+        StatusCode::OK,
+    )
+    .await;
+
+    timeout(DEADLINE, async {
+        loop {
+            let resp = request(
+                http.get(format!("http://127.0.0.1:{port}/v1/chat/turns?chat_id=default&limit=6"))
+                    .bearer_auth(TOKEN),
+                StatusCode::OK,
+            )
+            .await;
+            if resp["turns"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|t| t["status"].as_str())
+                .is_some_and(|st| matches!(st, "interrupted" | "failed" | "succeeded"))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("cancelled turn did not reach terminal status");
+
+    let cleared = request(
+        http.post(format!("http://127.0.0.1:{port}/v1/chat/clear"))
+            .bearer_auth(TOKEN)
+            .json(&json!({ "chat_id": "default" })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(cleared["ok"], true);
+    assert_eq!(cleared["context_epoch"], 2);
+    assert_eq!(cleared["frozen_memory_epoch"], 2);
+
+    stop.send(()).unwrap();
+    timeout(DEADLINE, task).await.unwrap().unwrap().unwrap();
+    core.shutdown().await.unwrap();
+    let _ = fs::remove_dir_all(&root);
 }

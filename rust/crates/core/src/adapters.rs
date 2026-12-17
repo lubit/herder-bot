@@ -40,6 +40,7 @@ pub struct ModelStreamRequest {
     pub frozen_prefix_hash: String,
     pub dynamic_context: String,
     pub history: Vec<ConversationMessage>,
+    pub history_turn_ids: Vec<String>,
     pub previous_turn_id: Option<String>,
     pub user_text: String,
     pub effort: Option<String>,

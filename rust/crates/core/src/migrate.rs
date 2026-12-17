@@ -36,6 +36,8 @@ const CHAT_COLUMNS: &str = "(
   scope_repo TEXT,
   title TEXT,
   frozen_memory_epoch INTEGER NOT NULL DEFAULT 1,
+  context_epoch INTEGER NOT NULL DEFAULT 1,
+  cleared_after_turn_rowid INTEGER NOT NULL DEFAULT 0,
   archived_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
@@ -52,6 +54,8 @@ CREATE TABLE IF NOT EXISTS chats (
   scope_repo TEXT,
   title TEXT,
   frozen_memory_epoch INTEGER NOT NULL DEFAULT 1,
+  context_epoch INTEGER NOT NULL DEFAULT 1,
+  cleared_after_turn_rowid INTEGER NOT NULL DEFAULT 0,
   archived_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
@@ -350,6 +354,43 @@ CREATE TABLE IF NOT EXISTS evolution_runs (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_evolution_runs_scope ON evolution_runs(repo_scope, created_at);
+CREATE TABLE IF NOT EXISTS memory_items (
+  item_id TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL DEFAULT 'main',
+  scope TEXT NOT NULL CHECK(scope IN ('bot_private', 'repo_shared', 'user_global')),
+  canonical_repo_id TEXT,
+  repo_slug TEXT,
+  kind TEXT NOT NULL CHECK(kind IN ('preference', 'arch_invariant', 'pitfall', 'decision', 'workflow')),
+  title TEXT NOT NULL,
+  content_md TEXT NOT NULL,
+  verified_level TEXT NOT NULL CHECK(verified_level IN ('verified', 'pitfall', 'unverified')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'superseded', 'stale', 'archived', 'forgotten')),
+  supersedes_id TEXT REFERENCES memory_items(item_id),
+  evidence_episodes_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(evidence_episodes_json)),
+  linked_files_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(linked_files_json)),
+  pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0, 1)),
+  recall_count INTEGER NOT NULL DEFAULT 0,
+  helpful_score REAL NOT NULL DEFAULT 0,
+  last_recalled_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_items_scope ON memory_items(scope, bot_id, canonical_repo_id, status);
+CREATE INDEX IF NOT EXISTS idx_memory_items_repo ON memory_items(repo_slug, status, kind);
+CREATE TABLE IF NOT EXISTS reflection_cursors (
+  cursor_key TEXT PRIMARY KEY,
+  last_rowid INTEGER NOT NULL DEFAULT 0,
+  last_run_at INTEGER NOT NULL,
+  meta_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(meta_json))
+);
+CREATE TABLE IF NOT EXISTS evolution_rejections (
+  fingerprint TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL DEFAULT 'main',
+  kind TEXT NOT NULL,
+  reason TEXT,
+  cooldown_until INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
 ";
 
 fn db_err(err: rusqlite::Error) -> CoreError {
@@ -471,6 +512,16 @@ fn rebuild_chats(conn: &Connection, cols: &HashSet<String>) -> CoreResult<()> {
         "'main'"
     };
     let title_col = if cols.contains("title") { "title" } else { "NULL" };
+    let context_epoch_col = if cols.contains("context_epoch") {
+        "context_epoch"
+    } else {
+        "1"
+    };
+    let cleared_rowid_col = if cols.contains("cleared_after_turn_rowid") {
+        "cleared_after_turn_rowid"
+    } else {
+        "0"
+    };
     let archived_col = if cols.contains("archived_at") {
         "archived_at"
     } else {
@@ -480,9 +531,11 @@ fn rebuild_chats(conn: &Connection, cols: &HashSet<String>) -> CoreResult<()> {
         "CREATE TABLE chats_new {CHAT_COLUMNS};
          INSERT INTO chats_new (
            rowid, chat_id, bot_id, channel, external_thread_id, scope_space_id, scope_repo,
-           title, frozen_memory_epoch, archived_at, created_at, updated_at
+           title, frozen_memory_epoch, context_epoch, cleared_after_turn_rowid,
+           archived_at, created_at, updated_at
          ) SELECT rowid, chat_id, {existing_bot}, channel, external_thread_id, scope_space_id, scope_repo,
-           {title_col}, frozen_memory_epoch, {archived_col}, created_at, updated_at
+           {title_col}, frozen_memory_epoch, {context_epoch_col}, {cleared_rowid_col},
+           {archived_col}, created_at, updated_at
            FROM chats;"
     ))
     .map_err(db_err)?;
@@ -541,6 +594,18 @@ fn migrate_schema(conn: &Connection) -> CoreResult<()> {
         if !chats.contains("archived_at") {
             conn.execute_batch("ALTER TABLE chats ADD COLUMN archived_at INTEGER")
                 .map_err(db_err)?;
+        }
+        if !chats.contains("context_epoch") {
+            conn.execute_batch(
+                "ALTER TABLE chats ADD COLUMN context_epoch INTEGER NOT NULL DEFAULT 1",
+            )
+            .map_err(db_err)?;
+        }
+        if !chats.contains("cleared_after_turn_rowid") {
+            conn.execute_batch(
+                "ALTER TABLE chats ADD COLUMN cleared_after_turn_rowid INTEGER NOT NULL DEFAULT 0",
+            )
+            .map_err(db_err)?;
         }
     }
 
@@ -609,5 +674,123 @@ mod tests {
         .unwrap();
         let err = conn.execute("UPDATE chats SET bot_id = 'other' WHERE chat_id = 'c1'", []);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn migrates_stage12_schema_fresh_and_legacy_idempotently() {
+        // 1. Fresh DB has new chats columns and all three v2.0 tables + indexes.
+        let mut fresh = Connection::open_in_memory().unwrap();
+        migrate_database(&mut fresh).unwrap();
+        // Idempotent second run.
+        migrate_database(&mut fresh).unwrap();
+
+        let chat_cols = table_columns(&fresh, "chats").unwrap();
+        assert!(chat_cols.contains("context_epoch"));
+        assert!(chat_cols.contains("cleared_after_turn_rowid"));
+
+        let item_cols = table_columns(&fresh, "memory_items").unwrap();
+        for expected in [
+            "item_id",
+            "bot_id",
+            "scope",
+            "canonical_repo_id",
+            "repo_slug",
+            "kind",
+            "title",
+            "content_md",
+            "verified_level",
+            "status",
+            "supersedes_id",
+            "evidence_episodes_json",
+            "linked_files_json",
+            "pinned",
+            "recall_count",
+            "helpful_score",
+            "last_recalled_at",
+            "created_at",
+            "updated_at",
+        ] {
+            assert!(item_cols.contains(expected), "missing memory_items.{expected}");
+        }
+        let cursor_cols = table_columns(&fresh, "reflection_cursors").unwrap();
+        assert!(cursor_cols.contains("cursor_key"));
+        assert!(cursor_cols.contains("last_rowid"));
+        assert!(cursor_cols.contains("last_run_at"));
+        assert!(cursor_cols.contains("meta_json"));
+
+        let rej_cols = table_columns(&fresh, "evolution_rejections").unwrap();
+        assert!(rej_cols.contains("fingerprint"));
+        assert!(rej_cols.contains("cooldown_until"));
+
+        // Verify CHECK constraints on memory_items and reflection_cursors.
+        fresh
+            .execute(
+                "INSERT INTO memory_items(item_id, scope, kind, title, content_md, verified_level, created_at, updated_at)
+                 VALUES ('mi_1', 'repo_shared', 'pitfall', 't', 'body', 'verified', 1, 1)",
+                [],
+            )
+            .unwrap();
+        assert!(
+            fresh
+                .execute(
+                    "INSERT INTO memory_items(item_id, scope, kind, title, content_md, verified_level, created_at, updated_at)
+                     VALUES ('mi_bad', 'invalid_scope', 'pitfall', 't', 'body', 'verified', 1, 1)",
+                    [],
+                )
+                .is_err()
+        );
+        assert!(
+            fresh
+                .execute(
+                    "INSERT INTO reflection_cursors(cursor_key, last_rowid, last_run_at, meta_json)
+                     VALUES ('episodes', 5, 1, 'not-json')",
+                    [],
+                )
+                .is_err()
+        );
+
+        // 2. Legacy DB (without title/archived_at/context_epoch/cleared_after_turn_rowid) upgrades
+        //    in exact TS column order: title -> archived_at -> context_epoch -> cleared_after_turn_rowid.
+        let mut legacy = Connection::open_in_memory().unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE chats (
+                   chat_id TEXT PRIMARY KEY,
+                   bot_id TEXT NOT NULL DEFAULT 'main',
+                   channel TEXT NOT NULL,
+                   external_thread_id TEXT,
+                   scope_space_id TEXT,
+                   scope_repo TEXT,
+                   frozen_memory_epoch INTEGER NOT NULL DEFAULT 1,
+                   created_at INTEGER NOT NULL,
+                   updated_at INTEGER NOT NULL,
+                   UNIQUE(bot_id, channel, external_thread_id)
+                 );
+                 INSERT INTO chats(chat_id, bot_id, channel, created_at, updated_at)
+                 VALUES ('default', 'main', 'herdr_local', 100, 200);",
+            )
+            .unwrap();
+        migrate_database(&mut legacy).unwrap();
+        let (ce, cleared): (i64, i64) = legacy
+            .query_row(
+                "SELECT context_epoch, cleared_after_turn_rowid FROM chats WHERE chat_id = 'default'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(ce, 1);
+        assert_eq!(cleared, 0);
+
+        let mut stmt = legacy.prepare("PRAGMA table_info(chats)").unwrap();
+        let ordered_cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let added_tail = &ordered_cols[ordered_cols.len() - 4..];
+        assert_eq!(
+            added_tail,
+            &["title", "archived_at", "context_epoch", "cleared_after_turn_rowid"]
+        );
     }
 }

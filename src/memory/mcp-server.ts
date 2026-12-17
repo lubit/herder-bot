@@ -1,8 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
-import { basename, join, normalize, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
 import {
@@ -14,29 +13,37 @@ import {
 } from "../core/bot-context.ts";
 import { BotIdSchema, getBot, type BotDescriptor } from "../core/bot-registry.ts";
 import { collectRuntimeSecrets, loadConfig } from "../core/config.ts";
-import { openDatabase, type EpisodeRow } from "../core/db.ts";
+import { episodeScopeRecord, openDatabase } from "../core/db.ts";
 import { HcClient } from "../core/hc-client.ts";
 import { redactText } from "../core/redact.ts";
+import { RepositoryScope, repositorySlug } from "../core/repo-id.ts";
 import { BoardUpsertSchema, ControlPlane } from "../worker/control-plane.ts";
 import { WorkerDispatcher } from "../worker/dispatcher.ts";
 import { workerAgent } from "../worker/instance-guard.ts";
 import { RunStatusSchema } from "../worker/run-contracts.ts";
 import { distillEpisode } from "./distiller.ts";
-import { searchMemory, type MemoryHit } from "./search.ts";
+import { repoKnowledgePath } from "./compiler.ts";
+import { readScopedMemoryFile, readUserMemory, repositoryScopeForBot, scopeLabel } from "./context.ts";
+import { readPublishedRevision } from "./git-publication.ts";
+import { repoIdSchema } from "./memory-items.ts";
+import { searchMemory, type MemoryAccess } from "./search.ts";
 
 const PROTOCOL_VERSION = "2024-11-05";
 export const MAX_MCP_FRAME_BYTES = 4 * 1024 * 1024;
 const SAFE_REPO_SLUG = /^[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,127}$/u;
 
-const MemorySearchArgsSchema = z.object({
-  query: z.string().max(2048).default(""),
+const RepositoryArgsSchema = z.object({
   repo_slug: z.string().min(1).max(256).optional(),
+  canonical_repo_id: repoIdSchema.optional(),
+  cwd: z.string().min(1).max(4096).optional(),
+});
+
+const MemorySearchArgsSchema = RepositoryArgsSchema.extend({
+  query: z.string().max(2048).default(""),
   limit: z.number().int().min(1).max(50).default(10),
 });
 
-const RepoPitfallsArgsSchema = z.object({
-  repo_slug: z.string().min(1).max(256).optional(),
-  cwd: z.string().min(1).max(4096).optional(),
+const RepoPitfallsArgsSchema = RepositoryArgsSchema.extend({
   limit: z.number().int().min(1).max(50).default(20),
 });
 
@@ -48,6 +55,7 @@ const RecordLessonArgsSchema = z.object({
   pitfalls_md: z.string().max(16_000).optional(),
   verified_level: z.enum(["verified", "pitfall", "unverified"]).default("verified"),
   repo_slug: z.string().regex(SAFE_REPO_SLUG).optional(),
+  canonical_repo_id: repoIdSchema.optional(),
   user_corrections: z.array(z.string().min(1).max(4000)).max(20).optional(),
 });
 
@@ -63,50 +71,8 @@ export interface MemoryMcpServiceOptions {
   readonly memoryDir: string;
   readonly secrets?: readonly string[];
   readonly hostId?: string;
-  readonly allowedRepoSlugs?: ReadonlySet<string>;
-}
-
-function sanitizeRepoFromCwd(cwd: string): string | undefined {
-  const base = basename(normalize(resolve(cwd)))
-    .normalize("NFKC")
-    .replace(/[^\p{L}\p{N}_.-]+/gu, "-")
-    .replace(/^[.]+/, "")
-    .slice(0, 128);
-  return SAFE_REPO_SLUG.test(base) ? base : undefined;
-}
-
-function deriveAllowedRepoSlugs(allowedRepos: readonly string[] | undefined): ReadonlySet<string> | undefined {
-  if (allowedRepos === undefined) return undefined;
-  const slugs = new Set<string>();
-  for (const repoPath of allowedRepos) {
-    const slug = sanitizeRepoFromCwd(repoPath) ?? basename(repoPath).trim();
-    if (slug) slugs.add(slug);
-  }
-  return slugs;
-}
-
-export function searchScopedMemory(
-  db: Database,
-  options: Parameters<typeof searchMemory>[1] = {},
-  allowedRepoSlugs?: ReadonlySet<string>,
-): readonly MemoryHit[] {
-  if (allowedRepoSlugs === undefined) return searchMemory(db, options);
-  if (allowedRepoSlugs.size === 0) return [];
-  const requestedLimit = options?.limit ?? 20;
-  if (options?.repoSlug && !allowedRepoSlugs.has(options.repoSlug)) return [];
-  const candidateLimit = Math.min(500, Math.max(requestedLimit * 5, 50));
-  return searchMemory(db, { ...options, limit: candidateLimit })
-    .filter((hit) => hit.repo_slug !== null && allowedRepoSlugs.has(hit.repo_slug))
-    .slice(0, requestedLimit);
-}
-
-function readOptionalFile(filePath: string, maxChars = 6000): string {
-  if (!existsSync(filePath)) return "";
-  try {
-    return readFileSync(filePath, "utf8").trim().slice(0, maxChars);
-  } catch {
-    return "";
-  }
+  readonly botId?: string;
+  readonly repositories?: RepositoryScope;
 }
 
 function parseCorrections(json: string | null): readonly string[] {
@@ -135,122 +101,115 @@ export class MemoryMcpService {
   private readonly memoryDir: string;
   private readonly secrets: readonly string[];
   private readonly hostId: string;
-  private readonly allowedRepoSlugs?: ReadonlySet<string>;
+  private readonly repositories: RepositoryScope;
+  private readonly access: MemoryAccess;
 
   constructor(options: MemoryMcpServiceOptions) {
     this.db = options.db;
     this.memoryDir = resolve(options.memoryDir);
     this.secrets = options.secrets ?? [];
     this.hostId = options.hostId ?? hostname();
-    this.allowedRepoSlugs = options.allowedRepoSlugs;
+    const botId = BotIdSchema.parse(options.botId ?? "main");
+    this.repositories = options.repositories ?? new RepositoryScope(botId === "main" ? undefined : []);
+    this.access = { botId, repoIds: this.repositories.ids };
   }
 
-  private readUserPreferences(): string {
-    return readOptionalFile(join(this.memoryDir, "USER.md"), 4000);
+  private userPreferences(revision?: string | null): string {
+    return this.clean(readUserMemory(this.memoryDir, revision, this.access.botId === "main" && this.repositories.ids === undefined));
   }
 
-  private readRepoKnowledge(repoSlug: string | undefined): string {
-    if (!repoSlug || !SAFE_REPO_SLUG.test(repoSlug)) return "";
-    if (this.allowedRepoSlugs !== undefined && !this.allowedRepoSlugs.has(repoSlug)) return "";
-    return readOptionalFile(join(this.memoryDir, "knowledge", `${repoSlug}.md`), 6000);
+  private clean<T extends string | null>(text: T): T extends null ? null : string;
+  private clean(text: string | null): string | null {
+    return text === null ? null : redactText(text, this.secrets);
   }
 
-  memorySearch(rawArgs: unknown) {
+  private repository(args: { readonly repo_slug?: string; readonly canonical_repo_id?: string; readonly cwd?: string }, ctx?: BotContext) {
+    const chat = ctx && this.db.query<{ scope_repo: string | null }>("SELECT scope_repo FROM chats WHERE chat_id = ? AND bot_id = ?")
+      .get(ctx.chatId, this.access.botId);
+    const hint = args.canonical_repo_id ?? (args.cwd ? resolve(args.cwd) : args.repo_slug) ?? chat?.scope_repo;
+    const canonical = this.repositories.resolve(hint);
+    const slug = scopeLabel(args.repo_slug ?? (args.cwd ? repositorySlug(args.cwd) : chat?.scope_repo));
+    const denied = Boolean(hint && !canonical && (this.repositories.ids !== undefined || args.canonical_repo_id || isAbsolute(hint)));
+    return { canonical, slug, denied };
+  }
+
+  memorySearch(rawArgs: unknown, ctx?: BotContext) {
     const args = MemorySearchArgsSchema.parse(rawArgs ?? {});
-    const hits = searchScopedMemory(this.db, {
+    return this.db.transaction(() => this.search(args, ctx)).immediate();
+  }
+
+  private search(args: z.output<typeof MemorySearchArgsSchema>, ctx?: BotContext) {
+    const revision = readPublishedRevision(this.db);
+    const repo = this.repository(args, ctx);
+    const hits = repo.denied ? [] : searchMemory(this.db, {
       query: args.query,
-      repoSlug: args.repo_slug,
+      repoSlug: repo.slug,
+      canonicalRepoId: repo.canonical,
+      onlyRepo: args.cwd !== undefined || args.canonical_repo_id !== undefined,
       limit: args.limit,
-    }, this.allowedRepoSlugs);
+      trackRecall: true,
+    }, this.access);
     return {
       episodes: hits.map((hit) => ({
         episode_id: hit.episode_id,
-        title: hit.title,
-        repo_slug: hit.repo_slug,
+        title: this.clean(hit.title),
+        repo_slug: this.clean(hit.repo_slug),
         verified_level: hit.verified_level,
-        summary_md: hit.summary_md,
-        pitfalls_md: hit.pitfalls_md,
-        md_path: hit.md_path,
+        summary_md: this.clean(hit.summary_md),
+        pitfalls_md: this.clean(hit.pitfalls_md),
+        md_path: this.clean(hit.md_path),
         verified_at: new Date(hit.created_at).toISOString().slice(0, 10),
         created_at: hit.created_at,
         score: hit.score,
       })),
-      user_preferences: this.readUserPreferences(),
+      user_preferences: this.userPreferences(revision),
     };
   }
 
-  repoPitfalls(rawArgs: unknown) {
+  repoPitfalls(rawArgs: unknown, ctx?: BotContext) {
     const args = RepoPitfallsArgsSchema.parse(rawArgs ?? {});
-    const repoSlug = args.repo_slug ?? (args.cwd ? sanitizeRepoFromCwd(args.cwd) : undefined);
+    return this.db.transaction(() => this.pitfalls(args, ctx)).immediate();
+  }
 
-    if (this.allowedRepoSlugs !== undefined) {
-      if (this.allowedRepoSlugs.size === 0 || (repoSlug && !this.allowedRepoSlugs.has(repoSlug))) {
-        return {
-          repo_slug: repoSlug ?? null,
-          pitfalls: [],
-          user_corrections: [],
-          knowledge_md: "",
-          user_preferences: this.readUserPreferences(),
-        };
-      }
-    }
-
-    const fetchLimit = this.allowedRepoSlugs !== undefined && !repoSlug ? Math.min(500, args.limit * 5) : args.limit;
-    const rawRows = repoSlug
-      ? this.db
-          .query<EpisodeRow>(
-            `SELECT * FROM episodes
-             WHERE deleted_at IS NULL AND repo_slug = ?
-               AND (verified_level = 'pitfall' OR (pitfalls_md IS NOT NULL AND pitfalls_md != '')
-                    OR (user_corrections_json IS NOT NULL AND user_corrections_json != '[]'))
-             ORDER BY created_at DESC LIMIT ?`,
-          )
-          .all(repoSlug, args.limit)
-      : this.db
-          .query<EpisodeRow>(
-            `SELECT * FROM episodes
-             WHERE deleted_at IS NULL
-               AND (verified_level = 'pitfall' OR (pitfalls_md IS NOT NULL AND pitfalls_md != '')
-                    OR (user_corrections_json IS NOT NULL AND user_corrections_json != '[]'))
-             ORDER BY created_at DESC LIMIT ?`,
-          )
-          .all(fetchLimit);
-
-    const rows = this.allowedRepoSlugs !== undefined
-      ? rawRows.filter((row) => row.repo_slug !== null && this.allowedRepoSlugs!.has(row.repo_slug)).slice(0, args.limit)
-      : rawRows;
+  private pitfalls(args: z.output<typeof RepoPitfallsArgsSchema>, ctx?: BotContext) {
+    const revision = readPublishedRevision(this.db);
+    const repo = this.repository(args, ctx);
+    const rows = repo.denied ? [] : searchMemory(this.db, {
+      repoSlug: repo.slug, canonicalRepoId: repo.canonical, limit: args.limit, onlyRepo: true, pitfallsOnly: true, trackRecall: true,
+    }, this.access);
 
     const correctionsSet = new Set<string>();
     const pitfalls = rows.map((row) => {
-      const corrections = parseCorrections(row.user_corrections_json);
+      const corrections = parseCorrections(row.user_corrections_json).map((value) => this.clean(value));
       for (const item of corrections) correctionsSet.add(item);
       return {
         episode_id: row.episode_id,
-        title: row.title,
-        repo_slug: row.repo_slug,
+        title: this.clean(row.title),
+        repo_slug: this.clean(row.repo_slug),
         verified_level: row.verified_level,
-        pitfalls_md: row.pitfalls_md,
-        summary_md: row.summary_md,
+        pitfalls_md: this.clean(row.pitfalls_md),
+        summary_md: this.clean(row.summary_md),
         user_corrections: corrections,
-        md_path: row.md_path,
+        md_path: this.clean(row.md_path),
         verified_at: new Date(row.created_at).toISOString().slice(0, 10),
       };
     });
 
+    const knowledge = repo.denied ? undefined : repo.canonical ? repoKnowledgePath(repo.canonical)
+      : this.access.botId === "main" && repo.slug && SAFE_REPO_SLUG.test(repo.slug) ? "knowledge/" + repo.slug + ".md" : undefined;
     return {
-      repo_slug: repoSlug ?? null,
+      repo_slug: this.clean(repo.slug ?? null),
       pitfalls,
       user_corrections: Array.from(correctionsSet),
-      knowledge_md: this.readRepoKnowledge(repoSlug),
-      user_preferences: this.readUserPreferences(),
+      knowledge_md: knowledge ? this.clean(readScopedMemoryFile(this.memoryDir, knowledge, revision)) : "",
+      user_preferences: this.userPreferences(revision),
     };
   }
 
-  recordLesson(rawArgs: unknown) {
+  recordLesson(rawArgs: unknown, ctx?: BotContext) {
     const args = RecordLessonArgsSchema.parse(rawArgs ?? {});
-    if (this.allowedRepoSlugs !== undefined && args.repo_slug && !this.allowedRepoSlugs.has(args.repo_slug)) {
-      throw new Error("Repository is outside allowed bot scope");
-    }
+    const repo = this.repository(args, ctx);
+    if (repo.denied) throw new Error("Repository is outside allowed bot scope");
     const clean = (text: string) => redactText(text, this.secrets);
     const episodeId = args.episode_id ?? `lesson-${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const row = distillEpisode(
@@ -259,13 +218,15 @@ export class MemoryMcpService {
         episodeId,
         hostId: this.hostId,
         harness: "shell",
-        repoSlug: args.repo_slug,
+        repoSlug: repo.slug && SAFE_REPO_SLUG.test(repo.slug) ? repo.slug : undefined,
         title: clean(args.title),
         goal: clean(args.goal),
         summaryMd: clean(args.summary_md),
         pitfallsMd: args.pitfalls_md !== undefined ? clean(args.pitfalls_md) : undefined,
         verifiedLevel: args.verified_level,
         userCorrections: args.user_corrections?.map(clean),
+        gitCommits: [episodeScopeRecord({ bot_id: this.access.botId, canonical_repo_id: repo.canonical ?? null,
+          scope: "bot_private", source: "lesson" })],
         createdAt: Date.now(),
       },
     );
@@ -289,6 +250,8 @@ const TOOL_DEFINITIONS = [
       properties: {
         query: { type: "string", description: "Search query (supports CJK, error codes, and keywords)." },
         repo_slug: { type: "string", description: "Optional repository slug to boost ranking." },
+        canonical_repo_id: { type: "string", description: "Limit to this authorized repository ID." },
+        cwd: { type: "string", description: "Limit to the authorized repository containing this directory." },
         limit: { type: "integer", minimum: 1, maximum: 50, default: 10 },
       },
       required: ["query"],
@@ -301,6 +264,7 @@ const TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         repo_slug: { type: "string", description: "Target repository slug." },
+        canonical_repo_id: { type: "string", description: "Canonical ID of an authorized repository." },
         cwd: { type: "string", description: "Working directory path used to infer repo_slug if omitted." },
         limit: { type: "integer", minimum: 1, maximum: 50, default: 20 },
       },
@@ -456,7 +420,7 @@ interface ResolvedTrust {
 
 function buildTrustScope(options: McpServerOptions): {
   readonly trust?: ResolvedTrust;
-  readonly allowedRepoSlugs?: ReadonlySet<string>;
+  readonly repositories?: RepositoryScope;
 } {
   const envBotId = options.env?.HERDR_BOT_ID?.trim() || undefined;
   const envChatId = options.env?.HERDR_BOT_CHAT_ID?.trim() || undefined;
@@ -464,7 +428,7 @@ function buildTrustScope(options: McpServerOptions): {
     options.botContext || options.botDescriptor || options.toolAuthorizer || envBotId || envChatId,
   );
   if (!hasTrustConfig) {
-    return { allowedRepoSlugs: options.allowedRepoSlugs };
+    return { repositories: options.repositories };
   }
   const rawBotId = options.botContext?.botId ?? options.botDescriptor?.botId ?? envBotId ?? "main";
   const botId = BotIdSchema.parse(rawBotId);
@@ -474,7 +438,7 @@ function buildTrustScope(options: McpServerOptions): {
     options.db,
     descriptor ?? { botId, allowedTools: undefined, allowedRepos: undefined, canDelegateTo: [] },
   );
-  const allowedRepoSlugs = options.allowedRepoSlugs ?? deriveAllowedRepoSlugs(descriptor?.allowedRepos);
+  const repositories = options.repositories ?? new RepositoryScope(descriptor?.allowedRepos ?? (botId === "main" ? undefined : []));
   return {
     trust: {
       botId,
@@ -484,7 +448,7 @@ function buildTrustScope(options: McpServerOptions): {
       authorizer,
       explicitContext: options.botContext,
     },
-    allowedRepoSlugs,
+    repositories,
   };
 }
 
@@ -509,8 +473,8 @@ function resolveCallContext(db: Database, trust: ResolvedTrust, rawArgs: Record<
 }
 
 export function createMcpServer(options: McpServerOptions): McpServerHandle {
-  const { trust, allowedRepoSlugs } = buildTrustScope(options);
-  const service = new MemoryMcpService({ ...options, allowedRepoSlugs });
+  const { trust, repositories } = buildTrustScope(options);
+  const service = new MemoryMcpService({ ...options, botId: trust?.botId ?? options.botId, repositories });
   const controls = options.controls ?? new ControlPlane(options.db, undefined, options.secrets);
   const inFlight = new Set<Promise<void>>();
   const input = options.input ?? process.stdin;
@@ -594,9 +558,9 @@ export function createMcpServer(options: McpServerOptions): McpServerHandle {
         const cleanArgs = stripContextFields(asArgsRecord(effectiveArgs));
 
         let result: unknown;
-        if (call.name === "memory_search") result = service.memorySearch(effectiveArgs);
-        else if (call.name === "repo_pitfalls") result = service.repoPitfalls(effectiveArgs);
-        else if (call.name === "record_lesson") result = service.recordLesson(effectiveArgs);
+        if (call.name === "memory_search") result = service.memorySearch(effectiveArgs, ctx);
+        else if (call.name === "repo_pitfalls") result = service.repoPitfalls(effectiveArgs, ctx);
+        else if (call.name === "record_lesson") result = service.recordLesson(effectiveArgs, ctx);
         else if (call.name === "board_upsert_item") result = controls.upsertItem(effectiveArgs);
         else if (call.name === "worker_status") result = controls.workerStatus(effectiveArgs);
         else if (call.name === "worker_dispatch") result = controls.dispatchWorker(effectiveArgs, ctx);
@@ -706,6 +670,7 @@ export async function startStdioMcpServer(env: NodeJS.ProcessEnv = process.env):
     db,
     memoryDir: config.memoryDir,
     secrets,
+    repositories: repositoryScopeForBot(config, process.cwd()),
     controls: new ControlPlane(db, dispatcher, secrets),
     ...(hasScopedEnv ? { env, configDir: config.configDir, botDescriptor } : {}),
   });

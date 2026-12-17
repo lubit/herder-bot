@@ -2,15 +2,21 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { readBotFile } from "../core/config.ts";
+import { readBotFile, readBotFileBytes } from "../core/config.ts";
 import { redactText } from "../core/redact.ts";
-import { searchScopedMemory } from "../memory/mcp-server.ts";
+import type { RepositoryScope } from "../core/repo-id.ts";
+import { verifiedMemoryMarkdown } from "../memory/compiler.ts";
+import { MEMORY_READ_ATTEMPTS, readCompiledMemory, readMemorySnapshot, scopeLabel } from "../memory/context.ts";
+import { readPublishedRevision } from "../memory/git-publication.ts";
+import { searchMemory } from "../memory/search.ts";
 import { MAX_SUMMARY_ATTEMPTS, SqliteRunStore } from "../worker/run-store.ts";
 import type { InboundHub } from "./channel.ts";
 import type { PersistentStreamRequest } from "./cli-session-pool.ts";
 import {
   SendChatRequestSchema,
+  SqliteChatStore,
   type ChatEventRecord,
+  type ChatClearResult,
   type ChatRecord,
   type ChatStore,
   type ChatTurnRecord,
@@ -58,16 +64,19 @@ export class FileSystemPromptFilesProvider implements PromptFilesProvider {
   private readonly memoryPath: string;
   private readonly userPath: string;
 
-  constructor(paths?: { readonly soulPath?: string; readonly memoryPath?: string; readonly userPath?: string }) {
+  constructor(paths?: { readonly soulPath?: string; readonly memoryPath?: string; readonly userPath?: string },
+    private readonly compiled?: { readonly db: Database; readonly memoryDir: string; readonly botId: string; readonly repositories: RepositoryScope }) {
     const baseDir = join(homedir(), ".config", "herdr-core");
     this.soulPath = paths?.soulPath ?? join(baseDir, "bots", "main", "SOUL.md");
     this.memoryPath = paths?.memoryPath ?? join(baseDir, "bots", "main", "MEMORY.md");
     this.userPath = paths?.userPath ?? join(baseDir, "memory", "USER.md");
   }
 
-  private readOrFallback(filePath: string, fallback: string): string {
+  private readOrFallback(filePath: string, fallback: string, verifyHash = false): string {
     try {
-      return readBotFile(filePath)?.trim() || fallback;
+      const bytes = verifyHash ? readBotFileBytes(filePath) : undefined;
+      const text = verifyHash ? (bytes && verifiedMemoryMarkdown(bytes)) : readBotFile(filePath);
+      return text?.trim() || fallback;
     } catch {
       return fallback;
     }
@@ -77,12 +86,26 @@ export class FileSystemPromptFilesProvider implements PromptFilesProvider {
     return this.readOrFallback(this.soulPath, DEFAULT_SOUL);
   }
 
-  async loadMemorySnapshot(epoch: number): Promise<{ readonly epoch: number; readonly content: string }> {
-    return { epoch, content: this.readOrFallback(this.memoryPath, DEFAULT_MEMORY) };
+  async loadMemorySnapshot(epoch: number, chat?: ChatRecord): Promise<{ readonly epoch: number; readonly content: string }> {
+    return { epoch, content: this.readCompiledPrompt(chat)?.memory ?? this.readOrFallback(this.memoryPath, DEFAULT_MEMORY, true) };
+  }
+
+  get compiledDatabase(): Database | undefined { return this.compiled?.db; }
+
+  readCompiledPrompt(chat?: ChatRecord, db = this.compiledDatabase) {
+    const options = this.compiled;
+    if (!options) return undefined;
+    const view = readCompiledMemory(db, options.memoryDir, options.botId,
+      options.repositories.resolve(chat?.scope_repo ?? chat?.scope_space_id));
+    const local = this.readOrFallback(this.memoryPath, DEFAULT_MEMORY, true);
+    return { revision: view.revision, unavailable: view.unavailable,
+      memory: view.content ? local + "\n\n" + view.content : local, user: view.user || DEFAULT_USER };
   }
 
   async loadUserProfile(): Promise<string> {
-    return this.readOrFallback(this.userPath, DEFAULT_USER);
+    const options = this.compiled;
+    if (options) return readCompiledMemory(options.db, options.memoryDir, options.botId).user || DEFAULT_USER;
+    return this.readOrFallback(this.userPath, DEFAULT_USER, true);
   }
 }
 
@@ -93,16 +116,18 @@ export class NoopMemoryRecallProvider implements MemoryRecallProvider {
 }
 
 export class FtsMemoryRecallProvider implements MemoryRecallProvider {
-  constructor(private readonly db: Database, private readonly repoSlugs?: ReadonlySet<string>) {}
+  constructor(private readonly db: Database, private readonly botId = "main", private readonly repositories?: RepositoryScope) {}
 
   async recall(query: MemoryRecallQuery): Promise<readonly MemorySnippet[]> {
     const repoFromRef = query.contextRefs.find((r) => r.kind === "repo" || r.kind === "space")?.id;
-    const repoSlug = query.repoSlug ?? repoFromRef ?? undefined;
-    const hits = searchScopedMemory(this.db, {
+    const hint = query.repoSlug ?? query.spaceId ?? repoFromRef;
+    const hits = searchMemory(this.db, {
       query: query.query.slice(0, 1024),
-      repoSlug: repoSlug && repoSlug.length > 0 ? repoSlug : undefined,
+      repoSlug: scopeLabel(hint),
+      canonicalRepoId: this.repositories?.resolve(hint),
       limit: query.limit ?? 5,
-    }, this.repoSlugs);
+      trackRecall: true,
+    }, { botId: this.botId, repoIds: this.repositories?.ids });
     return hits.map((hit) => ({
       episode_id: hit.episode_id,
       title: hit.title,
@@ -156,6 +181,24 @@ function buildFrozenPrefixText(soul: string, memory: string, user: string, epoch
   ].join("\n");
 }
 
+const MEMORY_HEADING = "### Recalled Memory";
+const MEMORY_BUDGET = 6000;
+const memoryLabel = (m: MemorySnippet) => `- [${m.verified_level}] ${m.title} (${(m.md_path || m.episode_id).slice(0, 512)}${m.verified_at ? ` · verified ${m.verified_at}` : ""}): `;
+
+function budgetMemories(memories: readonly MemorySnippet[]): readonly MemorySnippet[] {
+  let remaining = MEMORY_BUDGET - MEMORY_HEADING.length;
+  const bounded: MemorySnippet[] = [];
+  for (const memory of memories) {
+    const compact = { ...memory, title: memory.title.replace(/\s+/gu, " ").slice(0, 256) };
+    const labelLength = memoryLabel(compact).length + 1;
+    if (labelLength >= remaining) break;
+    const summary = compact.summary.slice(0, Math.min(1500, remaining - labelLength)).replace(/[\uD800-\uDBFF]$/u, "");
+    bounded.push({ ...compact, summary });
+    remaining -= labelLength + summary.length;
+  }
+  return bounded;
+}
+
 function buildDynamicContextText(contextRefs: readonly ContextRef[], memories: readonly MemorySnippet[]): string {
   const sections: string[] = [];
   if (contextRefs.length > 0) {
@@ -168,10 +211,7 @@ function buildDynamicContextText(contextRefs: readonly ContextRef[], memories: r
     sections.push(["### Referenced Context", ...lines].join("\n"));
   }
   if (memories.length > 0) {
-    const lines = memories.map(
-      (m) => `- [${m.verified_level}] ${m.title} (${m.md_path}${m.verified_at ? ` · verified ${m.verified_at}` : ""}): ${m.summary}`,
-    );
-    sections.push(["### Recalled Memory", ...lines].join("\n"));
+    sections.push([MEMORY_HEADING, ...memories.map((m) => memoryLabel(m) + m.summary)].join("\n"));
   }
   return sections.join("\n\n");
 }
@@ -225,6 +265,9 @@ interface SummaryRun {
 
 class TurnCancelledError extends Error {}
 
+const matchesChat = (snapshot: FrozenPrefixSnapshot, chat: ChatRecord) => snapshot.epoch === chat.frozen_memory_epoch
+  && snapshot.contextEpoch === chat.context_epoch && snapshot.scopeRepo === chat.scope_repo && snapshot.scopeSpaceId === chat.scope_space_id;
+
 async function runUntilAbort<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
   signal.throwIfAborted();
   const { promise, reject } = Promise.withResolvers<never>();
@@ -242,6 +285,7 @@ export class BrainEngine {
   private readonly store: ChatStore;
   private readonly hub: InboundHub;
   private readonly promptFiles: PromptFilesProvider;
+  private readonly prefixDb?: Database;
   private readonly memoryRecall: MemoryRecallProvider;
   private readonly runStore?: SqliteRunStore;
   private readonly frozenPrefixCache = new Map<string, FrozenPrefixSnapshot>();
@@ -254,34 +298,70 @@ export class BrainEngine {
     this.hub = options.hub;
     this.providers = options.providerRegistry ?? new ProviderRegistry(undefined, { modelProvider: options.modelProvider });
     this.promptFiles = options.promptFiles ?? new FileSystemPromptFilesProvider();
+    this.prefixDb = this.store instanceof SqliteChatStore ? this.store.db : this.promptFiles.compiledDatabase ?? options.db;
     this.memoryRecall = options.memoryRecall ?? new NoopMemoryRecallProvider();
     if (options.db) this.runStore = new SqliteRunStore(options.db);
   }
 
   async getFrozenPrefix(chatId: string, signal?: AbortSignal): Promise<FrozenPrefixSnapshot> {
-    const botId = this.options.botId;
-    const chat = this.store.getChat(chatId) ?? this.store.ensureChat({ chat_id: chatId, bot_id: botId });
-    if (botId !== undefined && chat.bot_id !== botId) throw new Error("chats.bot_id is immutable");
-    const cacheKey = `${chat.bot_id}:${chat.chat_id}:${chat.frozen_memory_epoch}`;
-    const cached = this.frozenPrefixCache.get(cacheKey);
-    if (cached) return cached;
-
-    const [soul, memorySnapshot, user] = await Promise.all([
-      this.promptFiles.loadSoul(),
-      this.promptFiles.loadMemorySnapshot(chat.frozen_memory_epoch),
-      this.promptFiles.loadUserProfile(),
-    ]);
     signal?.throwIfAborted();
-    const content = buildFrozenPrefixText(soul, memorySnapshot.content, user, chat.frozen_memory_epoch);
-    const snapshot: FrozenPrefixSnapshot = {
-      chatId: chat.chat_id,
-      epoch: chat.frozen_memory_epoch,
-      content,
-      hash: sha256Hex(content),
-      createdAt: Date.now(),
+    const botId = this.options.botId;
+    if (!this.store.getChat(chatId)) this.store.ensureChat({ chat_id: chatId, bot_id: botId });
+    const read = () => {
+      const chat = this.store.getChat(chatId)!;
+      if (botId !== undefined && chat.bot_id !== botId) throw new Error("chats.bot_id is immutable");
+      return { chat, compiled: this.promptFiles.readCompiledPrompt?.(chat, this.prefixDb) };
     };
-    this.frozenPrefixCache.set(cacheKey, snapshot);
-    return snapshot;
+    for (let attempt = 1; attempt <= MEMORY_READ_ATTEMPTS; attempt++) {
+      const { chat, compiled } = readMemorySnapshot(this.prefixDb, read);
+      if (compiled?.unavailable && attempt < MEMORY_READ_ATTEMPTS) continue;
+      const cached = this.frozenPrefixCache.get(chatId);
+      if (!compiled && cached && matchesChat(cached, chat)) return cached;
+
+      const [soul, memory, user] = await Promise.all([
+        this.promptFiles.loadSoul(),
+        compiled?.memory ?? this.promptFiles.loadMemorySnapshot(chat.frozen_memory_epoch, chat).then(({ content }) => content),
+        compiled?.user ?? this.promptFiles.loadUserProfile(),
+      ]);
+      signal?.throwIfAborted();
+      const content = buildFrozenPrefixText(soul, memory, user, chat.frozen_memory_epoch);
+      const snapshot: FrozenPrefixSnapshot = {
+        chatId: chat.chat_id, epoch: chat.frozen_memory_epoch, contextEpoch: chat.context_epoch,
+        scopeRepo: chat.scope_repo, scopeSpaceId: chat.scope_space_id,
+        ...(compiled && { publishedRevision: compiled.revision }),
+        content, hash: sha256Hex(content), createdAt: Date.now(),
+      };
+      // Recheck outside the snapshot, including the legacy-to-first-publication transition.
+      if (!this.isCurrentPrefix(snapshot)) continue;
+      if (cached && matchesChat(cached, chat) && cached.publishedRevision === snapshot.publishedRevision
+        && cached.hash === snapshot.hash) return cached;
+      this.frozenPrefixCache.set(chatId, snapshot);
+      return snapshot;
+    }
+    throw new Error("Memory publication changed during prefix read");
+  }
+
+  clearChatContext(chatId: string): ChatClearResult | null {
+    const result = this.store.clearChatContext(chatId, this.options.botId);
+    if (!result) return null;
+    this.frozenPrefixCache.delete(chatId);
+    this.providers.closeChat(chatId);
+    return result;
+  }
+
+  private isCurrentPrefix(prefix: FrozenPrefixSnapshot): boolean {
+    const check = () => {
+      const current = this.store.getChat(prefix.chatId);
+      return !!current && matchesChat(prefix, current)
+        && (!this.prefixDb || !("publishedRevision" in prefix) || readPublishedRevision(this.prefixDb) === prefix.publishedRevision);
+    };
+    return readMemorySnapshot(this.prefixDb, check);
+  }
+
+  warmChatPrefix(chatId: string, prefix: FrozenPrefixSnapshot, selection?: { provider: string; model: string; effort?: SendChatRequest["effort"] }): void {
+    if (this.closing || !this.isCurrentPrefix(prefix)) return;
+    this.providers.warm({ chatId, ...selection, frozenPrefix: prefix.content, prefixHash: prefix.hash,
+      contextEpoch: prefix.contextEpoch, scopeRepo: prefix.scopeRepo }, selection === undefined);
   }
 
   enqueueTurn(rawInput: SendChatInput): EnqueueTurnResult {
@@ -447,27 +527,22 @@ export class BrainEngine {
   }
 
   private buildHistory(chatId: string, excludeTurnId: string) {
-    const history: ConversationMessage[] = [];
-    const turns = this.options.db
-      ? this.options.db.query<ChatTurnRecord>(
-        "SELECT * FROM chat_turns WHERE chat_id = ? AND turn_id <> ? AND turn_kind = 'user' "
-        + "AND status = 'succeeded' AND reply_md IS NOT NULL ORDER BY rowid DESC LIMIT 20",
-      ).all(chatId, excludeTurnId).reverse()
-      : this.store.listTurns(chatId, Number.MAX_SAFE_INTEGER).filter((turn) =>
-        turn.turn_id !== excludeTurnId && turn.turn_kind === "user" && turn.status === "succeeded" && turn.reply_md !== null,
-      ).slice(-20);
-    for (const turn of turns) {
-      history.push({ role: "user", content: turn.user_text }, { role: "assistant", content: turn.reply_md! });
-    }
-    return { history, previousTurnId: turns.at(-1)?.turn_id ?? null };
+    const turns = this.store.listHistoryTurns(chatId, excludeTurnId);
+    const history = turns.flatMap((turn): ConversationMessage[] => {
+      const reply = turn.reply_md!;
+      if (turn.turn_kind === "run_summary") {
+        return [{ role: "assistant", content: reply.startsWith("[Run Summary]") ? reply : "[Run Summary] " + reply }];
+      }
+      return [{ role: "user", content: turn.user_text }, { role: "assistant", content: reply }];
+    });
+    return { history, historyTurnIds: turns.map(({ turn_id }) => turn_id) };
   }
 
-  private async recallMemory(task: PendingTurn): Promise<readonly MemorySnippet[]> {
-    const { input, chat, contextRefs } = task;
+  private async recallMemory(task: PendingTurn, prefix: FrozenPrefixSnapshot): Promise<readonly MemorySnippet[]> {
+    const { input, contextRefs } = task;
     try {
       return await this.memoryRecall.recall({
-        query: input.text.slice(0, 1024), chatId: chat.chat_id,
-        repoSlug: input.scope_repo ?? chat.scope_repo, spaceId: input.scope_space_id ?? chat.scope_space_id,
+        query: input.text.slice(0, 1024), chatId: prefix.chatId, repoSlug: prefix.scopeRepo, spaceId: prefix.scopeSpaceId,
         contextRefs, limit: 5,
       });
     } catch {
@@ -533,18 +608,18 @@ export class BrainEngine {
       return { completed, event };
     };
     const { completed, event } = this.options.db ? this.options.db.transaction(finish).immediate() : finish();
+    if (completed.turn_kind === "run_summary" && completed.status === "succeeded") this.providers.closeChat(completed.chat_id);
     this.deliverEvent(task.chat.channel, event);
     return completed;
   }
 
   private async executeTurn(task: PendingTurn): Promise<ChatTurnRecord> {
     const { turn, contextRefs, selection, controller } = task;
-    const latest = this.store.getTurn(turn.turn_id);
-    if (!latest) throw new Error("Turn no longer exists");
-    if (latest.status !== "queued") return latest;
+    const startedAt = Date.now();
+    const claim = this.store.startQueuedTurn(turn.turn_id, startedAt);
+    if (!claim.claimed) return claim.turn;
     const { adapter, timeoutMs } = selection;
     const { signal } = controller;
-    const startedAt = Date.now();
     let activeProvider = selection.provider;
     let model = selection.model;
     let currentPhase: "recalling" | "starting" | "thinking" | "tool" | "streaming" = "recalling";
@@ -581,22 +656,28 @@ export class BrainEngine {
 
     const timer = setTimeout(() => controller.abort(new Error("Turn timed out after " + timeoutMs + " ms")), timeoutMs);
     try {
-      this.store.updateTurnStatus(turn.turn_id, "running", { started_at: startedAt });
       emitStatus();
       if (!adapter) throw new Error("Unsupported model provider: " + activeProvider);
       const request: PersistentStreamRequest = await runUntilAbort(signal, async () => {
-        prefix = await this.getFrozenPrefix(turn.chat_id, signal);
-        signal.throwIfAborted();
         const summary = turn.turn_kind === "run_summary";
+        let recalledMemories: readonly MemorySnippet[];
+        // Recall is asynchronous. Retry both reads if a publication landed in between.
+        for (let attempt = 1; ; attempt++) {
+          prefix = await this.getFrozenPrefix(turn.chat_id, signal);
+          signal.throwIfAborted();
+          recalledMemories = summary ? [] : budgetMemories(await this.recallMemory(task, prefix));
+          signal.throwIfAborted();
+          if (this.isCurrentPrefix(prefix)) break;
+          if (attempt === MEMORY_READ_ATTEMPTS) throw new Error("Memory publication changed during recall");
+        }
         const userText = summary ? this.summaryPrompt(task) : turn.user_text;
-        const recalledMemories = summary ? [] : await this.recallMemory(task);
-        signal.throwIfAborted();
         recalledCount = recalledMemories.length;
         return {
           chatId: turn.chat_id, turnId: turn.turn_id, frozenPrefix: prefix.content,
           prefixHash: prefix.hash, frozenMemoryEpoch: prefix.epoch, model: selection.model, effort: selection.effort,
+          contextEpoch: prefix.contextEpoch, scopeRepo: prefix.scopeRepo,
           dynamicContext: buildDynamicContextText(contextRefs, recalledMemories),
-          ...(summary ? { history: [], previousTurnId: null } : this.buildHistory(turn.chat_id, turn.turn_id)),
+          ...(summary ? { history: [], historyTurnIds: [] } : this.buildHistory(turn.chat_id, turn.turn_id)),
           userText, contextRefs, recalledMemories,
           botContext: { botId: task.chat.bot_id, chatId: turn.chat_id, turnId: turn.turn_id, turnKind: turn.turn_kind, principal: "bot" },
         };

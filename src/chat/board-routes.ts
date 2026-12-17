@@ -5,6 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { redactJson, redactText, type JsonValue } from "../core/redact.ts";
 import { adoptCandidate, type AutonomyGrantRow } from "../evolution/autonomy.ts";
+import { applyReflectionProposal, updatePendingReflectionProposal, type ReflectionContext } from "../evolution/reflection.ts";
 import type { SkillRegistryRow } from "../evolution/proposer.ts";
 import { computeEvolutionStats, type EvolutionStatsReport } from "../evolution/stats.ts";
 import type { ModelCatalog } from "./brain.ts";
@@ -42,6 +43,7 @@ export interface BoardRoutesContext {
   readonly botDir?: string;
   readonly memoryDir?: string;
   readonly secrets?: readonly string[];
+  readonly reflectionRepositories?: ReflectionContext["repositories"];
 }
 
 interface BotDescriptor {
@@ -427,9 +429,26 @@ export function performOrcaItemAction(
 
   const now = Date.now();
   const payload = safeJsonObject(row.payload_json);
+  const reflected = row.kind === "skill_proposal" && payload.source === "reflection";
+  const adoptedReflection = reflected && (input.action === "adopt" || input.action === "approve");
+  if (reflected && !adoptedReflection && input.action !== "defer" && input.action !== "cancel") {
+    return { statusCode: 409, body: { ok: false, error: "invalid_proposal_action" } };
+  }
   let nextStatus: "working" | "waiting" | "done" | "canceled";
 
-  if (row.kind === "skill_proposal" && (input.action === "adopt" || input.action === "approve")) {
+  if (adoptedReflection) {
+    if (!ctx.memoryDir) return { statusCode: 503, body: { ok: false, error: "memory_unavailable" } };
+    if (row.status !== "needs_you" && row.status !== "waiting") {
+      return { statusCode: 409, body: { ok: false, error: "proposal_not_pending" } };
+    }
+    try {
+      applyReflectionProposal({ db, memoryDir: ctx.memoryDir, secrets: ctx.secrets, repositories: ctx.reflectionRepositories },
+        { itemId: row.item_id, version: row.version });
+    } catch (error) {
+      return { statusCode: 400, body: { ok: false, error: "adopt_failed", message: redactText(String(error), ctx.secrets) } };
+    }
+    nextStatus = "done";
+  } else if (row.kind === "skill_proposal" && (input.action === "adopt" || input.action === "approve")) {
     const parsed = ProposalPayloadSchema.safeParse(payload);
     if (!parsed.success) {
       return { statusCode: 400, body: { ok: false, error: "invalid_proposal_payload" } };
@@ -460,15 +479,21 @@ export function performOrcaItemAction(
     nextStatus = "canceled";
   }
 
-  const nextPayload = input.choice !== undefined
-    ? { ...payload, choice: redactText(input.choice, ctx.secrets) }
-    : payload;
-  const updated = db.run(
-    "UPDATE bot_items SET status = ?, payload_json = ?, version = version + 1, updated_at = ? WHERE item_id = ? AND version = ?",
-    nextStatus, JSON.stringify(nextPayload), now, row.item_id, row.version,
-  );
-  if (updated.changes === 0) {
-    return { statusCode: 409, body: { ok: false, error: "version_conflict" } };
+  if (!adoptedReflection) {
+    const nextPayload = { ...payload,
+      ...(input.choice === undefined ? {} : { choice: redactText(input.choice, ctx.secrets) }),
+      ...(input.note === undefined ? {} : { note: redactText(input.note, ctx.secrets) }),
+      ...(row.kind === "skill_proposal" && nextStatus === "canceled" && (input.note ?? input.choice) !== undefined
+        ? { rejection_reason: redactText((input.note ?? input.choice)!, ctx.secrets) } : {}),
+    };
+    const updated = reflected ? updatePendingReflectionProposal({ db, secrets: ctx.secrets }, {
+      itemId: row.item_id, version: row.version, status: input.action === "cancel" ? "canceled" : "waiting",
+      payload: nextPayload, reason: input.note ?? input.choice,
+    }) : db.run(
+      "UPDATE bot_items SET status = ?, payload_json = ?, version = version + 1, updated_at = max(?, updated_at + 1) WHERE item_id = ? AND version = ?",
+      nextStatus, JSON.stringify(nextPayload), now, row.item_id, row.version,
+    ).changes > 0;
+    if (!updated) return { statusCode: 409, body: { ok: false, error: "version_conflict" } };
   }
 
   const nextVersion = row.version + 1;

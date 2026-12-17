@@ -324,3 +324,113 @@ CREATE TABLE autonomy_grants (
 | **`herdr-botd` 崩溃或升级重启** | SQLite WAL 持久化所有队列与字节偏移；Hook 通过固定 `0700` Unix Socket 重连；未完成回合标 `interrupted` 供一键续跑。 |
 | **人类中途接管 Worker 现场** | 用户在 TUI 执行 `/keep` 或调用 `/v1/worker/keep` 时，`human_kept = 1`，立即暂停自动派发并撤销 `idle_ttl` 自动销毁。 |
 | **自我进化写坏规则导致能力退化** | 生产运行严格锁定 `active_version`；Oracle 失败或用户回滚时原子切回 `active_version - 1`，memory Git 仓一键 `git revert`。 |
+
+---
+
+## 5. v2.0 演进规划：会话治理、记忆体系升级与基于会话的自进化引擎
+
+> **设计总纲**：在保留 v1.0 扎实运行底座（SQLite WAL、幂等 Turn、WS 游标续传、多 Bot 隔离与 Worker 沙箱）的前提下，围绕**会话可重置与不失忆**、**记忆防投毒与编译式物化**、**分级自进化与确定性验证闭环**三大主线推进，并确保 TS/Rust 双端 SQLite Schema 与 HTTP 契约 100% 对齐。
+
+### 5.1 会话治理模型（Session Governance）
+
+1. **双形态会话生命周期**：
+   - **Home Chat（`default` / `<bot_id>:home`）**：每个 Bot 的单例常驻总控台与收件箱，**不可归档**；通过 `context_epoch` 与 `cleared_after_turn_rowid` 水位线实现逻辑分段，支持原地 `/clear` 重置模型上下文与界面视图，同时完整保留 SQLite 账本、外键血缘（`bot_runs` / `bot_items`）、长期记忆及进行中后台 Run。
+   - **Task Thread（命名任务线程）**：绑定显式 `bot_id + scope_repo`，独立生命周期（`active -> archived`），支持 `/threads`、`/switch`（切入即同事务回放近期 turns 并校准 WS 游标）与 `/home` 导航。
+   - **三种语义严格分离**：
+     - **纯清屏（`Ctrl+L`）**：仅清空终端可见区并重绘状态头，不碰上下文；
+     - **上下文重置（`/clear`）**：单事务推进 `context_epoch += 1`、`frozen_memory_epoch += 1`、`cleared_after_turn_rowid = MAX(rowid)`，立即回收常驻 CLI 进程并失效冻结前缀缓存，禁止在 `running` 回合期间清空（引导先 `/stop`）；
+     - **归档 / 物理遗忘（Archive / Forget）**：分别处理线程收起与敏感内容物理抹除 + 派生失效，不混入日常 `/clear`。
+2. **消除 `run_summary` 失忆断层与双状态对齐**：
+   - `GET /v1/chat/turns` 与 `BrainEngine.buildHistory` 统一严格过滤 `rowid > chats.cleared_after_turn_rowid`，并将 `turn_kind IN ('user', 'run_summary')` 纳入上下文构建（`run_summary` 作为带 `[Run Summary]` 标记的 assistant 事件），彻底消除 Bot 刚发完 Run 汇总下一句就失忆的断层。
+   - SQLite 回合账本是唯一恢复真值源；内存 `PersistentCliPool` 仅作可丢弃热缓存，仅当 `(bot_id, scope_repo, context_epoch, session_key, last_committed_turn_id)` 全吻合时热复用，否则按账本重建。
+   - 后续 P1 引入 `chat_checkpoints` 滚动压缩，支持长对话跨引擎（Claude ↔ Codex ↔ Agy ↔ Gemini）无损重建。
+
+### 5.2 记忆体系 v2（原子记忆 + 编译物化 + 硬隔离检索）
+
+1. **四层职责重新对齐（L0–L3）**：
+   - **L0（`episodes`）**：发生了什么——Harvester 补采 `tool_use` / `tool_result` 关键摘要（改动文件、命令与退出码、报错首尾行）及 Failure-to-Fix 轨迹，摆脱 32KB 原始对话流水账。
+   - **L1（`memory_items` → 编译生成 `USER.md` / `knowledge/<repo>.md`）**：应该记住什么——将声明式知识拆为带证据与生命周期的原子条目，支持 `ADD / UPDATE / SUPERSEDE / NOOP` 写时冲突消解，由确定性编译器物化为有行数硬上限的 Markdown 视图（`USER.md ≤ 80 行`、`knowledge/<repo>.md ≤ 150 行`），彻底消灭无限追加与截断毒化。
+   - **L2（`skills/` + `skills_registry`）**：遇到某类任务**如何执行与验收**——接入 `BrainEngine` / `RunSupervisor` 热路径，授权与版本状态按 `bot_id × canonical_repo_id × skill_slug × version` 隔离，证据撤回联动复核。
+   - **L3（`MEMORY.md`）**：会话启动冻结索引（`≤ 120 行`，汇总高频 L1 原子记忆与活跃 L2 索引），记录 `content_hash` 并在 `/clear` 或新 Thread 时按 `frozen_memory_epoch` 刷新，严格护 Prompt Cache。
+2. **三层作用域与 SQL 前置硬隔离**：
+   - 仓库标识升级为 **`canonical_repo_id`**（规范化 Git remote URL 哈希，无 remote 则取 `realpath` 哈希），消除同名目录碰撞。
+   - 所有检索在 SQL 层强制前置过滤三个作用域：`bot_private`（Bot 私有）、`repo_shared`（绑定授权仓库）、`user_global`（经用户确认的全局偏好）。
+3. **FTS5 修复与预算治理**：
+   - 取消多符号词强 `AND` 绞杀，改为加权 `OR` + 精确命中加分；
+   - 排序公式引入可信度权重（`verified × 1.5`、`pitfall × 1.3`、`unverified × 0.5`）与差异化半衰期（`pinned` / `arch_invariant` / `preference` 长寿豁免自动淘汰，临时排障按 30 天衰减）；
+   - `BrainEngine` 动态记忆注入强制硬预算（单轮 `≤ 6000 chars` / 约 `2000 tokens`），只注紧凑摘要与引用 ID。
+
+### 5.3 基于会话的自进化引擎（Self-Evolution Loop）与 5 大工程护栏
+
+采用 **信号采集 → Sleep-Time 异步反思 → Git-Backed 分级进化 → 代谢 GC 与原子回滚** 闭环，强制落实 5 条防漂移护栏：
+
+1. **高信噪比进化信号采集**：
+   - **显式纠偏**：`chat_corrections`、对话打断修正与人工后续 Commit 的 `Correction Delta`；
+   - **审批拒绝**：`bot_items` 拒绝/暂缓操作及其附带原因；
+   - **失败-恢复轨迹（Failure-to-Fix）**：从 `tool_use`/`tool_result` 中提取“命令报错 → 修改 → 同类命令退出码 0”的真实排障链路；
+   - **Run 遥测**：一次验收通过率、自修轮次、`/keep` 接管与耗时（P1/P2 驱动 `routing.toml`）。
+2. **Sleep-Time Consolidation（异步反思管道）**：
+   - 按 `reflection_cursors` 游标在任务后/空闲/定时增量消费新证据，反思器严格**无写工具、只读隔离上下文**，仅输出结构化 JSON 变更（绝不直接对 `MEMORY.md` 打自由文本 Patch）。
+   - **防性格漂移**：沟通偏好与编码习惯写入 `USER.md`（L1），默认禁止自动提议改写 `SOUL.md`；`routing.toml` 仅由客观 Run 遥测统计调整，不靠单次聊天感想改写。
+3. **Git-Backed 分级进化与原子回滚**：
+   - **Level A（低风险自动提交 — Auto-Commit）**：**仅限带执行证据的 `verified` 客观环境事实与已验证避坑**，写入 `memory_items` → 确定性编译物化 Markdown → 自动 `git commit` 并在简报留痕。
+   - **Level B（中/高风险人工审批 — Human-in-the-Loop）**：新增/修改 `skills/*.md`、高权重规则变更或删除提案写入 `bot_items`（`kind = 'skill_proposal'`），**每日限流汇总**推送，附触发原会话证据与 Diff；被 Reject 后写入反例记录并启动 **30 天冷却期**防止重复骚扰。
+   - **代谢 GC（Decay & Pruning）**：为每条 `memory_items` / Skill 追踪 `recall_count`、`last_recalled_at`、`helpful_score`、`linked_files_json`；定期 GC 将长期低效或无召回的非豁免条目归档（`pinned = 1` 与 `arch_invariant` 豁免自动淘汰）；当 `linked_files` 发生大改或删除时自动标 `stale` 降权。
+   - **原子回滚（`hc-bot mem rollback <commit>`）**：封装 `git revert <commit>` + 重建受影响的 SQLite 索引（`memory_items` / `episodes_fts`）+ 递增受影响会话的 `frozen_memory_epoch`，杜绝“磁盘回滚、索引/内存仍为旧规则”的脑裂。
+
+### 5.4 v2.0 冻结核心表增量 Schema（TS/Rust 双端 Parity）
+
+```sql
+-- chats 表增量列（兼容历史库幂等 ALTER TABLE）
+ALTER TABLE chats ADD COLUMN context_epoch INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE chats ADD COLUMN cleared_after_turn_rowid INTEGER NOT NULL DEFAULT 0;
+
+-- L1 原子记忆表（编译生成 USER.md / knowledge/<repo>.md / MEMORY.md 的单一真值源）
+CREATE TABLE IF NOT EXISTS memory_items (
+  item_id TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL DEFAULT 'main',
+  scope TEXT NOT NULL CHECK(scope IN ('bot_private', 'repo_shared', 'user_global')),
+  canonical_repo_id TEXT,
+  repo_slug TEXT,
+  kind TEXT NOT NULL CHECK(kind IN ('preference', 'arch_invariant', 'pitfall', 'decision', 'workflow')),
+  title TEXT NOT NULL,
+  content_md TEXT NOT NULL,
+  verified_level TEXT NOT NULL CHECK(verified_level IN ('verified', 'pitfall', 'unverified')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'superseded', 'stale', 'archived', 'forgotten')),
+  supersedes_id TEXT REFERENCES memory_items(item_id),
+  evidence_episodes_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(evidence_episodes_json)),
+  linked_files_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(linked_files_json)),
+  pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0, 1)),
+  recall_count INTEGER NOT NULL DEFAULT 0,
+  helpful_score REAL NOT NULL DEFAULT 0,
+  last_recalled_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_items_scope ON memory_items(scope, bot_id, canonical_repo_id, status);
+CREATE INDEX IF NOT EXISTS idx_memory_items_repo ON memory_items(repo_slug, status, kind);
+
+-- Sleep-Time 异步反思增量游标 & 拒绝冷却账本
+CREATE TABLE IF NOT EXISTS reflection_cursors (
+  cursor_key TEXT PRIMARY KEY,           -- e.g. 'episodes', 'corrections', 'rejections'
+  last_rowid INTEGER NOT NULL DEFAULT 0,
+  last_run_at INTEGER NOT NULL,
+  meta_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(meta_json))
+);
+
+CREATE TABLE IF NOT EXISTS evolution_rejections (
+  fingerprint TEXT PRIMARY KEY,          -- proposal 去重签名
+  bot_id TEXT NOT NULL DEFAULT 'main',
+  kind TEXT NOT NULL,
+  reason TEXT,
+  cooldown_until INTEGER NOT NULL,       -- 默认 +30 天冷却
+  created_at INTEGER NOT NULL
+);
+```
+
+### 5.5 演进路线与北极星指标
+
+- **P0（近期 · 止血与最小闭环）**：会话 `/clear` + `/threads` + `/switch` + `/home` + `Ctrl+L` + `run_summary` 上下文修复；记忆 `memory_items` + 工具轨迹采集 + 编译物化 L1/L3 + FTS5 预算修复；Sleep-Time Reflection 引擎（Level A/B 分级 + 代谢 GC + `mem rollback` 原子回滚）；双端 Schema 与 HTTP API Parity。
+- **P1（中期 · 质量跃升与评测闭环）**：仓库级 `Verify Contract` + 沙箱自修循环并入 `RunSupervisor`；异构多模型 Review 模板；`chat_checkpoints` 滚动压缩；真实 `Correction Delta` 管道与基于历史 Commit 的 Holdout A/B 回放评测。
+- **P2（远期 · 数据驱动路由与分域自治）**：L2 Skill/记忆因果归因淘汰；`(任务 × 仓库)` 数据驱动智能路由；按 `Bot × 仓库 × 技能版本` 开放窄域 L3→L4 独立交付（一票熔断回滚）。
+- **北极星指标**：首次验收通过率（目标 `>75%`）、人工改写率（L4 域 `<10%`）、同类 `pitfall` 30 天复发率趋近 0、单轮记忆注入 `<2000 tokens`、L4 回滚率 `<2%`。

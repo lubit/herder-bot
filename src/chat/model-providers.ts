@@ -149,6 +149,8 @@ export interface WarmSessionInput extends TurnSelectionInput {
   readonly chatId: string;
   readonly frozenPrefix: string;
   readonly prefixHash: string;
+  readonly contextEpoch?: number;
+  readonly scopeRepo?: string | null;
 }
 
 export interface ModelCatalogProvider {
@@ -373,7 +375,7 @@ export class ProviderRegistry {
     const cli = provider === "auto" && !this.options.gateway ? this.firstAvailableCli()
       : isBuiltinCliAgentId(provider) ? { id: provider, launch: this.detectCli(provider, this.discoverCli()) } : undefined;
     if (!cli?.launch || cliEngine(cli) === "gemini") return;
-    this.pool.warm(input.chatId, this.sessionSpec(cli.id, cli.launch, model, effort, input.frozenPrefix, input.prefixHash), onlyIfMissing);
+    this.pool.warm(input.chatId, this.sessionSpec(cli.id, cli.launch, model, effort, input), onlyIfMissing);
   }
 
   closeChat(chatId: string): void { this.pool?.closeChat(chatId, this.botId); }
@@ -388,12 +390,13 @@ export class ProviderRegistry {
     };
   }
 
-  private sessionSpec(id: BuiltinCliAgentId, launch: ResolvedCliLaunch, model: string, effort: ModelEffort, frozenPrefix: string, prefixHash: string): PersistentSessionSpec {
+  private sessionSpec(id: BuiltinCliAgentId, launch: ResolvedCliLaunch, model: string, effort: ModelEffort,
+    { frozenPrefix, prefixHash, contextEpoch, scopeRepo }: Pick<WarmSessionInput, "frozenPrefix" | "prefixHash" | "contextEpoch" | "scopeRepo">): PersistentSessionSpec {
     const engine = cliEngine({ id, launch });
     const options = this.cliOptions(engine, launch);
     const base = {
       ...options, binary: launch.command, argvPrefix: launch.argvPrefix, launchSignature: launch.launchSignature,
-      key: JSON.stringify([id, this.config.strict_mcp]), model, effort, prefixHash,
+      key: JSON.stringify([id, this.config.strict_mcp, contextEpoch ?? 1, scopeRepo ?? null]), model, effort, prefixHash,
       permissionScopeHash: this.permissionScopeHash, mcpConfigHash: computeMcpConfigHash(this.options.mcpConfigPath),
     };
     const formatInput = (req: ModelStreamRequest, first: boolean) => first ? buildClaudePromptBody(req) : buildFollowUpPromptBody(req);
@@ -415,7 +418,7 @@ export class ProviderRegistry {
     const pool = this.pool;
     if (pool && id !== "gemini") return {
       id: engine, persistentSession: true, stream: (request, signal) => pool.stream(request.chatId,
-        this.sessionSpec(id, launch, request.model ?? "", request.effort ?? "", request.frozenPrefix, request.prefixHash), request, signal),
+        this.sessionSpec(id, launch, request.model ?? "", request.effort ?? "", request), request, signal),
     };
     if (engine === "codex") return new CodexExecJsonModelProvider(options);
     if (engine === "agy") return new AgyStreamJsonModelProvider(options);

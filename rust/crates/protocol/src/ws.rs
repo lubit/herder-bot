@@ -32,7 +32,10 @@ pub enum WsMessage {
         chat_id: Option<String>,
         active: ModelSelection,
     },
-    Event(ChatEventRecord),
+    Event {
+        generation: u64,
+        event: ChatEventRecord,
+    },
     EndpointUpdated(EndpointFile),
 }
 
@@ -41,6 +44,7 @@ pub enum WsCommand {
     Subscribe {
         chat_id: String,
         after_seq: u64,
+        generation: u64,
     },
     Cancel {
         chat_id: String,
@@ -61,6 +65,7 @@ pub struct SeqDeduplicator {
 struct SeqState {
     chat_id: String,
     last_seq: u64,
+    generation: u64,
 }
 
 impl SeqDeduplicator {
@@ -69,6 +74,7 @@ impl SeqDeduplicator {
             inner: Arc::new(Mutex::new(SeqState {
                 chat_id: chat_id.into(),
                 last_seq: initial_seq,
+                generation: 1,
             })),
         }
     }
@@ -76,6 +82,13 @@ impl SeqDeduplicator {
     pub fn snapshot(&self) -> (String, u64) {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (guard.chat_id.clone(), guard.last_seq)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
     }
 
     pub fn last_seq(&self) -> u64 {
@@ -90,21 +103,29 @@ impl SeqDeduplicator {
             .clone()
     }
 
-    /// Switches to a new chat thread and resets the sequence cursor to that thread's `after_seq`.
-    pub fn switch_chat(&self, chat_id: impl Into<String>, after_seq: u64) {
+    /// Switches to a new chat thread (or epoch watermark) and advances the subscription generation.
+    pub fn switch_chat(&self, chat_id: impl Into<String>, after_seq: u64) -> u64 {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.chat_id = chat_id.into();
         guard.last_seq = after_seq;
+        guard.generation = guard.generation.saturating_add(1);
+        guard.generation
+    }
+
+    /// Accepts an event iff it belongs to the active chat and has a strictly greater `seq`,
+    /// returning the subscription generation under which it was accepted.
+    pub fn accept_with_generation(&self, chat_id: &str, seq: u64) -> Option<u64> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.chat_id != chat_id || seq <= guard.last_seq {
+            return None;
+        }
+        guard.last_seq = seq;
+        Some(guard.generation)
     }
 
     /// Accepts an event iff it belongs to the active chat and has a strictly greater `seq`.
     pub fn accept(&self, chat_id: &str, seq: u64) -> bool {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.chat_id != chat_id || seq <= guard.last_seq {
-            return false;
-        }
-        guard.last_seq = seq;
-        true
+        self.accept_with_generation(chat_id, seq).is_some()
     }
 }
 
@@ -114,9 +135,14 @@ pub struct WsHandle {
 }
 
 impl WsHandle {
-    pub fn subscribe(&self, chat_id: String, after_seq: u64) {
-        self.dedup.switch_chat(chat_id.clone(), after_seq);
-        let _ = self.cmd_tx.send(WsCommand::Subscribe { chat_id, after_seq });
+    pub fn subscribe(&self, chat_id: String, after_seq: u64) -> u64 {
+        let generation = self.dedup.switch_chat(chat_id.clone(), after_seq);
+        let _ = self.cmd_tx.send(WsCommand::Subscribe {
+            chat_id,
+            after_seq,
+            generation,
+        });
+        generation
     }
 
     pub fn cancel(&self, chat_id: String, turn_id: Option<String>) {
@@ -195,10 +221,11 @@ async fn run_ws_supervisor(
                                 let _ = msg_tx.send(WsMessage::State(WsConnectionState::Closed));
                                 return;
                             }
-                            Some(WsCommand::Subscribe { chat_id, after_seq }) => {
-                                dedup.switch_chat(chat_id, after_seq);
-                                backoff = INITIAL_BACKOFF;
-                                break;
+                            Some(WsCommand::Subscribe { generation, .. }) => {
+                                if dedup.generation() == generation {
+                                    backoff = INITIAL_BACKOFF;
+                                    break;
+                                }
                             }
                             Some(WsCommand::Cancel { .. }) => {
                                 // HTTP cancel handles cancellation when WS is offline.
@@ -332,10 +359,19 @@ async fn run_single_connection(
                         let _ = sink.close().await;
                         return ConnectionExit::Shutdown;
                     }
-                    Some(WsCommand::Subscribe { chat_id, after_seq }) => {
-                        dedup.switch_chat(chat_id.clone(), after_seq);
-                        if let Ok(payload) = serde_json::to_string(&WsClientFrame::Subscribe { chat_id: Some(chat_id), after_seq })
-                            && sink.send(Message::Text(payload.into())).await.is_err()
+                    Some(WsCommand::Subscribe {
+                        chat_id,
+                        after_seq,
+                        generation,
+                    }) => {
+                        if dedup.generation() != generation {
+                            continue;
+                        }
+                        let effective_after = dedup.last_seq().max(after_seq);
+                        if let Ok(payload) = serde_json::to_string(&WsClientFrame::Subscribe {
+                            chat_id: Some(chat_id),
+                            after_seq: effective_after,
+                        }) && sink.send(Message::Text(payload.into())).await.is_err()
                         {
                             return ConnectionExit::Disconnected { was_connected: true };
                         }
@@ -366,8 +402,11 @@ async fn run_single_connection(
                                 }
                                 WsServerFrame::Event { .. } => {
                                     if let Some(event) = frame.into_event()
-                                        && dedup.accept(&event.chat_id, event.seq)
-                                        && msg_tx.send(WsMessage::Event(event)).is_err()
+                                        && let Some(generation) =
+                                            dedup.accept_with_generation(&event.chat_id, event.seq)
+                                        && msg_tx
+                                            .send(WsMessage::Event { generation, event })
+                                            .is_err()
                                     {
                                         return ConnectionExit::Shutdown;
                                     }
@@ -402,19 +441,25 @@ mod tests {
     #[test]
     fn dedup_preserves_cursor_across_reconnect_and_rejects_duplicates() {
         let dedup = SeqDeduplicator::new("default", 10);
+        assert_eq!(dedup.generation(), 1);
         assert!(!dedup.accept("default", 9));
         assert!(!dedup.accept("default", 10));
         assert!(!dedup.accept("other-chat", 11));
-        assert!(dedup.accept("default", 11));
+        assert_eq!(dedup.accept_with_generation("default", 11), Some(1));
         assert_eq!(dedup.last_seq(), 11);
         assert!(!dedup.accept("default", 11));
-        assert!(dedup.accept("default", 15));
+        assert_eq!(dedup.accept_with_generation("default", 15), Some(1));
         assert_eq!(dedup.snapshot(), ("default".to_string(), 15));
 
-        // Switching chat resets cursor cleanly to the new thread's baseline.
-        dedup.switch_chat("main:topic-2", 0);
-        assert!(!dedup.accept("default", 16));
-        assert!(dedup.accept("main:topic-2", 1));
+        // Same-chat /clear advances generation & resets watermark cleanly.
+        assert_eq!(dedup.switch_chat("default", 15), 2);
+        assert_eq!(dedup.accept_with_generation("default", 15), None);
+        assert_eq!(dedup.accept_with_generation("default", 16), Some(2));
+
+        // Switching chat resets cursor cleanly to the new thread's baseline and bumps generation.
+        assert_eq!(dedup.switch_chat("main:topic-2", 0), 3);
+        assert!(!dedup.accept("default", 17));
+        assert_eq!(dedup.accept_with_generation("main:topic-2", 1), Some(3));
         assert_eq!(dedup.last_seq(), 1);
     }
 }

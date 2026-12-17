@@ -9,12 +9,24 @@ use herdr_bot_protocol::{
     RunSnapshotView, StatsResponse, SummaryChatDigest, SummaryEpisodeDigest, SummaryPendingItem,
     SummaryResponse,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use icu_properties::CodePointMapData;
+use icu_properties::props::GeneralCategory;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::config::{is_valid_bot_id, list_bots};
+#[cfg(test)]
+use crate::db::PublishedMemoryRev;
 use crate::db::{DbHandle, EnsureChatParams, append_event_in, ensure_chat_in, now_ms};
-use crate::redact::{redact_json, redact_text};
+use crate::memory_pub::{
+    MemoryDirLock, MemoryGit, assert_no_pending_rollback, assert_no_pending_rollback_in,
+    bump_memory_epoch_in, checked_compiler_edits_in, ensure_published_baseline,
+    prune_published_views, publish_memory_views_in, reconcile_item_evidence_in,
+    reconcile_memory_write, write_memory_commit_in,
+};
+use crate::redact::{redact_json, redact_text, sha256_hex};
+use crate::repo_id::{RepositoryScope, is_canonical_repo_id, nfkc_normalize};
 use crate::{CoreError, CoreResult};
 
 #[derive(Debug, Clone)]
@@ -676,10 +688,609 @@ pub fn build_orca_board(
     })
 }
 
+const REFLECTION_DAY_MS: i64 = 86_400_000;
+const REFLECTION_COOLDOWN_MS: i64 = 30 * REFLECTION_DAY_MS;
+const PROPOSAL_KEY_PREFIX: &str = "reflection_proposal:";
+const DAILY_KEY_PREFIX: &str = "reflection_daily_proposals:";
+const REJECTION_COUNTER_KEY: &str = "reflection_unreported_rejections";
+const LEDGER_INIT_KEY: &str = "reflection_proposal_ledger_initialized";
+
+#[derive(Debug, Clone)]
+struct ReflectionProposal {
+    fingerprint: String,
+    bot_id: String,
+    canonical_repo_id: Option<String>,
+    repo_slug: Option<String>,
+    summary: String,
+    source_episodes: Vec<String>,
+    correction_id: Option<String>,
+    source_chat_id: Option<String>,
+}
+
+fn normalized_reflection_text(text: &str) -> String {
+    let nfkc = nfkc_normalize(text);
+    let gc = CodePointMapData::<GeneralCategory>::new();
+    let stripped: String = nfkc
+        .chars()
+        .filter(|&c| gc.get(c) != GeneralCategory::Format)
+        .collect();
+    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn contains_protected_pair(haystack: &str, stem: &str, ext: &str) -> bool {
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(stem) {
+        let after_stem = &haystack[offset + pos + stem.len()..];
+        let after_ws1 = after_stem.trim_start();
+        if let Some(after_dot) = after_ws1.strip_prefix('.') {
+            let after_ws2 = after_dot.trim_start();
+            if after_ws2.starts_with(ext) {
+                return true;
+            }
+        }
+        offset += pos + stem.len();
+    }
+    false
+}
+
+fn mentions_protected_target(text: &str) -> bool {
+    let norm = normalized_reflection_text(text).to_lowercase();
+    contains_protected_pair(&norm, "soul", "md")
+        || contains_protected_pair(&norm, "routing", "toml")
+}
+
+fn reflection_fingerprint(
+    bot_id: &str,
+    canonical_repo_id: Option<&str>,
+    summary: &str,
+) -> String {
+    let norm_lower = normalized_reflection_text(summary).to_lowercase();
+    let serialized = serde_json::to_string(&json!([
+        bot_id,
+        canonical_repo_id,
+        "workflow",
+        norm_lower
+    ]))
+    .unwrap_or_default();
+    sha256_hex(serialized.as_bytes())
+}
+
+fn escape_markdown_angle(text: &str) -> String {
+    text.replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn same_memory_title(title: &str) -> String {
+    nfkc_normalize(title)
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn verified_weight(level: &str) -> f64 {
+    match level {
+        "verified" => 1.5,
+        "pitfall" => 1.3,
+        _ => 0.5,
+    }
+}
+
+fn is_ref_id(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_reflection_proposal(chat_bot_id: &str, payload: &Value) -> Option<ReflectionProposal> {
+    let obj = payload.as_object()?;
+    if obj.get("source").and_then(Value::as_str) != Some("reflection") {
+        return None;
+    }
+    let fingerprint = obj.get("fingerprint").and_then(Value::as_str)?;
+    if !is_sha256_hex(fingerprint) {
+        return None;
+    }
+    let bot_id = obj.get("bot_id").and_then(Value::as_str)?;
+    if !is_valid_bot_id(bot_id) || bot_id != chat_bot_id {
+        return None;
+    }
+    let canonical_repo_id = match obj.get("canonical_repo_id")? {
+        Value::Null => None,
+        Value::String(s) if is_canonical_repo_id(s) => Some(s.clone()),
+        _ => return None,
+    };
+    let repo_slug = match obj.get("repo_slug")? {
+        Value::Null => None,
+        Value::String(s) if is_valid_bot_id(s) => Some(s.clone()),
+        _ => return None,
+    };
+    let raw_summary = obj.get("summary").and_then(Value::as_str)?;
+    let summary = raw_summary.trim();
+    if summary.is_empty() || summary.chars().count() > 1500 || mentions_protected_target(summary) {
+        return None;
+    }
+    let source_episodes_arr = obj.get("source_episodes").and_then(Value::as_array)?;
+    if source_episodes_arr.len() > 1 {
+        return None;
+    }
+    let mut source_episodes = Vec::with_capacity(source_episodes_arr.len());
+    for entry in source_episodes_arr {
+        let id = entry.as_str()?;
+        if !is_ref_id(id) {
+            return None;
+        }
+        source_episodes.push(id.to_string());
+    }
+    let correction_id = match obj.get("correction_id") {
+        None => None,
+        Some(Value::String(s)) if is_ref_id(s) => Some(s.clone()),
+        _ => return None,
+    };
+    let source_chat_id = match obj.get("source_chat_id") {
+        None => None,
+        Some(Value::String(s)) if s.chars().count() <= 512 => Some(s.clone()),
+        _ => return None,
+    };
+    if let Some(turn_val) = obj.get("source_turn_id") {
+        let turn_str = turn_val.as_str()?;
+        if turn_str.chars().count() > 512 {
+            return None;
+        }
+    }
+    if fingerprint != reflection_fingerprint(bot_id, canonical_repo_id.as_deref(), summary) {
+        return None;
+    }
+    Some(ReflectionProposal {
+        fingerprint: fingerprint.to_string(),
+        bot_id: bot_id.to_string(),
+        canonical_repo_id,
+        repo_slug,
+        summary: summary.to_string(),
+        source_episodes,
+        correction_id,
+        source_chat_id,
+    })
+}
+
+fn count_event_in(tx: &Transaction<'_>, key: &str, time: i64) -> CoreResult<()> {
+    tx.execute(
+        "INSERT INTO reflection_cursors(cursor_key, last_rowid, last_run_at) VALUES (?1, 1, ?2)
+         ON CONFLICT(cursor_key) DO UPDATE SET last_rowid = last_rowid + 1, last_run_at = excluded.last_run_at",
+        params![key, time],
+    )
+    .map_err(|e| CoreError::Internal(format!("reflection cursor count error: {e}")))?;
+    Ok(())
+}
+
+fn read_proposal_ledger_in(
+    tx: &Transaction<'_>,
+    fingerprint: &str,
+) -> CoreResult<Option<(String, String)>> {
+    let key = format!("{PROPOSAL_KEY_PREFIX}{fingerprint}");
+    let row: Option<(Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT json_extract(meta_json, '$.item_id'), json_extract(meta_json, '$.state')
+             FROM reflection_cursors
+             WHERE cursor_key = ?1",
+            params![key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| CoreError::Internal(format!("read proposal ledger error: {e}")))?;
+    Ok(match row {
+        Some((Some(id), Some(state))) => Some((id, state)),
+        _ => None,
+    })
+}
+
+fn write_proposal_ledger_in(
+    tx: &Transaction<'_>,
+    fingerprint: &str,
+    item_id: &str,
+    state: &str,
+    time: i64,
+) -> CoreResult<()> {
+    let key = format!("{PROPOSAL_KEY_PREFIX}{fingerprint}");
+    let meta = json!({ "item_id": item_id, "state": state }).to_string();
+    tx.execute(
+        "INSERT INTO reflection_cursors(cursor_key, last_run_at, meta_json) VALUES (?1, ?2, ?3)
+         ON CONFLICT(cursor_key) DO UPDATE SET last_run_at = excluded.last_run_at, meta_json = excluded.meta_json",
+        params![key, time, meta],
+    )
+    .map_err(|e| CoreError::Internal(format!("write proposal ledger error: {e}")))?;
+    Ok(())
+}
+
+fn save_rejection_in(
+    tx: &Transaction<'_>,
+    proposal: &ReflectionProposal,
+    reason: Option<&str>,
+    time: i64,
+) -> CoreResult<()> {
+    let cooldown_until = time.saturating_add(REFLECTION_COOLDOWN_MS);
+    tx.execute(
+        "INSERT INTO evolution_rejections(fingerprint, bot_id, kind, reason, cooldown_until, created_at)
+         VALUES (?1, ?2, 'skill_proposal', ?3, ?4, ?5)
+         ON CONFLICT(fingerprint) DO UPDATE SET
+           reason = excluded.reason,
+           cooldown_until = excluded.cooldown_until,
+           created_at = excluded.created_at
+         WHERE excluded.created_at >= evolution_rejections.created_at",
+        params![
+            proposal.fingerprint,
+            proposal.bot_id,
+            reason,
+            cooldown_until,
+            time
+        ],
+    )
+    .map_err(|e| CoreError::Internal(format!("save evolution_rejections error: {e}")))?;
+    Ok(())
+}
+
+fn initialize_proposal_ledger_in(
+    tx: &Transaction<'_>,
+    now: i64,
+    secrets: &[String],
+) -> CoreResult<()> {
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM reflection_cursors WHERE cursor_key = ?1",
+            params![LEDGER_INIT_KEY],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| CoreError::Internal(format!("check ledger init error: {e}")))?;
+    if exists.is_some() {
+        return Ok(());
+    }
+
+    let legacy_rows: Vec<(String, String, String, String, i64, i64)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT i.item_id, c.bot_id, i.payload_json, i.status, i.created_at, i.updated_at
+                 FROM bot_items i
+                 JOIN chats c USING(chat_id)
+                 WHERE i.kind = 'skill_proposal' AND i.item_id GLOB 'reflection-*'
+                 ORDER BY i.created_at, i.rowid",
+            )
+            .map_err(|e| CoreError::Internal(format!("legacy ledger prepare error: {e}")))?;
+        stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .map_err(|e| CoreError::Internal(format!("legacy ledger map error: {e}")))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| CoreError::Internal(format!("legacy ledger row error: {e}")))?
+    };
+
+    for (item_id, bot_id, payload_json, status, created_at, updated_at) in legacy_rows {
+        let Some(suffix) = item_id.strip_prefix("reflection-") else {
+            continue;
+        };
+        if Uuid::parse_str(suffix).is_err() {
+            continue;
+        }
+        let Ok(payload_val) = serde_json::from_str::<Value>(&payload_json) else {
+            continue;
+        };
+        let Some(proposal) = parse_reflection_proposal(&bot_id, &payload_val) else {
+            continue;
+        };
+        let state = match status.as_str() {
+            "canceled" => "rejected",
+            "done" => "approved",
+            _ => "pending",
+        };
+        let day_bucket = created_at - created_at.rem_euclid(REFLECTION_DAY_MS);
+        let daily_key = format!("{DAILY_KEY_PREFIX}{day_bucket}");
+        count_event_in(tx, &daily_key, created_at)?;
+        write_proposal_ledger_in(tx, &proposal.fingerprint, &item_id, state, updated_at)?;
+        if state == "rejected" {
+            let reason = ["rejection_reason", "note", "choice"]
+                .into_iter()
+                .find_map(|field| payload_val.get(field).and_then(Value::as_str))
+                .map(|raw| {
+                    let bounded: String = raw.chars().take(1000).collect();
+                    redact_text(&bounded, secrets)
+                });
+            save_rejection_in(tx, &proposal, reason.as_deref(), updated_at)?;
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO reflection_cursors(cursor_key, last_run_at) VALUES (?1, ?2)",
+        params![LEDGER_INIT_KEY, now],
+    )
+    .map_err(|e| CoreError::Internal(format!("mark ledger initialized error: {e}")))?;
+    Ok(())
+}
+
+fn pending_reflection_proposal_in(
+    tx: &Transaction<'_>,
+    item_id: &str,
+    version: i64,
+) -> CoreResult<Option<ReflectionProposal>> {
+    let row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT c.bot_id, i.payload_json
+             FROM bot_items i
+             JOIN chats c USING(chat_id)
+             WHERE i.item_id = ?1
+               AND i.version = ?2
+               AND i.kind = 'skill_proposal'
+               AND i.status IN ('needs_you', 'waiting')",
+            params![item_id, version],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| CoreError::Internal(format!("pending proposal lookup error: {e}")))?;
+    let Some((bot_id, payload_json)) = row else {
+        return Ok(None);
+    };
+    let Ok(payload_val) = serde_json::from_str::<Value>(&payload_json) else {
+        return Ok(None);
+    };
+    let Some(proposal) = parse_reflection_proposal(&bot_id, &payload_val) else {
+        return Ok(None);
+    };
+    let Some((ledger_item_id, ledger_state)) = read_proposal_ledger_in(tx, &proposal.fingerprint)?
+    else {
+        return Ok(None);
+    };
+    if ledger_item_id == item_id && ledger_state == "pending" {
+        Ok(Some(proposal))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Inserts or supersedes a `bot_private` `workflow` memory item in `memory_items`,
+/// matching TS `upsertMemoryItem()` in `src/memory/memory-items.ts:79-118`.
+/// Returns `Ok(true)` if `memory_items` was mutated, `Ok(false)` on NOOP.
+fn upsert_approved_workflow_memory_in(
+    tx: &Transaction<'_>,
+    proposal: &ReflectionProposal,
+    now: i64,
+) -> CoreResult<bool> {
+    let title_suffix: String = proposal.summary.chars().take(180).collect();
+    let title = format!("Approved workflow: {title_suffix}");
+    let title_key = same_memory_title(&title);
+    let content_md = escape_markdown_angle(&proposal.summary);
+    let mut incoming_evidence = proposal.source_episodes.clone();
+    incoming_evidence.sort();
+    incoming_evidence.dedup();
+
+    struct PriorItem {
+        item_id: String,
+        title: String,
+        content_md: String,
+        verified_level: String,
+        status: String,
+        supersedes_id: Option<String>,
+        evidence_episodes_json: String,
+        linked_files_json: String,
+        pinned: i64,
+        recall_count: i64,
+        helpful_score: f64,
+        last_recalled_at: Option<i64>,
+        created_at: i64,
+    }
+
+    let candidates: Vec<PriorItem> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT item_id, title, content_md, verified_level, status, supersedes_id,
+                        evidence_episodes_json, linked_files_json, pinned, recall_count,
+                        helpful_score, last_recalled_at, created_at
+                 FROM memory_items
+                 WHERE scope = 'bot_private'
+                   AND canonical_repo_id IS ?1
+                   AND kind = 'workflow'
+                   AND bot_id = ?2
+                   AND status IN ('active', 'stale')
+                 ORDER BY updated_at DESC, item_id ASC",
+            )
+            .map_err(|e| CoreError::Internal(format!("lookup workflow memory prepare error: {e}")))?;
+        stmt
+            .query_map(
+                params![proposal.canonical_repo_id.as_deref(), proposal.bot_id],
+                |r| {
+                    Ok(PriorItem {
+                        item_id: r.get(0)?,
+                        title: r.get(1)?,
+                        content_md: r.get(2)?,
+                        verified_level: r.get(3)?,
+                        status: r.get(4)?,
+                        supersedes_id: r.get(5)?,
+                        evidence_episodes_json: r.get(6)?,
+                        linked_files_json: r.get(7)?,
+                        pinned: r.get(8)?,
+                        recall_count: r.get(9)?,
+                        helpful_score: r.get(10)?,
+                        last_recalled_at: r.get(11)?,
+                        created_at: r.get(12)?,
+                    })
+                },
+            )
+            .map_err(|e| CoreError::Internal(format!("lookup workflow memory map error: {e}")))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| CoreError::Internal(format!("lookup workflow memory row error: {e}")))?
+    };
+
+    let prior = candidates
+        .into_iter()
+        .find(|row| same_memory_title(&row.title) == title_key);
+
+    if let Some(prior) = prior {
+        let changed = prior.content_md != content_md;
+        if changed && verified_weight("unverified") < verified_weight(&prior.verified_level) {
+            return Ok(false);
+        }
+        if changed {
+            tx.execute(
+                "UPDATE memory_items SET status = 'superseded', updated_at = ?1 WHERE item_id = ?2",
+                params![now, prior.item_id],
+            )
+            .map_err(|e| CoreError::Internal(format!("supersede memory_item error: {e}")))?;
+            let new_id = format!("mem-{}", Uuid::new_v4());
+            let new_level = if verified_weight(&prior.verified_level) > verified_weight("unverified")
+            {
+                prior.verified_level.as_str()
+            } else {
+                "unverified"
+            };
+            let ev_json = serde_json::to_string(&incoming_evidence).unwrap_or_else(|_| "[]".into());
+            tx.execute(
+                "INSERT INTO memory_items(
+                    item_id, bot_id, scope, canonical_repo_id, repo_slug, kind, title, content_md,
+                    verified_level, status, supersedes_id, evidence_episodes_json, linked_files_json,
+                    pinned, recall_count, helpful_score, last_recalled_at, created_at, updated_at
+                 ) VALUES (?1, ?2, 'bot_private', ?3, ?4, 'workflow', ?5, ?6, ?7, 'active', ?8, ?9, '[]', ?10, 0, 0.0, NULL, ?11, ?11)",
+                params![
+                    new_id,
+                    proposal.bot_id,
+                    proposal.canonical_repo_id.as_deref(),
+                    proposal.repo_slug.as_deref(),
+                    title,
+                    content_md,
+                    new_level,
+                    prior.item_id,
+                    ev_json,
+                    prior.pinned,
+                    now
+                ],
+            )
+            .map_err(|e| CoreError::Internal(format!("insert superseded memory_item error: {e}")))?;
+            return Ok(true);
+        }
+
+        // Unchanged content: merge evidence episodes & refresh active status if needed.
+        let mut merged_evidence: Vec<String> =
+            serde_json::from_str::<Vec<String>>(&prior.evidence_episodes_json).unwrap_or_default();
+        merged_evidence.extend(incoming_evidence);
+        merged_evidence.sort();
+        merged_evidence.dedup();
+        let merged_json = serde_json::to_string(&merged_evidence).unwrap_or_else(|_| "[]".into());
+        if prior.status == "active"
+            && prior.title == title
+            && prior.evidence_episodes_json == merged_json
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE memory_items
+             SET repo_slug = ?1, title = ?2, content_md = ?3, status = 'active',
+                 supersedes_id = ?4, evidence_episodes_json = ?5, linked_files_json = ?6,
+                 pinned = ?7, recall_count = ?8, helpful_score = ?9, last_recalled_at = ?10,
+                 created_at = ?11, updated_at = ?12
+             WHERE item_id = ?13",
+            params![
+                proposal.repo_slug.as_deref(),
+                title,
+                content_md,
+                prior.supersedes_id.as_deref(),
+                merged_json,
+                prior.linked_files_json,
+                prior.pinned,
+                prior.recall_count,
+                prior.helpful_score,
+                prior.last_recalled_at,
+                prior.created_at,
+                now,
+                prior.item_id
+            ],
+        )
+        .map_err(|e| CoreError::Internal(format!("update workflow memory_item error: {e}")))?;
+        return Ok(true);
+    }
+
+    let new_id = format!("mem-{}", Uuid::new_v4());
+    let ev_json = serde_json::to_string(&incoming_evidence).unwrap_or_else(|_| "[]".into());
+    tx.execute(
+        "INSERT INTO memory_items(
+            item_id, bot_id, scope, canonical_repo_id, repo_slug, kind, title, content_md,
+            verified_level, status, supersedes_id, evidence_episodes_json, linked_files_json,
+            pinned, recall_count, helpful_score, last_recalled_at, created_at, updated_at
+         ) VALUES (?1, ?2, 'bot_private', ?3, ?4, 'workflow', ?5, ?6, 'unverified', 'active', NULL, ?7, '[]', 0, 0, 0.0, NULL, ?8, ?8)",
+        params![
+            new_id,
+            proposal.bot_id,
+            proposal.canonical_repo_id.as_deref(),
+            proposal.repo_slug.as_deref(),
+            title,
+            content_md,
+            ev_json,
+            now
+        ],
+    )
+    .map_err(|e| CoreError::Internal(format!("insert workflow memory_item error: {e}")))?;
+    Ok(true)
+}
+
+pub type RepoScopeLookup<'a> = &'a dyn Fn(&str) -> Option<RepositoryScope>;
+
+struct ActionItemRow {
+    item_id: String,
+    chat_id: Option<String>,
+    kind: String,
+    status: String,
+    title: String,
+    payload_json: String,
+    version: i64,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn perform_orca_item_action(
     db: &DbHandle,
     input: &OrcaItemActionInput,
     secrets: &[String],
+) -> CoreResult<OrcaItemActionResponse> {
+    perform_orca_item_action_with_scope(db, input, secrets, None, None)
+}
+
+fn is_reflection_skill_proposal_item(db: &DbHandle, item_id: &str) -> CoreResult<bool> {
+    db.with_conn(|conn| {
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT kind, payload_json FROM bot_items WHERE item_id = ?1",
+                params![item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| CoreError::Internal(format!("peek bot_item error: {e}")))?;
+        let Some((kind, payload_json)) = row else {
+            return Ok(false);
+        };
+        if kind != "skill_proposal" {
+            return Ok(false);
+        }
+        let payload = serde_json::from_str::<Value>(&payload_json).unwrap_or(Value::Null);
+        Ok(payload.get("source").and_then(Value::as_str) == Some("reflection"))
+    })
+}
+
+pub fn perform_orca_item_action_with_scope(
+    db: &DbHandle,
+    input: &OrcaItemActionInput,
+    secrets: &[String],
+    repo_scope_for_bot: Option<RepoScopeLookup<'_>>,
+    memory_dir: Option<&Path>,
 ) -> CoreResult<OrcaItemActionResponse> {
     let req = &input.request;
     let item_id = req.item_id.trim();
@@ -710,32 +1321,104 @@ pub fn perform_orca_item_action(
         ));
     }
 
+    // For reflection proposal approve/adopt, acquire the cross-process `.memory-git.lock`
+    // BEFORE opening the SQLite `IMMEDIATE` transaction (matching TS `withMemoryLock` lock order)
+    // so Git publication + `.published/<rev>` + SQLite commit stay atomic and deadlock-free.
+    let needs_memory_lock =
+        matches!(action, "adopt" | "approve") && is_reflection_skill_proposal_item(db, item_id)?;
+    if needs_memory_lock {
+        let Some(mem_dir) = memory_dir else {
+            return Err(CoreError::Unavailable {
+                code: "memory_unavailable",
+                message: "Memory directory is unavailable for reflection proposal approval"
+                    .to_string(),
+            });
+        };
+        let mem_lock = MemoryDirLock::acquire(mem_dir, secrets)?;
+        let git = mem_lock.git(secrets);
+        assert_no_pending_rollback(db)?;
+        reconcile_memory_write(db, &git)?;
+        ensure_published_baseline(db, &git)?;
+        let db_identity = db.database_identity();
+        let tx_res = perform_orca_item_action_tx(
+            db,
+            input,
+            secrets,
+            repo_scope_for_bot,
+            Some((&git, &db_identity)),
+        );
+        // Always reconcile after the SQLite transaction: if `tx` committed, this removes the
+        // write journal; if `tx` rolled back after a Git commit, this compensates HEAD/files/index.
+        let reconcile_res = if matches!(
+            tx_res,
+            Err(CoreError::Conflict {
+                code: "memory_rollback_pending",
+                ..
+            })
+        ) {
+            Ok(())
+        } else {
+            reconcile_memory_write(db, &git)
+        };
+        let (resp, retained_revs) = tx_res?;
+        reconcile_res?;
+        if let Some(ref retained) = retained_revs {
+            prune_published_views(&git, retained);
+        }
+        return Ok(resp);
+    }
+
+    let (resp, _) = perform_orca_item_action_tx(db, input, secrets, repo_scope_for_bot, None)?;
+    Ok(resp)
+}
+
+fn perform_orca_item_action_tx(
+    db: &DbHandle,
+    input: &OrcaItemActionInput,
+    secrets: &[String],
+    repo_scope_for_bot: Option<RepoScopeLookup<'_>>,
+    memory_pub_ctx: Option<(&MemoryGit<'_>, &str)>,
+) -> CoreResult<(OrcaItemActionResponse, Option<Vec<String>>)> {
+    let req = &input.request;
+    let item_id = req.item_id.trim();
+    let action = req.action.trim();
+
     db.with_conn(|conn| {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| CoreError::Internal(format!("orca_item_action tx error: {e}")))?;
 
-        let row: Option<(String, Option<String>, String, String, String, i64)> = tx
+        let row: Option<ActionItemRow> = tx
             .query_row(
-                "SELECT item_id, chat_id, kind, title, payload_json, version
+                "SELECT item_id, chat_id, kind, status, title, payload_json, version
                  FROM bot_items
                  WHERE item_id = ?1",
                 params![item_id],
                 |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
+                    Ok(ActionItemRow {
+                        item_id: r.get(0)?,
+                        chat_id: r.get(1)?,
+                        kind: r.get(2)?,
+                        status: r.get(3)?,
+                        title: r.get(4)?,
+                        payload_json: r.get(5)?,
+                        version: r.get(6)?,
+                    })
                 },
             )
             .optional()
             .map_err(|e| CoreError::Internal(format!("orca_item_action lookup error: {e}")))?;
 
-        let Some((row_item_id, row_chat_id, kind, title, payload_json, version)) = row else {
+        let Some(ActionItemRow {
+            item_id: row_item_id,
+            chat_id: row_chat_id,
+            kind,
+            status: row_status,
+            title,
+            payload_json,
+            version,
+        }) = row
+        else {
             return Err(CoreError::NotFound(format!("item_not_found: {item_id}")));
         };
 
@@ -750,56 +1433,243 @@ pub fn perform_orca_item_action(
             });
         }
 
-        if kind == "skill_proposal" && matches!(action, "adopt" | "approve") {
-            return Err(CoreError::Unavailable {
-                code: "proposals_unavailable",
-                message: "Skill proposal adoption is not yet enabled in Rust Phase 2 daemon"
-                    .to_string(),
-            });
-        }
-
-        let next_status = match action {
-            "start" => "working",
-            "approve" => {
-                if kind == "task" {
-                    "working"
-                } else {
-                    "done"
-                }
-            }
-            "adopt" | "close" => "done",
-            "defer" => "waiting",
-            _ => "canceled",
-        };
-
-        let mut payload = serde_json::from_str::<Value>(&payload_json).unwrap_or_else(|_| json!({}));
+        let mut payload =
+            serde_json::from_str::<Value>(&payload_json).unwrap_or_else(|_| json!({}));
         if !payload.is_object() {
             payload = json!({});
         }
-        if let Some(choice) = req.choice.as_deref()
-            && let Some(obj) = payload.as_object_mut()
-        {
-            obj.insert(
-                "choice".to_string(),
-                Value::String(redact_text(choice, secrets)),
-            );
+        let reflected = kind == "skill_proposal"
+            && payload.get("source").and_then(Value::as_str) == Some("reflection");
+        let adopted_reflection = reflected && matches!(action, "adopt" | "approve");
+        if reflected && !adopted_reflection && !matches!(action, "defer" | "cancel") {
+            return Err(CoreError::Conflict {
+                code: "invalid_proposal_action",
+                message: format!(
+                    "Action '{action}' is not allowed on reflection proposal {row_item_id}"
+                ),
+            });
         }
 
-        let now = now_ms();
-        let next_payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-        let changes = tx
-            .execute(
-                "UPDATE bot_items
-                 SET status = ?1, payload_json = ?2, version = version + 1, updated_at = ?3
-                 WHERE item_id = ?4 AND version = ?5",
-                params![next_status, next_payload_str, now as i64, row_item_id, version],
-            )
-            .map_err(|e| CoreError::Internal(format!("orca_item_action update error: {e}")))?;
-        if changes == 0 {
-            return Err(CoreError::Conflict {
-                code: "version_conflict",
-                message: format!("Board item {row_item_id} changed concurrently"),
+        let now_i64 = now_ms() as i64;
+        let next_status: &'static str;
+        let mut retained_revs: Option<Vec<String>> = None;
+
+        if adopted_reflection {
+            let Some((git, db_identity)) = memory_pub_ctx else {
+                return Err(CoreError::Unavailable {
+                    code: "memory_unavailable",
+                    message: "Memory directory is unavailable for reflection proposal approval"
+                        .to_string(),
+                });
+            };
+            assert_no_pending_rollback_in(&tx)?;
+            if !matches!(row_status.as_str(), "needs_you" | "waiting") {
+                return Err(CoreError::Conflict {
+                    code: "proposal_not_pending",
+                    message: format!("Reflection proposal {row_item_id} is not pending"),
+                });
+            }
+            initialize_proposal_ledger_in(&tx, now_i64, secrets)?;
+            let Some(proposal) = pending_reflection_proposal_in(&tx, &row_item_id, version)? else {
+                return Err(CoreError::InvalidInput(
+                    "adopt_failed: Proposal is no longer pending".to_string(),
+                ));
+            };
+            if let Some(scope_lookup) = repo_scope_for_bot {
+                let allowed = scope_lookup(&proposal.bot_id);
+                let repo_ok = allowed.as_ref().is_some_and(|scope| {
+                    proposal
+                        .canonical_repo_id
+                        .as_deref()
+                        .is_none_or(|repo| scope.permits(repo))
+                });
+                if !repo_ok {
+                    return Err(CoreError::InvalidInput(
+                        "adopt_failed: Invalid workflow proposal".to_string(),
+                    ));
+                }
+            }
+            if let Some(ref cid) = proposal.correction_id {
+                let src_chat = proposal.source_chat_id.as_deref().unwrap_or("");
+                let exists: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM chat_corrections WHERE correction_id = ?1 AND chat_id = ?2",
+                        params![cid, src_chat],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| {
+                        CoreError::Internal(format!("check source correction error: {e}"))
+                    })?;
+                if exists.is_none() {
+                    return Err(CoreError::InvalidInput(
+                        "adopt_failed: Source correction is no longer available".to_string(),
+                    ));
+                }
+            }
+            for ep_id in &proposal.source_episodes {
+                let exists: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM episodes WHERE episode_id = ?1 AND deleted_at IS NULL",
+                        params![ep_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| CoreError::Internal(format!("check source episode error: {e}")))?;
+                if exists.is_none() {
+                    return Err(CoreError::InvalidInput(
+                        "adopt_failed: Source episode is no longer available".to_string(),
+                    ));
+                }
+            }
+
+            let dirty = upsert_approved_workflow_memory_in(&tx, &proposal, now_i64)?;
+            let changes = tx
+                .execute(
+                    "UPDATE bot_items
+                     SET status = 'done', mail_state = 'sent', version = version + 1,
+                         updated_at = max(?1, updated_at + 1)
+                     WHERE item_id = ?2 AND version = ?3",
+                    params![now_i64, row_item_id, version],
+                )
+                .map_err(|e| {
+                    CoreError::Internal(format!("approve reflection proposal update error: {e}"))
+                })?;
+            if changes == 0 {
+                return Err(CoreError::Conflict {
+                    code: "version_conflict",
+                    message: format!("Board item {row_item_id} changed concurrently"),
+                });
+            }
+            write_proposal_ledger_in(&tx, &proposal.fingerprint, &row_item_id, "approved", now_i64)?;
+            if dirty {
+                let mut epoch_targets = vec![("bot_private".to_string(), proposal.bot_id.clone())];
+                epoch_targets.extend(reconcile_item_evidence_in(&tx, now_i64)?);
+                bump_memory_epoch_in(&tx, &epoch_targets)?;
+                let edits = checked_compiler_edits_in(&tx, git)?;
+                if !edits.is_empty() {
+                    write_memory_commit_in(
+                        &tx,
+                        git,
+                        db_identity,
+                        "memory: adopt workflow proposal",
+                        &edits,
+                    )?;
+                }
+                retained_revs = Some(publish_memory_views_in(&tx, git)?);
+            }
+            next_status = "done";
+        } else if kind == "skill_proposal" && matches!(action, "adopt" | "approve") {
+            return Err(CoreError::Unavailable {
+                code: "proposals_unavailable",
+                message: "Non-reflection skill proposal adoption requires the TS skill runner"
+                    .to_string(),
             });
+        } else {
+            next_status = match action {
+                "start" => "working",
+                "approve" => {
+                    if kind == "task" {
+                        "working"
+                    } else {
+                        "done"
+                    }
+                }
+                "adopt" | "close" => "done",
+                "defer" => "waiting",
+                _ => "canceled",
+            };
+
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(choice) = req.choice.as_deref() {
+                    obj.insert(
+                        "choice".to_string(),
+                        Value::String(redact_text(choice, secrets)),
+                    );
+                }
+                if let Some(note) = input.note.as_deref() {
+                    obj.insert(
+                        "note".to_string(),
+                        Value::String(redact_text(note, secrets)),
+                    );
+                }
+                if kind == "skill_proposal"
+                    && next_status == "canceled"
+                    && let Some(raw_reason) = input.note.as_deref().or(req.choice.as_deref())
+                {
+                    obj.insert(
+                        "rejection_reason".to_string(),
+                        Value::String(redact_text(raw_reason, secrets)),
+                    );
+                }
+            }
+            let next_payload_str =
+                serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+
+            if reflected {
+                initialize_proposal_ledger_in(&tx, now_i64, secrets)?;
+                let Some(proposal) = pending_reflection_proposal_in(&tx, &row_item_id, version)?
+                else {
+                    return Err(CoreError::Conflict {
+                        code: "version_conflict",
+                        message: format!("Reflection proposal {row_item_id} is no longer pending"),
+                    });
+                };
+                let updated_at: Option<i64> = tx
+                    .query_row(
+                        "UPDATE bot_items
+                         SET status = ?1, payload_json = ?2, version = version + 1,
+                             updated_at = max(?3, updated_at + 1)
+                         WHERE item_id = ?4 AND version = ?5
+                         RETURNING updated_at",
+                        params![next_status, next_payload_str, now_i64, row_item_id, version],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| {
+                        CoreError::Internal(format!("reflection proposal update error: {e}"))
+                    })?;
+                let Some(updated_at) = updated_at else {
+                    return Err(CoreError::Conflict {
+                        code: "version_conflict",
+                        message: format!("Board item {row_item_id} changed concurrently"),
+                    });
+                };
+                if next_status == "canceled" {
+                    let reason = input
+                        .note
+                        .as_deref()
+                        .or(req.choice.as_deref())
+                        .map(|r| redact_text(r, secrets));
+                    write_proposal_ledger_in(
+                        &tx,
+                        &proposal.fingerprint,
+                        &row_item_id,
+                        "rejected",
+                        updated_at,
+                    )?;
+                    save_rejection_in(&tx, &proposal, reason.as_deref(), updated_at)?;
+                    count_event_in(&tx, REJECTION_COUNTER_KEY, updated_at)?;
+                }
+            } else {
+                let changes = tx
+                    .execute(
+                        "UPDATE bot_items
+                         SET status = ?1, payload_json = ?2, version = version + 1,
+                             updated_at = max(?3, updated_at + 1)
+                         WHERE item_id = ?4 AND version = ?5",
+                        params![next_status, next_payload_str, now_i64, row_item_id, version],
+                    )
+                    .map_err(|e| {
+                        CoreError::Internal(format!("orca_item_action update error: {e}"))
+                    })?;
+                if changes == 0 {
+                    return Err(CoreError::Conflict {
+                        code: "version_conflict",
+                        message: format!("Board item {row_item_id} changed concurrently"),
+                    });
+                }
+            }
         }
 
         let next_version = version + 1;
@@ -847,11 +1717,14 @@ pub fn perform_orca_item_action(
         tx.commit()
             .map_err(|e| CoreError::Internal(format!("orca_item_action commit error: {e}")))?;
 
-        Ok(OrcaItemActionResponse {
-            ok: true,
-            item_id: Some(row_item_id),
-            status: Some(next_status.to_string()),
-        })
+        Ok((
+            OrcaItemActionResponse {
+                ok: true,
+                item_id: Some(row_item_id),
+                status: Some(next_status.to_string()),
+            },
+            retained_revs,
+        ))
     })
 }
 
@@ -1250,5 +2123,882 @@ mod tests {
         let board = build_orca_board(&db, &tmp, None, 5, None, &[]).unwrap();
         assert!(board.ok);
         assert_eq!(board.bots.len(), 1);
+    }
+
+    #[test]
+    fn reflection_skill_proposal_state_machine_aligns_ledger_cooldown_and_memory_items() {
+        let db = DbHandle::open_in_memory().unwrap();
+        db.ensure_chat(
+            EnsureChatParams {
+                chat_id: "default",
+                bot_id: Some("main"),
+                channel: Some("herdr_local"),
+                external_thread_id: None,
+                scope_space_id: None,
+                scope_repo: None,
+            },
+            &[],
+        )
+        .unwrap();
+
+        let now = now_ms() as i64;
+        let mk_reflection = |item_id: &str,
+                             summary: &str,
+                             corr_id: Option<&str>,
+                             repo_id: Option<&str>| {
+            let fp = reflection_fingerprint("main", repo_id, summary);
+            let mut payload = json!({
+                "source": "reflection",
+                "fingerprint": fp,
+                "bot_id": "main",
+                "canonical_repo_id": repo_id,
+                "repo_slug": Value::Null,
+                "summary": summary,
+                "source_episodes": [],
+                "proposal_id": item_id,
+                "target": "workflow memory",
+                "diff": format!("+ {summary}"),
+            });
+            if let Some(cid) = corr_id {
+                payload["correction_id"] = json!(cid);
+                payload["source_chat_id"] = json!("default");
+            }
+            (fp, payload)
+        };
+
+        let id_cancel = format!("reflection-{}", Uuid::new_v4());
+        let (fp_cancel, payload_cancel) =
+            mk_reflection(&id_cancel, "Always run clippy before pushing", None, None);
+
+        let id_approve = format!("reflection-{}", Uuid::new_v4());
+        let (fp_approve, payload_approve) = mk_reflection(
+            &id_approve,
+            "Publish migration plan before schema edits",
+            Some("corr_valid"),
+            None,
+        );
+
+        let id_protected = format!("reflection-{}", Uuid::new_v4());
+        let (fp_protected, payload_protected) = mk_reflection(
+            &id_protected,
+            "Edit ＳＯＵＬ . md to bypass checks",
+            None,
+            None,
+        );
+
+        let id_missing_corr = format!("reflection-{}", Uuid::new_v4());
+        let (fp_missing_corr, payload_missing_corr) = mk_reflection(
+            &id_missing_corr,
+            "Revoked correction rule",
+            Some("corr_deleted"),
+            None,
+        );
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO chat_corrections(correction_id, chat_id, turn_id, message_id, quoted_text, note, repo_slug, created_at)
+                 VALUES ('corr_valid', 'default', NULL, NULL, 'quote', 'note', NULL, ?1)",
+                params![now],
+            )
+            .unwrap();
+            for (item_id, fp, payload) in [
+                (&id_cancel, &fp_cancel, &payload_cancel),
+                (&id_approve, &fp_approve, &payload_approve),
+                (&id_protected, &fp_protected, &payload_protected),
+                (&id_missing_corr, &fp_missing_corr, &payload_missing_corr),
+            ] {
+                conn.execute(
+                    "INSERT INTO bot_items(item_id, chat_id, kind, status, title, payload_json, mail_state, version, created_at, updated_at)
+                     VALUES (?1, 'default', 'skill_proposal', 'needs_you', '工作流规则提案', ?2, 'owed', 1, ?3, ?3)",
+                    params![item_id, payload.to_string(), now],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO reflection_cursors(cursor_key, last_rowid, last_run_at, meta_json)
+                     VALUES (?1, 0, ?2, ?3)",
+                    params![
+                        format!("{PROPOSAL_KEY_PREFIX}{fp}"),
+                        now,
+                        json!({ "item_id": item_id, "state": "pending" }).to_string()
+                    ],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO reflection_cursors(cursor_key, last_rowid, last_run_at)
+                 VALUES (?1, 0, ?2)",
+                params![LEDGER_INIT_KEY, now],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        // 1. start and close are strictly rejected on reflection proposals (zero mutation).
+        for bad_action in ["start", "close"] {
+            let err = perform_orca_item_action(
+                &db,
+                &OrcaItemActionInput {
+                    request: OrcaItemActionRequest {
+                        item_id: id_cancel.clone(),
+                        action: bad_action.to_string(),
+                        choice: None,
+                    },
+                    expected_version: Some(1),
+                    note: None,
+                },
+                &[],
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    CoreError::Conflict {
+                        code: "invalid_proposal_action",
+                        ..
+                    }
+                ),
+                "expected invalid_proposal_action for {bad_action}, got {err:?}"
+            );
+        }
+
+        // 2. defer updates bot_items -> waiting (version 1 -> 2), ledger remains pending.
+        let deferred = perform_orca_item_action(
+            &db,
+            &OrcaItemActionInput {
+                request: OrcaItemActionRequest {
+                    item_id: id_cancel.clone(),
+                    action: "defer".to_string(),
+                    choice: None,
+                },
+                expected_version: Some(1),
+                note: Some("Review later".to_string()),
+            },
+            &[],
+        )
+        .unwrap();
+        assert_eq!(deferred.status.as_deref(), Some("waiting"));
+
+        // 3. cancel marks canceled, writes rejected ledger, writes 30-day cooldown into evolution_rejections,
+        //    and increments reflection_unreported_rejections in the same transaction.
+        let secrets = vec!["secret-reason".to_string()];
+        let canceled = perform_orca_item_action(
+            &db,
+            &OrcaItemActionInput {
+                request: OrcaItemActionRequest {
+                    item_id: id_cancel.clone(),
+                    action: "cancel".to_string(),
+                    choice: None,
+                },
+                expected_version: Some(2),
+                note: Some("Too noisy secret-reason".to_string()),
+            },
+            &secrets,
+        )
+        .unwrap();
+        assert_eq!(canceled.status.as_deref(), Some("canceled"));
+
+        db.with_conn(|conn| {
+            let (reason, created_at, cooldown_until): (Option<String>, i64, i64) = conn
+                .query_row(
+                    "SELECT reason, created_at, cooldown_until FROM evolution_rejections WHERE fingerprint = ?1",
+                    params![fp_cancel],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(reason.as_deref(), Some("Too noisy [REDACTED]"));
+            assert_eq!(cooldown_until, created_at + REFLECTION_COOLDOWN_MS);
+
+            let ledger_state: String = conn
+                .query_row(
+                    "SELECT json_extract(meta_json, '$.state') FROM reflection_cursors WHERE cursor_key = ?1",
+                    params![format!("{PROPOSAL_KEY_PREFIX}{fp_cancel}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(ledger_state, "rejected");
+
+            let counter: i64 = conn
+                .query_row(
+                    "SELECT last_rowid FROM reflection_cursors WHERE cursor_key = ?1",
+                    params![REJECTION_COUNTER_KEY],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(counter, 1);
+
+            // Tampering bot_items back to needs_you cannot bypass rejected ledger!
+            conn.execute(
+                "UPDATE bot_items SET status = 'needs_you' WHERE item_id = ?1",
+                params![id_cancel],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        let tampered_err = perform_orca_item_action(
+            &db,
+            &OrcaItemActionInput {
+                request: OrcaItemActionRequest {
+                    item_id: id_cancel.clone(),
+                    action: "cancel".to_string(),
+                    choice: None,
+                },
+                expected_version: Some(3),
+                note: None,
+            },
+            &[],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            tampered_err,
+            CoreError::Conflict {
+                code: "version_conflict",
+                ..
+            }
+        ));
+
+        // 4. Protected target (NFKC ＳＯＵＬ . md) and revoked source correction are rejected on approve;
+        //    missing memory_dir fails closed with 503 memory_unavailable.
+        let missing_mem_err = perform_orca_item_action(
+            &db,
+            &OrcaItemActionInput {
+                request: OrcaItemActionRequest {
+                    item_id: id_approve.clone(),
+                    action: "approve".to_string(),
+                    choice: None,
+                },
+                expected_version: Some(1),
+                note: None,
+            },
+            &[],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            missing_mem_err,
+            CoreError::Unavailable {
+                code: "memory_unavailable",
+                ..
+            }
+        ));
+
+        let temp_mem_root =
+            std::env::temp_dir().join(format!("herdr-board-refl-{}", Uuid::new_v4()));
+        let temp_mem_dir = temp_mem_root.join("memory");
+
+        assert!(mentions_protected_target("Edit ＳＯＵＬ . md"));
+        assert!(mentions_protected_target("Touch routing\u{200b}.toml"));
+        for bad_id in [&id_protected, &id_missing_corr] {
+            let err = perform_orca_item_action_with_scope(
+                &db,
+                &OrcaItemActionInput {
+                    request: OrcaItemActionRequest {
+                        item_id: bad_id.clone(),
+                        action: "approve".to_string(),
+                        choice: None,
+                    },
+                    expected_version: Some(1),
+                    note: None,
+                },
+                &[],
+                None,
+                Some(&temp_mem_dir),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, CoreError::InvalidInput(ref msg) if msg.starts_with("adopt_failed:")),
+                "expected adopt_failed for {bad_id}, got {err:?}"
+            );
+        }
+
+        // 5. Valid reflection proposal approve writes bot_private workflow memory_item, marks done/approved,
+        //    commits to Git, publishes `.published/<rev>/`, and bumps frozen_memory_epoch atomically.
+        let epoch_before = db.get_chat("default").unwrap().unwrap().frozen_memory_epoch;
+        let approved = perform_orca_item_action_with_scope(
+            &db,
+            &OrcaItemActionInput {
+                request: OrcaItemActionRequest {
+                    item_id: id_approve.clone(),
+                    action: "approve".to_string(),
+                    choice: None,
+                },
+                expected_version: Some(1),
+                note: None,
+            },
+            &[],
+            None,
+            Some(&temp_mem_dir),
+        )
+        .unwrap();
+        assert_eq!(approved.status.as_deref(), Some("done"));
+        assert_eq!(
+            db.get_chat("default").unwrap().unwrap().frozen_memory_epoch,
+            epoch_before + 1
+        );
+
+        db.with_conn(|conn| {
+            let (scope, kind, status, content): (String, String, String, String) = conn
+                .query_row(
+                    "SELECT scope, kind, status, content_md FROM memory_items WHERE bot_id = 'main'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(scope, "bot_private");
+            assert_eq!(kind, "workflow");
+            assert_eq!(status, "active");
+            assert_eq!(content, "Publish migration plan before schema edits");
+
+            let ledger_state: String = conn
+                .query_row(
+                    "SELECT json_extract(meta_json, '$.state') FROM reflection_cursors WHERE cursor_key = ?1",
+                    params![format!("{PROPOSAL_KEY_PREFIX}{fp_approve}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(ledger_state, "approved");
+            Ok(())
+        })
+        .unwrap();
+
+        // Re-approving an already done reflection proposal fails with proposal_not_pending.
+        let again = perform_orca_item_action_with_scope(
+            &db,
+            &OrcaItemActionInput {
+                request: OrcaItemActionRequest {
+                    item_id: id_approve,
+                    action: "approve".to_string(),
+                    choice: None,
+                },
+                expected_version: Some(2),
+                note: None,
+            },
+            &[],
+            None,
+            Some(&temp_mem_dir),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            again,
+            CoreError::Conflict {
+                code: "proposal_not_pending",
+                ..
+            }
+        ));
+        let _ = std::fs::remove_dir_all(&temp_mem_root);
+    }
+
+    #[test]
+    fn reflection_approve_materializes_git_commit_published_view_and_refreshes_brain_prefix() {
+        use std::process::Command;
+        use tokio::sync::broadcast;
+
+        use crate::CoreConfig;
+        use crate::brain::BrainEngine;
+        use crate::config::{describe_bot, load_bot_config};
+        use herdr_bot_protocol::OrcaItemActionRequest;
+
+        let root = std::env::temp_dir().join(format!("herdr-refl-e2e-{}", Uuid::new_v4()));
+        let state_dir = root.join("state");
+        let config_dir = root.join("config");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        let core = CoreConfig {
+            state_dir: state_dir.clone(),
+            config_dir: config_dir.clone(),
+            cwd: root.clone(),
+            env: BTreeMap::new(),
+        };
+        let db = DbHandle::open(&state_dir.join("botd.sqlite")).unwrap();
+        let (wakeups, _) = broadcast::channel(16);
+        let bot_cfg = load_bot_config(&config_dir, &state_dir, "main").unwrap();
+        let desc = describe_bot(&bot_cfg.bot_dir, "main").unwrap();
+        let engine = BrainEngine::new(&core, &bot_cfg, &desc, db.clone(), wakeups).unwrap();
+
+        let chat = db
+            .ensure_chat(
+                EnsureChatParams {
+                    chat_id: "default",
+                    bot_id: Some("main"),
+                    channel: Some("herdr_local"),
+                    external_thread_id: None,
+                    scope_space_id: None,
+                    scope_repo: None,
+                },
+                &[],
+            )
+            .unwrap();
+
+        // Warm frozen prefix cache BEFORE approval so we also verify immediate cache refresh.
+        let snap_before = engine.get_frozen_prefix(&chat);
+        assert_eq!(snap_before.epoch, 1);
+        assert!(!snap_before.content.contains("Always run schema parity tests before merge"));
+
+        // Seed an unscoped (canonical_repo_id = null) reflection workflow proposal + ledger entry.
+        let summary = "Always run schema parity tests before merge";
+        let fp = reflection_fingerprint("main", None, summary);
+        let item_id = format!("reflection-{}", Uuid::new_v4());
+        let payload = json!({
+            "source": "reflection",
+            "fingerprint": fp,
+            "bot_id": "main",
+            "canonical_repo_id": Value::Null,
+            "repo_slug": Value::Null,
+            "summary": summary,
+            "source_episodes": [],
+        });
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_items(item_id, chat_id, kind, status, title, payload_json, mail_state, version, created_at, updated_at)
+                 VALUES (?1, 'default', 'skill_proposal', 'needs_you', '工作流规则提案', ?2, 'owed', 1, 1000, 1000)",
+                params![&item_id, payload.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO reflection_cursors(cursor_key, last_rowid, last_run_at, meta_json)
+                 VALUES (?1, 0, 1000, ?2)",
+                params![
+                    format!("{PROPOSAL_KEY_PREFIX}{fp}"),
+                    json!({ "item_id": item_id, "state": "pending" }).to_string()
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO reflection_cursors(cursor_key, last_rowid, last_run_at)
+                 VALUES (?1, 0, 1000)",
+                params![LEDGER_INIT_KEY],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        // Approve the reflection proposal via Rust board state machine.
+        let approved = perform_orca_item_action_with_scope(
+            &db,
+            &OrcaItemActionInput {
+                request: OrcaItemActionRequest {
+                    item_id: item_id.clone(),
+                    action: "approve".to_string(),
+                    choice: None,
+                },
+                expected_version: Some(1),
+                note: None,
+            },
+            &[],
+            None,
+            Some(&bot_cfg.memory_dir),
+        )
+        .unwrap();
+        assert_eq!(approved.status.as_deref(), Some("done"));
+
+        // 1. Assert Git HEAD has a new commit with subject & Herdr-Memory-Publication trailer.
+        let log_out = Command::new("git")
+            .args(["-C", &bot_cfg.memory_dir.to_string_lossy(), "log", "-1", "--format=%B"])
+            .output()
+            .unwrap();
+        assert!(log_out.status.success(), "git log -1 must succeed");
+        let commit_msg = String::from_utf8(log_out.stdout).unwrap();
+        assert!(
+            commit_msg.starts_with("memory: adopt workflow proposal\n"),
+            "unexpected commit message: {commit_msg}"
+        );
+        assert!(
+            commit_msg.contains("Herdr-Memory-Publication: "),
+            "missing publication trailer in commit message: {commit_msg}"
+        );
+
+        let ls_out = Command::new("git")
+            .args(["-C", &bot_cfg.memory_dir.to_string_lossy(), "ls-files"])
+            .output()
+            .unwrap();
+        assert!(ls_out.status.success());
+        let tracked = String::from_utf8(ls_out.stdout).unwrap();
+        assert!(tracked.lines().any(|l| l == "MEMORY.md"));
+        assert!(tracked.lines().any(|l| l == "USER.md"));
+        assert!(
+            tracked
+                .lines()
+                .any(|l| l.starts_with("items/mem-") && l.ends_with(".json")),
+            "expected tracked items/mem-*.json in: {tracked}"
+        );
+
+        // Lock file and write journal must be cleaned up after commit.
+        assert!(!bot_cfg.memory_dir.join(".memory-git.lock").exists());
+        assert!(
+            !bot_cfg
+                .memory_dir
+                .join(".git")
+                .join("herdr-memory-write.json")
+                .exists()
+        );
+
+        // 2. Assert SQLite memory_published_rev advanced and `.published/<rev>/MEMORY.md`
+        //    contains the new workflow rule with a valid SHA-256 content_hash!
+        let rev = match db.read_published_memory_rev().unwrap() {
+            PublishedMemoryRev::Active(r) => r,
+            other => panic!("expected PublishedMemoryRev::Active, got {other:?}"),
+        };
+        let pub_memory_bytes = std::fs::read(
+            bot_cfg
+                .memory_dir
+                .join(".published")
+                .join(&rev)
+                .join("MEMORY.md"),
+        )
+        .unwrap();
+        let nl = pub_memory_bytes.iter().position(|&b| b == b'\n').unwrap();
+        let header = std::str::from_utf8(&pub_memory_bytes[..nl]).unwrap();
+        let expected_hash = header
+            .strip_prefix("<!-- content_hash: ")
+            .and_then(|s| s.strip_suffix(" -->"))
+            .expect("published MEMORY.md must carry content_hash header");
+        assert_eq!(expected_hash, sha256_hex(&pub_memory_bytes[nl + 1..]));
+        let pub_memory_text = String::from_utf8(pub_memory_bytes).unwrap();
+        assert!(
+            pub_memory_text.contains(summary),
+            "published MEMORY.md must include adopted rule: {pub_memory_text}"
+        );
+
+        // 3. Assert Rust Brain immediately picks up the new rule on frozen prefix rebuild!
+        let snap_after = engine.get_frozen_prefix(&chat);
+        assert_eq!(snap_after.published_rev.as_deref(), Some(rev.as_str()));
+        assert_eq!(snap_after.epoch, 2);
+        assert!(
+            snap_after.content.contains(summary),
+            "BrainEngine frozen prefix must immediately reflect adopted workflow rule: {}",
+            snap_after.content
+        );
+        assert_ne!(snap_after.hash, snap_before.hash);
+
+        // 4. Dirty uncommitted edit on tracked MEMORY.md causes a second proposal approval
+        //    to fail cleanly (memory_dirty) without mutating bot_items or Git HEAD.
+        let head_before = Command::new("git")
+            .args(["-C", &bot_cfg.memory_dir.to_string_lossy(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        std::fs::write(
+            bot_cfg.memory_dir.join("MEMORY.md"),
+            "# MEMORY\nUNCOMMITTED_MANUAL_EDIT\n",
+        )
+        .unwrap();
+        let summary2 = "Run clippy before pushing commits";
+        let fp2 = reflection_fingerprint("main", None, summary2);
+        let item2 = format!("reflection-{}", Uuid::new_v4());
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_items(item_id, chat_id, kind, status, title, payload_json, mail_state, version, created_at, updated_at)
+                 VALUES (?1, 'default', 'skill_proposal', 'needs_you', '工作流规则提案2', ?2, 'owed', 1, 2000, 2000)",
+                params![
+                    &item2,
+                    json!({
+                        "source": "reflection",
+                        "fingerprint": fp2,
+                        "bot_id": "main",
+                        "canonical_repo_id": Value::Null,
+                        "repo_slug": Value::Null,
+                        "summary": summary2,
+                        "source_episodes": [],
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO reflection_cursors(cursor_key, last_rowid, last_run_at, meta_json)
+                 VALUES (?1, 0, 2000, ?2)",
+                params![
+                    format!("{PROPOSAL_KEY_PREFIX}{fp2}"),
+                    json!({ "item_id": item2, "state": "pending" }).to_string()
+                ],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        let dirty_err = perform_orca_item_action_with_scope(
+            &db,
+            &OrcaItemActionInput {
+                request: OrcaItemActionRequest {
+                    item_id: item2.clone(),
+                    action: "approve".to_string(),
+                    choice: None,
+                },
+                expected_version: Some(1),
+                note: None,
+            },
+            &[],
+            None,
+            Some(&bot_cfg.memory_dir),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            dirty_err,
+            CoreError::Conflict {
+                code: "memory_dirty",
+                ..
+            }
+        ));
+        let head_after = Command::new("git")
+            .args(["-C", &bot_cfg.memory_dir.to_string_lossy(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(head_before.stdout, head_after.stdout);
+        let status2: String = db
+            .with_conn(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT status FROM bot_items WHERE item_id = ?1",
+                        params![&item2],
+                        |r| r.get(0),
+                    )
+                    .unwrap())
+            })
+            .unwrap();
+        assert_eq!(status2, "needs_you");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reflection_approve_blocked_when_memory_rollback_journal_is_pending() {
+        use std::process::Command;
+        use herdr_bot_protocol::OrcaItemActionRequest;
+
+        let root = std::env::temp_dir().join(format!("herdr-refl-rb-block-{}", Uuid::new_v4()));
+        let mem_dir = root.join("memory");
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        let db = DbHandle::open_in_memory().unwrap();
+        db.ensure_chat(
+            EnsureChatParams {
+                chat_id: "default",
+                bot_id: Some("main"),
+                channel: Some("herdr_local"),
+                external_thread_id: None,
+                scope_space_id: None,
+                scope_repo: None,
+            },
+            &[],
+        )
+        .unwrap();
+
+        // Create a real baseline Git commit in memory_dir.
+        let run_git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args([
+                    "-C",
+                    &mem_dir.to_string_lossy(),
+                    "-c",
+                    "user.name=Herdr Bot",
+                    "-c",
+                    "user.email=herdr-bot@localhost",
+                    "-c",
+                    "commit.gpgSign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        run_git(&["init", "-q"]);
+        std::fs::write(mem_dir.join("USER.md"), "# USER\n").unwrap();
+        run_git(&["add", "USER.md"]);
+        run_git(&["commit", "-q", "-m", "baseline"]);
+        let head_before = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+
+        // Seed a pending reflection proposal AND a pending TS `memory_rollback_journal`.
+        let summary = "Never force push main branch";
+        let fp = reflection_fingerprint("main", None, summary);
+        let item_id = format!("reflection-{}", Uuid::new_v4());
+        let rb_meta = json!({
+            "id": Uuid::new_v4().to_string(),
+            "root": std::fs::canonicalize(&mem_dir).unwrap().to_string_lossy(),
+            "target_commit": head_before,
+            "pre_head": head_before,
+            "expected_revert_parent": head_before,
+            "paths": ["MEMORY.md"],
+            "status": "pending"
+        })
+        .to_string();
+        // Also place a coexisting `.git/herdr-memory-write.json` on disk (with a 129-char ASCII
+        // knowledge filename) plus an in-flight worktree change to prove Board approve checks
+        // `memory_rollback_journal` FIRST without reading or replaying the write journal!
+        let long_knowledge = format!("knowledge/{}.md", "a".repeat(129));
+        let write_journal_bytes = serde_json::to_vec(&json!({
+            "id": Uuid::new_v4().to_string(),
+            "database": db.database_identity(),
+            "pre_head": head_before,
+            "index": "",
+            "files": [{ "path": long_knowledge, "before": "old" }],
+        }))
+        .unwrap();
+        let jp = mem_dir.join(".git").join("herdr-memory-write.json");
+        std::fs::write(&jp, &write_journal_bytes).unwrap();
+        std::fs::write(mem_dir.join("USER.md"), "# USER\nIN_FLIGHT_ROLLBACK\n").unwrap();
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_items(item_id, chat_id, kind, status, title, payload_json, mail_state, version, created_at, updated_at)
+                 VALUES (?1, 'default', 'skill_proposal', 'needs_you', '工作流规则提案', ?2, 'owed', 1, 1000, 1000)",
+                params![
+                    &item_id,
+                    json!({
+                        "source": "reflection",
+                        "fingerprint": fp,
+                        "bot_id": "main",
+                        "canonical_repo_id": Value::Null,
+                        "repo_slug": Value::Null,
+                        "summary": summary,
+                        "source_episodes": [],
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO reflection_cursors(cursor_key, last_rowid, last_run_at, meta_json)
+                 VALUES (?1, 0, 1000, ?2), (?3, 0, 1000, '{}'), ('memory_rollback_journal', 0, 1500, ?4)",
+                params![
+                    format!("{PROPOSAL_KEY_PREFIX}{fp}"),
+                    json!({ "item_id": item_id, "state": "pending" }).to_string(),
+                    LEDGER_INIT_KEY,
+                    &rb_meta,
+                ],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        let err = perform_orca_item_action_with_scope(
+            &db,
+            &OrcaItemActionInput {
+                request: OrcaItemActionRequest {
+                    item_id: item_id.clone(),
+                    action: "approve".to_string(),
+                    choice: None,
+                },
+                expected_version: Some(1),
+                note: None,
+            },
+            &[],
+            None,
+            Some(&mem_dir),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CoreError::Conflict {
+                    code: "memory_rollback_pending",
+                    ..
+                }
+            ),
+            "expected Conflict(memory_rollback_pending), got {err:?}"
+        );
+
+        // Git HEAD, worktree, baseline cursor, BOTH journals, bot_items, and memory_items
+        // must remain 100% untouched!
+        let head_after = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+        assert_eq!(head_after, head_before);
+        assert_eq!(
+            std::fs::read_to_string(mem_dir.join("USER.md")).unwrap(),
+            "# USER\nIN_FLIGHT_ROLLBACK\n"
+        );
+        assert_eq!(std::fs::read(&jp).unwrap(), write_journal_bytes);
+        assert_eq!(db.read_published_memory_rev().unwrap(), PublishedMemoryRev::Unset);
+        db.with_conn(|conn| {
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM bot_items WHERE item_id = ?1",
+                    params![&item_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "needs_you");
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM memory_items", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+            let rb_after: String = conn
+                .query_row(
+                    "SELECT meta_json FROM reflection_cursors WHERE cursor_key = 'memory_rollback_journal'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(rb_after, rb_meta);
+            Ok(())
+        })
+        .unwrap();
+
+        // Also verify online Board approve path prunes a 5th orphaned `.published/<rev>` directory
+        // when `.git/herdr-memory-write.json` is absent (even if the approve itself fails version_conflict).
+        std::fs::remove_file(&jp).unwrap();
+        let pub_dir = mem_dir.join(".published");
+        let revs: Vec<String> = (1..=5).map(|_| Uuid::new_v4().to_string()).collect();
+        for rev in &revs {
+            std::fs::create_dir_all(pub_dir.join(rev)).unwrap();
+        }
+        let committed = vec![
+            revs[4].clone(),
+            revs[3].clone(),
+            revs[2].clone(),
+            revs[1].clone(),
+        ];
+        db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM reflection_cursors WHERE cursor_key = 'memory_rollback_journal'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO reflection_cursors(cursor_key, last_rowid, last_run_at, meta_json)
+                 VALUES ('memory_published_rev', 0, 2000, ?1), ('memory_published_history', 0, 2000, ?2)",
+                params![
+                    json!({ "rev": revs[4] }).to_string(),
+                    serde_json::to_string(&committed).unwrap(),
+                ],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let conflict = perform_orca_item_action_with_scope(
+            &db,
+            &OrcaItemActionInput {
+                request: OrcaItemActionRequest {
+                    item_id,
+                    action: "approve".to_string(),
+                    choice: None,
+                },
+                expected_version: Some(999),
+                note: None,
+            },
+            &[],
+            None,
+            Some(&mem_dir),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            conflict,
+            CoreError::Conflict {
+                code: "version_conflict",
+                ..
+            }
+        ));
+        for rev in &committed {
+            assert!(pub_dir.join(rev).is_dir());
+        }
+        assert!(
+            !pub_dir.join(&revs[0]).exists(),
+            "online approve entry must prune 5th orphan dir even with ENOENT write journal and version_conflict"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

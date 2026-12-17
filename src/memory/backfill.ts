@@ -6,6 +6,7 @@ import { extname, join, resolve } from "node:path";
 import { z } from "zod";
 import { ensurePrivateDirectory, loadConfig } from "../core/config.ts";
 import { openDatabase } from "../core/db.ts";
+import { knownCanonicalRepoIds, repositoryScopeForBot } from "./context.ts";
 import { Harvester } from "./harvester.ts";
 import type { HookEvent, TranscriptSource } from "./harvester.ts";
 
@@ -45,7 +46,8 @@ export async function backfill(input: BackfillOptions): Promise<BackfillResult> 
     const config = loadConfig(input.env);
     const db = openDatabase(config.dbPath, { recoverRunning: false });
     try {
-      const harvester = new Harvester(db, { memoryDir: config.memoryDir, spaces: config.bot.spaces, secrets: config.bot.dlp.secrets });
+      const harvester = new Harvester(db, { memoryDir: config.memoryDir, spaces: config.bot.spaces, secrets: config.bot.dlp.secrets,
+        botId: config.botId, allowedCanonicalRepoIds: knownCanonicalRepoIds(repositoryScopeForBot(config)) });
       return await backfill({ days, homeDir, antigravityPaths, now, harvester });
     } finally { db.close(); }
   }

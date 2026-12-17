@@ -1,10 +1,14 @@
 import type { Database } from "bun:sqlite";
-import { chmodSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { z } from "zod";
-import type { EpisodeRow } from "../core/db.ts";
+import { BotIdSchema } from "../core/bot-registry.ts";
+import { assertContainedPath } from "../core/config.ts";
+import { episodeScopesCte, readEpisodeScope, type EpisodeRow } from "../core/db.ts";
 import { redactText } from "../core/redact.ts";
+import { publishWithLock } from "../memory/distiller.ts";
+import { writeAtomic } from "../memory/git-publication.ts";
 
 export const ArtifactKindSchema = z.enum(["script", "sop", "skill", "routing_rule"]);
 export type ArtifactKind = z.infer<typeof ArtifactKindSchema>;
@@ -44,6 +48,11 @@ export interface ProposerContext {
   readonly secrets?: readonly string[];
 }
 
+interface EpisodeProposerContext extends ProposerContext {
+  readonly botId: string;
+  readonly allowedCanonicalRepoIds: ReadonlySet<string>;
+}
+
 export class CandidateBoundaryError extends Error {
   constructor(message: string) {
     super(message);
@@ -67,6 +76,8 @@ export function assertCandidateWritePath(memoryDir: string, targetPath: string):
       `Proposer write boundary violation: ${normalizedTarget} is outside ${root}`,
     );
   }
+  try { assertContainedPath(root, normalizedTarget); }
+  catch { throw new CandidateBoundaryError("Unsafe candidate path: " + normalizedTarget); }
   return normalizedTarget;
 }
 
@@ -78,12 +89,7 @@ function atomicWriteCandidateFile(
 ): void {
   const safePath = assertCandidateWritePath(memoryDir, targetPath);
   mkdirSync(dirname(safePath), { recursive: true, mode: 0o700 });
-  const tmpPath = `${safePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
-  assertCandidateWritePath(memoryDir, tmpPath);
-  writeFileSync(tmpPath, content, { encoding: "utf8", mode });
-  chmodSync(tmpPath, mode);
-  renameSync(tmpPath, safePath);
-  chmodSync(safePath, mode);
+  writeAtomic(safePath, content, safePath + ".tmp", mode);
 }
 
 const WriteCandidateInputSchema = z.object({
@@ -100,7 +106,7 @@ const WriteCandidateInputSchema = z.object({
 });
 export type WriteCandidateInput = z.input<typeof WriteCandidateInputSchema>;
 
-export function nextCandidateVersion(db: Database, skillSlug: string): number {
+function nextCandidateVersion(db: Database, skillSlug: string): number {
   const row = db
     .query<{ max_ver: number | null }>("SELECT MAX(version) AS max_ver FROM skills_registry WHERE skill_slug = ?")
     .get(skillSlug);
@@ -112,9 +118,18 @@ export function writeCandidatePackage(
   rawInput: WriteCandidateInput,
 ): SkillRegistryRow {
   const input = WriteCandidateInputSchema.parse(rawInput);
+  return publishWithLock(context, "memory: stage skill candidate", ({ root }) => ({
+    value: insertCandidatePackage({ ...context, memoryDir: root }, input),
+  })).value;
+}
+
+function insertCandidatePackage(context: ProposerContext, input: z.output<typeof WriteCandidateInputSchema>): SkillRegistryRow {
   const secrets = context.secrets ?? [];
   const clean = (text: string) => redactText(text, secrets);
   const version = input.version ?? nextCandidateVersion(context.db, input.skillSlug);
+  if (context.db.query("SELECT 1 FROM skills_registry WHERE skill_slug = ? AND version = ?").get(input.skillSlug, version)) {
+    throw new Error("Skill candidate version already exists");
+  }
   const now = Date.now();
 
   const relDir = join("skills", "_candidates", input.skillSlug, `v${version}`);
@@ -161,15 +176,7 @@ export function writeCandidatePackage(
   context.db.run(
     `INSERT INTO skills_registry (
        skill_slug, version, artifact_kind, repo_scope, status, oracle_cmd, manifest_path, source_episodes_json, created_at
-     ) VALUES (?, ?, ?, ?, 'candidate', ?, ?, ?, ?)
-     ON CONFLICT(skill_slug, version) DO UPDATE SET
-       artifact_kind = excluded.artifact_kind,
-       repo_scope = excluded.repo_scope,
-       status = 'candidate',
-       oracle_cmd = excluded.oracle_cmd,
-       manifest_path = excluded.manifest_path,
-       source_episodes_json = excluded.source_episodes_json,
-       created_at = excluded.created_at`,
+     ) VALUES (?, ?, ?, ?, 'candidate', ?, ?, ?, ?)`,
     manifest.skill_slug,
     manifest.version,
     manifest.artifact_kind,
@@ -213,14 +220,16 @@ function classifyArtifactKind(combinedText: string): ArtifactKind {
   return "skill";
 }
 
-function deriveSlug(repoScope: string, keywords: readonly string[]): string {
-  const parts = [repoScope === "*" ? "global" : repoScope, ...keywords.slice(0, 3)]
+const scopeHash = (key: string) => createHash("sha256").update(key).digest("hex").slice(0, 16);
+
+function deriveSlug(label: string | null, keywords: readonly string[], clusterKey: string): string {
+  const parts = [label ?? "workflow", ...keywords.slice(0, 2)]
     .join("-")
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 60);
-  return /^[a-z0-9]/.test(parts) ? parts : `skill-${parts || "pattern"}`;
+    .slice(0, 47);
+  return (/^[a-z0-9]/.test(parts) ? parts : "skill") + "-" + scopeHash(clusterKey);
 }
 
 function parseCorrectionsList(json: string | null): readonly string[] {
@@ -243,43 +252,55 @@ export interface ProposeOptions {
  * into candidate packages under `skills/_candidates/` (never reading holdout sets or writing official skills/).
  */
 export function proposeCandidatesFromEpisodes(
-  context: ProposerContext,
+  context: EpisodeProposerContext,
   options?: ProposeOptions,
 ): readonly SkillRegistryRow[] {
+  const botId = BotIdSchema.parse(context.botId);
+  return publishWithLock(context, "memory: stage episode candidates", ({ root }) => ({
+    value: proposeInRepository({ ...context, botId, memoryDir: root }, options),
+  })).value;
+}
+
+function proposeInRepository(context: EpisodeProposerContext, options?: ProposeOptions): readonly SkillRegistryRow[] {
   const minVerified = options?.minVerifiedCount ?? 2;
   const defaultOracle = options?.defaultOracleCmd ?? "test -f SKILL.md";
 
-  const episodes = context.db
-    .query<EpisodeRow>("SELECT * FROM episodes WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT 500")
-    .all();
-
-  const clusters = new Map<string, { readonly repoScope: string; readonly keyWords: readonly string[]; readonly items: EpisodeRow[] }>();
+  const episodes = context.db.query<EpisodeRow>(`WITH ${episodeScopesCte}
+    SELECT * FROM episode_scopes WHERE deleted_at IS NULL AND owner = ?
+      AND memory_scope IN ('bot_private', 'repo_shared')
+      AND ((memory_scope = 'bot_private' AND canonical IS NULL) OR canonical IN (SELECT value FROM json_each(?)))
+    ORDER BY created_at DESC, episode_id LIMIT 500`).all(context.botId, JSON.stringify([...context.allowedCanonicalRepoIds]));
+  const privateDomain = "bot:" + scopeHash(context.botId);
+  const clusters = new Map<string, { readonly repoScope: string; readonly keywords: readonly string[]; readonly items: EpisodeRow[] }>();
 
   for (const ep of episodes) {
-    const repoScope = ep.repo_slug ?? "*";
-    const kw = extractKeywords(`${ep.title} ${ep.goal}`);
-    const clusterSig = `${repoScope}::${kw.slice(0, 2).sort().join("-") || "general"}`;
+    const scope = readEpisodeScope(ep);
+    if (!scope) continue;
+    const repo = scope.canonical_repo_id;
+    const repoScope = scope.scope === "repo_shared" && repo ? repo : privateDomain + (repo ? ":" + repo : "");
+    const keywords = extractKeywords(`${ep.title} ${ep.goal}`).filter((word) => word.length <= 64).slice(0, 2).sort();
+    const clusterSig = JSON.stringify([context.botId, scope.scope, repo, keywords]);
     const existing = clusters.get(clusterSig);
     if (existing) {
       existing.items.push(ep);
     } else {
-      clusters.set(clusterSig, { repoScope, keyWords: kw.length > 0 ? kw : ["general"], items: [ep] });
+      clusters.set(clusterSig, { repoScope, keywords: keywords.length > 0 ? keywords : ["general"], items: [ep] });
     }
   }
 
   const created: SkillRegistryRow[] = [];
-  for (const cluster of clusters.values()) {
+  for (const [clusterKey, cluster] of clusters) {
     const verifiedItems = cluster.items.filter((ep) => ep.verified_level === "verified");
     const correctionItems = cluster.items.filter((ep) => parseCorrectionsList(ep.user_corrections_json).length > 0);
     if (verifiedItems.length < minVerified && correctionItems.length === 0) {
       continue;
     }
 
-    const selected = verifiedItems.length >= minVerified ? verifiedItems : correctionItems;
+    const selected = (verifiedItems.length >= minVerified ? verifiedItems : correctionItems).slice(0, 100);
     const combinedText = selected.map((ep) => `${ep.title}\n${ep.goal}\n${ep.summary_md}`).join("\n");
-    const keywords = extractKeywords(selected.map((ep) => ep.title).join(" "));
-    const triggerKeywords = (keywords.length > 0 ? keywords : cluster.keyWords).slice(0, 6);
-    const skillSlug = deriveSlug(cluster.repoScope, triggerKeywords);
+    const triggerKeywords = [...new Set([...cluster.keywords, ...extractKeywords(selected.map((ep) => ep.title).join(" "))])]
+      .filter((word) => word.length <= 64).slice(0, 6);
+    const skillSlug = deriveSlug(cluster.repoScope, cluster.keywords, clusterKey);
     const artifactKind = classifyArtifactKind(combinedText);
 
     const existingForSources = context.db
@@ -287,7 +308,7 @@ export function proposeCandidatesFromEpisodes(
       .get(skillSlug);
     const nextIds = [...new Set(selected.map((ep) => ep.episode_id))].sort();
     if (existingForSources) {
-      const prevIds = z.array(z.string()).catch([]).parse(JSON.parse(existingForSources.source_episodes_json)).sort();
+      const prevIds = [...parseCorrectionsList(existingForSources.source_episodes_json)].sort();
       if (JSON.stringify(prevIds) === JSON.stringify(nextIds)) {
         continue;
       }
@@ -298,17 +319,17 @@ export function proposeCandidatesFromEpisodes(
       .map((c) => `- ${c}`)
       .join("\n");
 
-    const row = writeCandidatePackage(context, {
+    const row = insertCandidatePackage(context, WriteCandidateInputSchema.parse({
       skillSlug,
       artifactKind,
       repoScope: cluster.repoScope,
-      title: selected[0]!.title,
-      summary: selected.map((ep) => `- ${ep.title}: ${ep.summary_md.slice(0, 240)}`).join("\n"),
+      title: selected[0]!.title.slice(0, 256).toWellFormed(),
+      summary: selected.map((ep) => `- ${ep.title}: ${ep.summary_md.slice(0, 240)}`).join("\n").slice(0, 8000).toWellFormed(),
       oracleCmd: defaultOracle,
       triggerKeywords,
       sourceEpisodes: nextIds,
-      bodyMd: correctionsText ? `### User Corrections\n${correctionsText}` : undefined,
-    });
+      bodyMd: correctionsText ? `### User Corrections\n${correctionsText}`.slice(0, 32_000).toWellFormed() : undefined,
+    }));
     created.push(row);
   }
 

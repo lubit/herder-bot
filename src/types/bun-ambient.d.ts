@@ -13,6 +13,8 @@ declare module "bun:sqlite" {
 
   export class Database {
     constructor(filename?: string, options?: { readonly?: boolean; create?: boolean; strict?: boolean });
+    readonly filename: string;
+    readonly inTransaction: boolean;
     exec(sql: string): this;
     run(sql: string, ...params: unknown[]): Changes;
     query<ReturnType = Record<string, unknown>, ParamsType extends unknown[] = unknown[]>(

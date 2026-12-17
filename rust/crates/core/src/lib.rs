@@ -6,9 +6,11 @@ mod config;
 mod db;
 mod effort;
 mod memory;
+mod memory_pub;
 mod migrate;
 mod pool;
 mod redact;
+mod repo_id;
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
@@ -19,11 +21,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use herdr_bot_protocol::{
-    CancelChatResponse, ChatEnsureRequest, ChatEnsureResponse, ChatTurnsResponse, CorrectionRecord,
-    CorrectionRequest, EndpointFile, EventsPage, ListRunsResponse, MemoryRecallResponse,
-    ModelCatalog, ModelSelection, OrcaBoardResponse, OrcaItemActionInput, OrcaItemActionResponse,
-    SelectModelRequest, SelectModelResponse, SendChatInput, SendChatResponse, StatsResponse,
-    SummaryResponse,
+    CancelChatResponse, ChatClearResponse, ChatEnsureRequest, ChatEnsureResponse,
+    ChatThreadsResponse, ChatTurnsResponse, CorrectionRecord, CorrectionRequest, EndpointFile,
+    EventsPage, ListRunsResponse, MemoryRecallResponse, ModelCatalog, ModelSelection,
+    OrcaBoardResponse, OrcaItemActionInput, OrcaItemActionResponse, SelectModelRequest,
+    SelectModelResponse, SendChatInput, SendChatResponse, StatsResponse, SummaryResponse,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -291,6 +293,8 @@ impl CoreHandle {
             ));
             // Seed & initialize the main bot runtime immediately so bot.toml / SOUL.md exist.
             let main_engine = runtimes.get_or_init("main")?;
+            let memory_dir = config.config_dir.join("memory");
+            memory_pub::reconcile_memory_on_startup(&db, &memory_dir, &main_engine.secrets)?;
             let recovered = db.recover_interrupted_turns(None, &main_engine.secrets)?;
             if !recovered.is_empty() {
                 let _ = wakeups_clone.send(());
@@ -423,6 +427,48 @@ impl CoreHandle {
         engine.warm_chat(chat_id).await
     }
 
+    pub async fn clear_chat_context(&self, chat_id: &str) -> CoreResult<ChatClearResponse> {
+        let runtimes = Arc::clone(&self.inner.runtimes);
+        let chat_owned = chat_id.to_string();
+        let engine = run_blocking(move || {
+            let bot_id = runtimes.resolve_bot_id_for_chat(Some(&chat_owned))?;
+            runtimes.get_or_init(&bot_id)
+        })
+        .await?;
+        engine.clear_chat_context(chat_id).await
+    }
+
+    pub async fn list_chats(
+        &self,
+        bot_id: &str,
+        include_archived: bool,
+    ) -> CoreResult<ChatThreadsResponse> {
+        let db = self.inner.db.clone();
+        let config_dir = self.inner.config.config_dir.clone();
+        let runtimes = Arc::clone(&self.inner.runtimes);
+        let bid = bot_id.to_string();
+        run_blocking(move || {
+            if !is_valid_bot_id(&bid) {
+                return Err(CoreError::InvalidInput(format!("Invalid bot_id: {bid}")));
+            }
+            let secrets = if find_bot_directory(&config_dir, &bid).is_some() {
+                runtimes
+                    .get_or_init(&bid)
+                    .map(|e| e.secrets.clone())
+                    .unwrap_or_else(|_| runtimes.main_secrets())
+            } else {
+                runtimes.main_secrets()
+            };
+            let threads = db.list_chats(&bid, include_archived, &secrets)?;
+            Ok(ChatThreadsResponse {
+                ok: true,
+                bot_id: bid,
+                threads,
+            })
+        })
+        .await
+    }
+
     pub async fn active_model_for_chat(
         &self,
         chat_id: Option<&str>,
@@ -496,11 +542,24 @@ impl CoreHandle {
     ) -> CoreResult<OrcaItemActionResponse> {
         let input = input.into();
         let db = self.inner.db.clone();
+        let memory_dir = self.inner.config.config_dir.join("memory");
         let runtimes = Arc::clone(&self.inner.runtimes);
         let wakeups = self.inner.wakeups.clone();
         run_blocking(move || {
             let secrets = runtimes.main_secrets();
-            let res = board::perform_orca_item_action(&db, &input, &secrets)?;
+            let scope_lookup = |bot_id: &str| {
+                runtimes
+                    .get_or_init(bot_id)
+                    .ok()
+                    .map(|engine| engine.repositories.clone())
+            };
+            let res = board::perform_orca_item_action_with_scope(
+                &db,
+                &input,
+                &secrets,
+                Some(&scope_lookup),
+                Some(memory_dir.as_path()),
+            )?;
             let _ = wakeups.send(());
             Ok(res)
         })
@@ -535,21 +594,42 @@ impl CoreHandle {
         let runtimes = Arc::clone(&self.inner.runtimes);
         let repo_owned = repo_slug.to_string();
         let query_owned = query.to_string();
-        let bid_owned = bot_id.map(ToString::to_string);
+        let bid_owned = bot_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main")
+            .to_string();
         run_blocking(move || {
-            let (allowed_repos, secrets) = if let Some(ref bid) = bid_owned {
-                let engine = runtimes.get_or_init(bid)?;
-                (engine.allowed_repo_slugs.clone(), engine.secrets.clone())
-            } else {
-                (None, runtimes.main_secrets())
+            let engine = runtimes.get_or_init(&bid_owned)?;
+            let hint = repo_owned.trim();
+            let canonical_repo = engine.repositories.resolve((!hint.is_empty()).then_some(hint));
+            // Deny cross-repo recall when a restricted bot queries an unauthorized repository.
+            if !hint.is_empty()
+                && canonical_repo.is_none()
+                && (engine.repositories.ids.is_some()
+                    || repo_id::is_canonical_repo_id(hint)
+                    || Path::new(hint).is_absolute())
+            {
+                return Ok(MemoryRecallResponse {
+                    ok: true,
+                    repo_slug: hint.to_string(),
+                    pitfalls: Vec::new(),
+                    user_corrections: Vec::new(),
+                    episodes: Vec::new(),
+                });
+            }
+            let access = memory::MemoryAccess {
+                bot_id: &engine.bot_id,
+                allowed_repo_ids: engine.repositories.ids.as_deref(),
             };
             memory::memory_recall(
                 &db,
                 &repo_owned,
+                canonical_repo.as_deref(),
                 &query_owned,
                 limit,
-                allowed_repos.as_deref(),
-                &secrets,
+                &access,
+                &engine.secrets,
             )
         })
         .await
@@ -930,6 +1010,106 @@ for raw in sys.stdin:
             .filter_map(|e| e.payload.get("text").and_then(|v| v.as_str()))
             .collect();
         assert_eq!(thinking_turn1, "Plan ok");
+
+        core.shutdown().await.unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn core_handle_open_reconciles_pending_memory_write_journal_on_startup() {
+        use std::process::Command;
+
+        let (root, cfg) = temp_core_config();
+        let db_path = cfg.state_dir.join("botd.sqlite");
+        let db = DbHandle::open(&db_path).unwrap();
+        let db_id = db.database_identity();
+        drop(db);
+
+        let mem_dir = cfg.config_dir.join("memory");
+        fs::create_dir_all(&mem_dir).unwrap();
+        let run_git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args([
+                    "-C",
+                    &mem_dir.to_string_lossy(),
+                    "-c",
+                    "user.name=Herdr Bot",
+                    "-c",
+                    "user.email=herdr-bot@localhost",
+                    "-c",
+                    "commit.gpgSign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        // 1. Create baseline commit in memory Git repo.
+        run_git(&["init", "-q"]);
+        let original_memory = "# MEMORY\nORIGINAL_BASELINE\n";
+        fs::write(mem_dir.join("MEMORY.md"), original_memory).unwrap();
+        run_git(&["add", "MEMORY.md"]);
+        run_git(&["commit", "-q", "-m", "baseline"]);
+        let pre_head = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+        let pre_index = run_git(&["ls-files", "--stage", "-z", "--", "MEMORY.md"]);
+
+        // 2. Simulate a crashed publication: Git commit + write journal exist,
+        //    but SQLite NEVER committed the `memory_write:<hash>` cursor!
+        let journal_id = Uuid::new_v4().to_string();
+        let journal = serde_json::json!({
+            "id": journal_id,
+            "database": db_id,
+            "pre_head": pre_head,
+            "index": pre_index,
+            "files": [{ "path": "MEMORY.md", "before": original_memory }],
+        });
+        fs::write(
+            mem_dir.join(".git").join("herdr-memory-write.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        fs::write(mem_dir.join("MEMORY.md"), "# MEMORY\nUNCOMMITTED_CRASH\n").unwrap();
+        run_git(&[
+            "commit",
+            "-q",
+            "--only",
+            "-m",
+            "memory: crashed adopt",
+            "-m",
+            &format!("Herdr-Memory-Publication: {journal_id}"),
+            "--",
+            "MEMORY.md",
+        ]);
+        let crashed_head = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+        assert_ne!(crashed_head, pre_head);
+
+        // 3. Opening CoreHandle must automatically reconcile the pending journal on startup!
+        let core = CoreHandle::open(cfg.clone()).await.unwrap();
+        let recovered_head = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+        assert_eq!(
+            recovered_head, pre_head,
+            "CoreHandle::open must roll back orphaned Git publication commit to pre_head"
+        );
+        assert_eq!(
+            fs::read_to_string(mem_dir.join("MEMORY.md")).unwrap(),
+            original_memory,
+            "MEMORY.md must be restored to pre-crash content"
+        );
+        assert!(
+            !mem_dir.join(".git").join("herdr-memory-write.json").exists(),
+            "write journal must be removed after reconciliation"
+        );
+        assert!(
+            !mem_dir.join(".memory-git.lock").exists(),
+            "memory lock must be released after startup recovery"
+        );
 
         core.shutdown().await.unwrap();
         let _ = fs::remove_dir_all(&root);

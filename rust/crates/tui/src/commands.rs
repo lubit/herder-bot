@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use herdr_bot_protocol::{
-    BoardBotEntry, ChatEventRecord, ChatTurnRecord, DaemonClient, EvolutionStatsReport,
-    ModelCatalog, ModelSelection, ModelSelectionPatch, OrcaBoardResponse, OrcaItemActionRequest,
-    RunAnswerRequest, RunCancelRequest, RunSnapshotView, SelectModelRequest, WorkerDispatchRequest,
-    WorkerKeepRequest,
+    BoardBotEntry, ChatEnsureRequest, ChatEventRecord, ChatThreadSummary, ChatTurnRecord,
+    DaemonClient, EvolutionStatsReport, ModelCatalog, ModelSelection, ModelSelectionPatch,
+    OrcaBoardResponse, OrcaItemActionRequest, ProtocolError, RunAnswerRequest, RunCancelRequest,
+    RunSnapshotView, SelectModelRequest, WorkerDispatchRequest, WorkerKeepRequest,
 };
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -18,6 +18,10 @@ use crate::text::{
 use crate::thinking::ThinkingMode;
 
 pub const OSC_52_MAX_BYTES: usize = 74_994;
+
+pub const CLEAR_CONTEXT_NOTICE: &str =
+    "── Context cleared · started a fresh session (memory & running jobs kept) ──";
+pub const CLEAR_IN_PROGRESS_MSG: &str = "Turn in progress. Run /stop first, then /clear.";
 
 pub const HELP_TEXT: &str = "\
 Commands
@@ -34,6 +38,10 @@ Commands
   /stats             Show evolution stats
   /backfill [days]   Import local agent history (default 14 days)
   /new [thread]      Open a new thread
+  /clear             Clear current session context (keeps memory & running jobs)
+  /home              Switch back to this bot's Home Chat
+  /threads [all]     List threads for this bot (numbered #1, #2, ...)
+  /switch <id|#N>    Switch to another thread and load recent history
   /model             Show or switch agent, model and effort
   /agent <id>        Switch agents and restore its saved model
   /effort <level>    Set reasoning effort (or default)
@@ -42,7 +50,8 @@ Commands
   /copy [reply|code] Copy latest reply or last code block to clipboard
   /stop              Cancel the current reply
   /help              Show available commands
-  /exit              Exit Herdr Bot TUI";
+  /exit              Exit Herdr Bot TUI
+  Ctrl+L             Clear terminal screen locally (keeps session context)";
 
 const MODEL_USAGE: &[&str] = &[
     "/model agent <id>  或  /agent <id>",
@@ -203,9 +212,20 @@ pub enum CommandOutcome {
         terminals: Vec<TerminalCandidate>,
         lines: Vec<Line<'static>>,
     },
-    SwitchThread {
+    ClearContext {
         chat_id: String,
         last_seq: u64,
+    },
+    ThreadsListed {
+        thread_ids: Vec<String>,
+        lines: Vec<Line<'static>>,
+    },
+    SwitchThread {
+        chat_id: String,
+        bot_id: String,
+        scope_repo: Option<String>,
+        last_seq: u64,
+        turns: Vec<ChatTurnRecord>,
         lines: Vec<Line<'static>>,
     },
     SetThinking {
@@ -214,6 +234,89 @@ pub enum CommandOutcome {
     },
     CancelTurn,
     Exit,
+}
+
+pub fn home_chat_id_for_bot(bot_id: &str) -> String {
+    if bot_id.is_empty() || bot_id == "main" {
+        "default".to_string()
+    } else {
+        format!("{bot_id}:home")
+    }
+}
+
+pub fn last_reply_md_from_turns(turns: &[ChatTurnRecord]) -> Option<String> {
+    turns
+        .iter()
+        .rev()
+        .find(|t| t.turn_kind == "user" && t.status == "succeeded")
+        .and_then(|t| t.reply_md.as_deref())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+pub fn format_threads_list(
+    bot_id: &str,
+    current_chat_id: &str,
+    threads: &[ChatThreadSummary],
+    include_archived: bool,
+    width: usize,
+) -> String {
+    if threads.is_empty() {
+        return format!("Threads ({bot_id}): none. Use /new to create a thread.");
+    }
+    let header = if include_archived {
+        format!("Threads ({bot_id}, including archived):")
+    } else {
+        format!("Threads ({bot_id}):")
+    };
+    let mut lines = vec![header];
+    let preview_width = width.saturating_sub(8).max(20);
+    for (idx, t) in threads.iter().enumerate() {
+        let num = idx + 1;
+        let marker = if t.chat_id == current_chat_id { "*" } else { " " };
+        let mut tags = Vec::new();
+        if t.is_home {
+            tags.push("home".to_string());
+        }
+        if t.archived_at.is_some() {
+            tags.push("archived".to_string());
+        }
+        if t.context_epoch > 1 {
+            tags.push(format!("epoch {}", t.context_epoch));
+        }
+        if let Some(repo) = t.scope_repo.as_deref().filter(|s| !s.is_empty()) {
+            tags.push(format!("repo:{repo}"));
+        }
+        let tag_str = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", tags.join(" · "))
+        };
+        let title_str = t
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != t.chat_id)
+            .map(|title| format!(" — {}", single_line(title)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "{marker} #{num:<2} {}{tag_str}{title_str}",
+            t.chat_id
+        ));
+        if let Some(preview) = t
+            .last_turn_preview
+            .as_deref()
+            .map(single_line)
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!(
+                "      {}",
+                truncate_display_width(&preview, preview_width)
+            ));
+        }
+    }
+    lines.push("  Use /switch <#N|chat_id> to switch, or /home to return to Home Chat.".to_string());
+    lines.join("\n")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,6 +432,7 @@ pub struct CommandContext {
     pub config_dir: PathBuf,
     pub thinking_mode: ThinkingMode,
     pub active_model: ModelSelection,
+    pub cached_threads: Vec<String>,
 }
 
 pub async fn execute_slash_command(
@@ -666,38 +770,159 @@ pub async fn execute_slash_command(
             } else {
                 thread
             };
-            let home_chat_id = if ctx.bot_id == "main" {
-                "default".to_string()
-            } else {
-                format!("{}:home", ctx.bot_id)
-            };
+            let home_chat_id = home_chat_id_for_bot(&ctx.bot_id);
             if next_chat_id == home_chat_id
-                || next_chat_id.len() > 128
-                || next_chat_id.chars().any(char::is_control)
+                || next_chat_id.encode_utf16().count() > 128
+                || next_chat_id
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control())
             {
                 return Err("Invalid thread name".to_string());
             }
             let ensured = ctx
                 .client
-                .ensure_chat(&herdr_bot_protocol::ChatEnsureRequest {
+                .ensure_chat(&ChatEnsureRequest {
                     chat_id: next_chat_id.clone(),
                     bot_id: Some(ctx.bot_id.clone()),
                     scope_repo: Some(ctx.repo_slug.clone()),
                 })
-                .await;
-            let last_seq = match ensured {
-                Ok(resp) => resp.last_seq,
-                Err(_) => ctx
-                    .client
-                    .latest_seq_fallback(&next_chat_id)
-                    .await
-                    .unwrap_or(0),
-            };
+                .await
+                .map_err(|e| e.to_string())?;
+            if ensured.bot_id != ctx.bot_id {
+                return Err(format!(
+                    "Thread does not belong to bot {}: {next_chat_id}",
+                    ctx.bot_id
+                ));
+            }
             Ok(CommandOutcome::SwitchThread {
                 chat_id: next_chat_id.clone(),
-                last_seq,
+                bot_id: ensured.bot_id,
+                scope_repo: Some(ctx.repo_slug.clone()),
+                last_seq: ensured.last_seq,
+                turns: Vec::new(),
                 lines: vec![Line::from(Span::styled(
                     format!("Switched to new thread: {next_chat_id}"),
+                    palette.cyan(),
+                ))],
+            })
+        }
+        "/clear" => {
+            if !arg.is_empty() {
+                return Err("Usage: /clear".to_string());
+            }
+            match ctx.client.chat_clear(Some(&ctx.chat_id)).await {
+                Ok(resp) => Ok(CommandOutcome::ClearContext {
+                    chat_id: resp.chat_id,
+                    last_seq: resp.last_seq,
+                }),
+                Err(ProtocolError::HttpStatus { status: 409, .. }) => {
+                    Err(CLEAR_IN_PROGRESS_MSG.to_string())
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        "/home" => {
+            if !arg.is_empty() {
+                return Err("Usage: /home".to_string());
+            }
+            let home_chat = home_chat_id_for_bot(&ctx.bot_id);
+            let ensured = ctx
+                .client
+                .ensure_chat(&ChatEnsureRequest {
+                    chat_id: home_chat.clone(),
+                    bot_id: Some(ctx.bot_id.clone()),
+                    scope_repo: None,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            if ensured.bot_id != ctx.bot_id {
+                return Err(format!(
+                    "Thread does not belong to bot {}: {home_chat}",
+                    ctx.bot_id
+                ));
+            }
+            let snap = ctx
+                .client
+                .chat_turns(&home_chat, 6)
+                .await
+                .map_err(|e| e.to_string())?;
+            if snap.bot_id != ctx.bot_id {
+                return Err(format!(
+                    "Thread does not belong to bot {}: {home_chat}",
+                    ctx.bot_id
+                ));
+            }
+            let scope_repo = ctx
+                .client
+                .chat_threads(Some(&ctx.bot_id), true)
+                .await
+                .ok()
+                .and_then(|resp| {
+                    resp.threads
+                        .into_iter()
+                        .find(|t| t.chat_id == home_chat)
+                        .and_then(|t| t.scope_repo)
+                });
+            Ok(CommandOutcome::SwitchThread {
+                chat_id: home_chat.clone(),
+                bot_id: snap.bot_id,
+                scope_repo,
+                last_seq: snap.last_seq,
+                turns: snap.turns,
+                lines: vec![Line::from(Span::styled(
+                    format!("Switched to Home Chat: {home_chat}"),
+                    palette.cyan(),
+                ))],
+            })
+        }
+        "/threads" => {
+            let include_archived = match arg {
+                "" => false,
+                "all" => true,
+                _ => return Err("Usage: /threads [all]".to_string()),
+            };
+            let resp = ctx
+                .client
+                .chat_threads(Some(&ctx.bot_id), include_archived)
+                .await
+                .map_err(|e| e.to_string())?;
+            let thread_ids = resp.threads.iter().map(|t| t.chat_id.clone()).collect();
+            let text = format_threads_list(
+                &resp.bot_id,
+                &ctx.chat_id,
+                &resp.threads,
+                include_archived,
+                width,
+            );
+            Ok(CommandOutcome::ThreadsListed {
+                thread_ids,
+                lines: plain_block(&text, width, palette.plain()),
+            })
+        }
+        "/switch" => {
+            if arg.is_empty() {
+                return Err("Usage: /switch <chat_id|#N>".to_string());
+            }
+            let target = resolve_switch_thread(ctx, arg).await?;
+            let snap = ctx
+                .client
+                .chat_turns(&target.chat_id, 6)
+                .await
+                .map_err(|e| e.to_string())?;
+            if snap.chat_id != target.chat_id || snap.bot_id != ctx.bot_id {
+                return Err(format!(
+                    "Thread does not belong to bot {}: {}",
+                    ctx.bot_id, target.chat_id
+                ));
+            }
+            Ok(CommandOutcome::SwitchThread {
+                chat_id: target.chat_id.clone(),
+                bot_id: snap.bot_id,
+                scope_repo: target.scope_repo,
+                last_seq: snap.last_seq,
+                turns: snap.turns,
+                lines: vec![Line::from(Span::styled(
+                    format!("Switched to thread: {}", target.chat_id),
                     palette.cyan(),
                 ))],
             })
@@ -742,6 +967,90 @@ pub async fn execute_slash_command(
             "Unknown command {cmd}. Type /help for available commands."
         ))])),
     }
+}
+
+async fn resolve_switch_thread(
+    ctx: &CommandContext,
+    raw_target: &str,
+) -> Result<ChatThreadSummary, String> {
+    let target = raw_target.trim();
+    if let Some(num_str) = target.strip_prefix('#') {
+        let valid_num = !num_str.is_empty()
+            && !num_str.starts_with('0')
+            && num_str.bytes().all(|b| b.is_ascii_digit());
+        let idx = if valid_num {
+            num_str.parse::<usize>().ok().filter(|&n| n >= 1)
+        } else {
+            None
+        }
+        .ok_or_else(|| "Usage: /switch <chat_id|#N> (run /threads to see numbers)".to_string())?;
+
+        let candidate_id = if let Some(cached) = ctx.cached_threads.get(idx - 1) {
+            cached.clone()
+        } else {
+            let active = ctx
+                .client
+                .chat_threads(Some(&ctx.bot_id), false)
+                .await
+                .map_err(|e| e.to_string())?;
+            if active.bot_id != ctx.bot_id {
+                return Err(format!("Invalid thread owner for bot {}", ctx.bot_id));
+            }
+            if let Some(found) = active.threads.into_iter().nth(idx - 1) {
+                return Ok(found);
+            }
+            let all = ctx
+                .client
+                .chat_threads(Some(&ctx.bot_id), true)
+                .await
+                .map_err(|e| e.to_string())?;
+            if all.bot_id != ctx.bot_id {
+                return Err(format!("Invalid thread owner for bot {}", ctx.bot_id));
+            }
+            return all.threads.into_iter().nth(idx - 1).ok_or_else(|| {
+                format!("Thread #{idx} not found. Run /threads to list available threads.")
+            });
+        };
+
+        let all = ctx
+            .client
+            .chat_threads(Some(&ctx.bot_id), true)
+            .await
+            .map_err(|e| e.to_string())?;
+        if all.bot_id != ctx.bot_id {
+            return Err(format!("Invalid thread owner for bot {}", ctx.bot_id));
+        }
+        return all
+            .threads
+            .into_iter()
+            .find(|t| t.chat_id == candidate_id)
+            .ok_or_else(|| {
+                format!(
+                    "Thread not found for bot {}: {candidate_id}",
+                    ctx.bot_id
+                )
+            });
+    }
+
+    if target.is_empty()
+        || target.encode_utf16().count() > 128
+        || target.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("Invalid thread id".to_string());
+    }
+
+    let all = ctx
+        .client
+        .chat_threads(Some(&ctx.bot_id), true)
+        .await
+        .map_err(|e| e.to_string())?;
+    if all.bot_id != ctx.bot_id {
+        return Err(format!("Invalid thread owner for bot {}", ctx.bot_id));
+    }
+    all.threads
+        .into_iter()
+        .find(|t| t.chat_id == target)
+        .ok_or_else(|| format!("Thread not found for bot {}: {target}", ctx.bot_id))
 }
 
 async fn run_backfill_subprocess(days: u32) -> Result<String, String> {
@@ -2055,5 +2364,223 @@ mod tests {
         assert!(trunc.osc52_seq.as_deref().unwrap_or("").starts_with("\x1b]52;c;"));
         let msg = trunc.message.to_string();
         assert!(msg.contains("超出 OSC 52 上限已截断"), "unexpected msg: {msg}");
+    }
+
+    #[test]
+    fn formats_threads_list_with_numbers_badges_and_cjk_preview_and_home_chat_id() {
+        assert_eq!(home_chat_id_for_bot("main"), "default");
+        assert_eq!(home_chat_id_for_bot(""), "default");
+        assert_eq!(home_chat_id_for_bot("ops"), "ops:home");
+
+        let empty = format_threads_list("main", "default", &[], false, 80);
+        assert!(empty.contains("none"));
+
+        let threads = vec![
+            ChatThreadSummary {
+                chat_id: "default".into(),
+                title: None,
+                scope_repo: Some("herdr-bot".into()),
+                is_home: true,
+                context_epoch: 2,
+                updated_at: 200,
+                archived_at: None,
+                last_turn_preview: Some("你好世界这是一段包含中文的长预览消息".into()),
+            },
+            ChatThreadSummary {
+                chat_id: "main:feat-1".into(),
+                title: Some("功能开发".into()),
+                scope_repo: None,
+                is_home: false,
+                context_epoch: 1,
+                updated_at: 100,
+                archived_at: Some(150),
+                last_turn_preview: None,
+            },
+        ];
+        let rendered = format_threads_list("main", "default", &threads, true, 60);
+        assert!(rendered.contains("including archived"));
+        assert!(rendered.contains("* #1  default [home · epoch 2 · repo:herdr-bot]"));
+        assert!(rendered.contains("  #2  main:feat-1 [archived] — 功能开发"));
+        assert!(rendered.contains("你好世界"));
+        assert!(HELP_TEXT.contains("/clear"));
+        assert!(HELP_TEXT.contains("/home"));
+        assert!(HELP_TEXT.contains("/threads"));
+        assert!(HELP_TEXT.contains("/switch"));
+        assert!(HELP_TEXT.contains("Ctrl+L"));
+    }
+
+    #[tokio::test]
+    async fn home_propagates_ensure_error_and_switch_validates_ownership_and_scope_repo() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let fail_ensure = Arc::new(AtomicBool::new(true));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let flag = Arc::clone(&fail_ensure);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let flag = Arc::clone(&flag);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+
+                    let (status, body) = if method == "POST" && path == "/v1/chat/ensure" {
+                        if flag.load(Ordering::SeqCst) {
+                            ("409 Conflict", r#"{"ok":false,"error":"bot_mismatch"}"#.to_string())
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"ok":true,"chat_id":"default","bot_id":"main","last_seq":5}"#
+                                    .to_string(),
+                            )
+                        }
+                    } else if method == "GET" && path.starts_with("/v1/chat/threads") {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "ok": true,
+                                "bot_id": "main",
+                                "threads": [
+                                    {
+                                        "chat_id": "default",
+                                        "title": null,
+                                        "scope_repo": "repo-home",
+                                        "is_home": true,
+                                        "context_epoch": 1,
+                                        "updated_at": 200,
+                                        "archived_at": null,
+                                        "last_turn_preview": null
+                                    },
+                                    {
+                                        "chat_id": "main:topic-b",
+                                        "title": "Topic B",
+                                        "scope_repo": "repo-b",
+                                        "is_home": false,
+                                        "context_epoch": 1,
+                                        "updated_at": 150,
+                                        "archived_at": null,
+                                        "last_turn_preview": "hello"
+                                    }
+                                ]
+                            })
+                            .to_string(),
+                        )
+                    } else if method == "GET" && path.starts_with("/v1/chat/turns") {
+                        let chat = if path.contains("main%3Atopic-b") || path.contains("main:topic-b")
+                        {
+                            "main:topic-b"
+                        } else {
+                            "default"
+                        };
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "ok": true,
+                                "chat_id": chat,
+                                "bot_id": "main",
+                                "last_seq": 9,
+                                "turns": []
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", r#"{"ok":false,"error":"not_found"}"#.to_string())
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = DaemonClient::new(herdr_bot_protocol::EndpointFile {
+            port,
+            token: "test-token".into(),
+            pid: 1,
+            generation: 1,
+        })
+        .unwrap();
+        let ctx = CommandContext {
+            client,
+            chat_id: "main:topic-b".into(),
+            bot_id: "main".into(),
+            repo_slug: "startup-repo".into(),
+            cwd: PathBuf::from("/tmp"),
+            config_dir: PathBuf::from("/tmp"),
+            thinking_mode: ThinkingMode::Summary,
+            active_model: ModelSelection::default(),
+            cached_threads: vec!["default".into(), "main:topic-b".into()],
+        };
+        let palette = Palette::new(false);
+
+        // 1. /home propagates ensure_chat error instead of swallowing it.
+        let home_err = execute_slash_command(&ctx, "/home", 80, palette)
+            .await
+            .err()
+            .expect("/home must surface ensure_chat error");
+        assert!(home_err.contains("409") || home_err.contains("bot_mismatch"), "got {home_err}");
+
+        // 2. When ensure_chat succeeds, /home returns Home Chat with its scope_repo.
+        fail_ensure.store(false, Ordering::SeqCst);
+        match execute_slash_command(&ctx, "/home", 80, palette)
+            .await
+            .expect("/home should succeed")
+        {
+            CommandOutcome::SwitchThread {
+                chat_id,
+                bot_id,
+                scope_repo,
+                last_seq,
+                ..
+            } => {
+                assert_eq!(chat_id, "default");
+                assert_eq!(bot_id, "main");
+                assert_eq!(scope_repo.as_deref(), Some("repo-home"));
+                assert_eq!(last_seq, 9);
+            }
+            _ => panic!("expected SwitchThread from /home"),
+        }
+
+        // 3. /switch rejects nonexistent and foreign-bot threads instead of blind switching.
+        let missing_err = execute_slash_command(&ctx, "/switch ops:secret", 80, palette)
+            .await
+            .err()
+            .expect("/switch must reject foreign/missing thread");
+        assert!(missing_err.contains("Thread not found for bot main"), "got {missing_err}");
+
+        // 4. /switch #2 verifies ownership and propagates target thread's scope_repo.
+        match execute_slash_command(&ctx, "/switch #2", 80, palette)
+            .await
+            .expect("/switch #2 should succeed")
+        {
+            CommandOutcome::SwitchThread {
+                chat_id,
+                bot_id,
+                scope_repo,
+                ..
+            } => {
+                assert_eq!(chat_id, "main:topic-b");
+                assert_eq!(bot_id, "main");
+                assert_eq!(scope_repo.as_deref(), Some("repo-b"));
+            }
+            _ => panic!("expected SwitchThread from /switch #2"),
+        }
+
+        server.abort();
     }
 }

@@ -8,6 +8,7 @@ import { ensurePrivateDirectory } from "../core/config.ts";
 
 export interface DaemonLock {
   readonly path: string;
+  readonly guardFd: number;
   release(): void;
 }
 
@@ -16,8 +17,11 @@ type FlockLibrary = {
   close(): void;
 };
 
-function isAlreadyRunning(path: string): Error {
-  return new Error("Daemon is already running (lock: " + path + ")");
+class LockBusyError extends Error {}
+
+function isAlreadyRunning(path: string): LockBusyError {
+  const owner = path.endsWith("/botd.lock") ? "Daemon is already running" : "Memory Git repository is locked";
+  return new LockBusyError(owner + " (lock: " + path + ")");
 }
 
 function lockDirectory(fd: number, path: string): void {
@@ -63,12 +67,12 @@ function clearStaleLock(path: string): void {
   try {
     const info = fstatSync(fd, { bigint: true });
     if (!info.isFile() || info.nlink !== 1n || info.size > 64n || !matchesFile(path, info)) {
-      throw new Error("Invalid daemon lock file: " + path);
+      throw new Error("Invalid lock file: " + path);
     }
     const record = readFileSync(fd, "utf8").trim();
     const pid = Number(record);
     if (record && (!/^[1-9][0-9]*$/u.test(record) || pid > 2_147_483_647)) {
-      throw new Error("Invalid daemon lock PID: " + path);
+      throw new Error("Invalid lock PID: " + path);
     }
     if (record && isLivePid(pid)) throw isAlreadyRunning(path);
     // An empty file can remain after a crash between O_EXCL and the PID write.
@@ -89,10 +93,7 @@ function openLock(path: string): number {
   }
 }
 
-export function acquireDaemonLock(stateDir: string): DaemonLock {
-  const directory = resolve(stateDir);
-  ensurePrivateDirectory(directory);
-  const path = join(directory, "botd.lock");
+function acquirePidLockOnce(directory: string, path: string): DaemonLock {
   const guard = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   let fd: number | undefined;
   let owner: BigIntStats | undefined;
@@ -112,7 +113,7 @@ export function acquireDaemonLock(stateDir: string): DaemonLock {
 
   let released = false;
   return Object.freeze({
-    path,
+    path, guardFd: guard,
     release() {
       if (released) return;
       released = true;
@@ -122,4 +123,22 @@ export function acquireDaemonLock(stateDir: string): DaemonLock {
       }
     },
   });
+}
+
+export function acquirePidLock(directory: string, name: "botd.lock" | ".memory-git.lock", waitMs = 0): DaemonLock {
+  const path = join(directory, name);
+  const deadline = performance.now() + waitMs;
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try { return acquirePidLockOnce(directory, path); } catch (error) {
+      if (!(error instanceof LockBusyError) || performance.now() >= deadline) throw error;
+      Atomics.wait(wait, 0, 0, Math.min(25, deadline - performance.now()));
+    }
+  }
+}
+
+export function acquireDaemonLock(stateDir: string): DaemonLock {
+  const directory = resolve(stateDir);
+  ensurePrivateDirectory(directory);
+  return acquirePidLock(directory, "botd.lock");
 }

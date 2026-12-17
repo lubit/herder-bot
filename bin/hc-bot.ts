@@ -18,13 +18,16 @@ import { EndpointFileSchema, SqliteChatStore, type ChatEventRecord, type Endpoin
 import { runBotTui } from "../src/chat/tui.ts";
 import { runDaemon } from "../src/daemon/bootstrap.ts";
 import { acquireDaemonLock } from "../src/daemon/lock.ts";
+import { listBots } from "../src/core/bot-registry.ts";
 import { adoptCandidate, approvePromotion, type AutonomyGrantRow } from "../src/evolution/autonomy.ts";
 import { evaluateCandidate } from "../src/evolution/evaluator.ts";
 import { executeDomainTask } from "../src/evolution/l4-runner.ts";
 import { proposeCandidatesFromEpisodes, type SkillRegistryRow } from "../src/evolution/proposer.ts";
+import { reflectionContextForConfig, runReflection } from "../src/evolution/reflection.ts";
 import { computeEvolutionStats } from "../src/evolution/stats.ts";
 import { backfill } from "../src/memory/backfill.ts";
-import { forgetEpisode, undoLastMemoryCommit } from "../src/memory/distiller.ts";
+import { knownCanonicalRepoIds, repositoryScopeForBot } from "../src/memory/context.ts";
+import { commitMemoryGc, forgetEpisode, reconcileMemory, rollbackMemoryCommit, undoLastMemoryCommit } from "../src/memory/distiller.ts";
 import { MemoryMcpService, startStdioMcpServer } from "../src/memory/mcp-server.ts";
 import { searchMemory } from "../src/memory/search.ts";
 import { readWorkerAnswer, stageWorkerEvent, WorkerEventKindSchema } from "../src/worker/attempt-protocol.ts";
@@ -261,19 +264,21 @@ async function runChatCommand(args: readonly string[]): Promise<void> {
   const db = openDatabase(config.dbPath, { recoverRunning: false });
   try {
     const secrets = collectRuntimeSecrets(config, process.env);
+    const repositories = repositoryScopeForBot(config, process.cwd());
+    reconcileMemory({ db, memoryDir: config.memoryDir, secrets });
     const store = new SqliteChatStore(db, { secrets });
     const hub = new InboundHub();
     const adapter = new HerdrLocalChannelAdapter();
     hub.register(adapter);
-    const memoryService = new MemoryMcpService({ db, memoryDir: config.memoryDir, secrets });
+    const memoryService = new MemoryMcpService({ db, memoryDir: config.memoryDir, botId: config.botId, repositories, secrets });
     const controlPlane = new ControlPlane(db, new WorkerDispatcher(db, new HcClient(), { stateDir: config.stateDir, secrets }), secrets);
     const brain = new BrainEngine({
-      store, hub,
+      store, hub, db, botId: config.botId, secrets,
       providerRegistry: createProviderRegistry(config, { cwd: process.cwd(), env: process.env, memoryService, controlPlane }),
       promptFiles: new FileSystemPromptFilesProvider({
         soulPath: join(config.botDir, "SOUL.md"), memoryPath: join(config.botDir, "MEMORY.md"), userPath: join(config.memoryDir, "USER.md"),
-      }),
-      memoryRecall: new FtsMemoryRecallProvider(db),
+      }, { db, memoryDir: config.memoryDir, botId: config.botId, repositories }),
+      memoryRecall: new FtsMemoryRecallProvider(db, config.botId, repositories),
     });
     const { turn, done } = brain.enqueueTurn({
       chat_id: chatId, client_msg_id: "cli-" + randomUUID(), text: message, channel: "cli", scope_repo: repoSlug,
@@ -295,17 +300,33 @@ async function runMemCommand(args: readonly string[]): Promise<void> {
   }
   const db = openDatabase(config.dbPath, { recoverRunning: false });
   try {
+    const secrets = collectRuntimeSecrets(config, process.env);
+    const context = reflectionContextForConfig(db, config, secrets, process.env, process.cwd());
     if (sub === "search") {
+      reconcileMemory(context);
       const limit = z.coerce.number().int().min(1).max(200).parse(flags.get("limit")?.[0] ?? 10);
-      writeOut({ hits: searchMemory(db, { query: positional.join(" ").trim(), repoSlug: flags.get("repo")?.[0], limit }) });
+      const repoSlug = flags.get("repo")?.[0];
+      const repositories = context.repositories(config.botId);
+      writeOut({ hits: searchMemory(db, { query: positional.join(" ").trim(), repoSlug, limit, canonicalRepoId: repositories?.resolve(repoSlug) },
+        { botId: config.botId, repoIds: repositories?.ids }) });
     } else if (sub === "forget") {
       const episodeId = positional[0];
       if (!episodeId) { writeErr("Usage: hc-bot mem forget <episode_id>"); process.exit(1); }
-      writeOut({ ok: true, episode_id: episodeId, forgotten: forgetEpisode({ db, memoryDir: config.memoryDir, secrets: config.bot.dlp.secrets }, episodeId) });
+      writeOut({ ok: true, episode_id: episodeId, forgotten: forgetEpisode(context, episodeId) });
     } else if (sub === "undo") {
-      writeOut({ ok: true, undone: undoLastMemoryCommit({ db, memoryDir: config.memoryDir, secrets: config.bot.dlp.secrets }) });
+      writeOut({ ok: true, undone: undoLastMemoryCommit(context) });
+    } else if (sub === "reflect" || sub === "gc") {
+      if (positional.length || flags.size) throw new Error("Usage: hc-bot mem " + sub);
+      if (sub === "reflect") writeOut({ ok: true, ...runReflection(context) });
+      else {
+        const paths = listBots(config.configDir).flatMap(({ botId }) => [...context.repositories(botId)?.directories() ?? []]);
+        writeOut({ ok: true, ...commitMemoryGc(context, new Map(paths)) });
+      }
+    } else if (sub === "rollback") {
+      if (positional.length !== 1 || flags.size) throw new Error("Usage: hc-bot mem rollback <commit>");
+      writeOut({ ok: true, ...rollbackMemoryCommit(db, config.memoryDir, positional[0]!, secrets) });
     } else {
-      writeErr("Usage: hc-bot mem <backfill|search|forget|undo>");
+      writeErr("Usage: hc-bot mem <backfill|search|forget|undo|reflect|gc|rollback>");
       process.exit(1);
     }
   } finally { db.close(); }
@@ -319,9 +340,10 @@ function runRecallCommand(args: readonly string[]): void {
   const config = loadConfig(process.env);
   const db = openDatabase(config.dbPath, { recoverRunning: false });
   try {
-    const service = new MemoryMcpService({ db, memoryDir: config.memoryDir, secrets: config.bot.dlp.secrets });
+    const service = new MemoryMcpService({ db, memoryDir: config.memoryDir, botId: config.botId,
+      repositories: repositoryScopeForBot(config, cwd), secrets: collectRuntimeSecrets(config, process.env) });
     const pitfalls = service.repoPitfalls({ cwd, limit });
-    const search = query ? service.memorySearch({ query, repo_slug: pitfalls.repo_slug ?? undefined, limit }) : null;
+    const search = query ? service.memorySearch({ query, cwd, limit }) : null;
     writeOut({
       repo_slug: pitfalls.repo_slug, pitfalls: pitfalls.pitfalls, user_corrections: pitfalls.user_corrections,
       knowledge_md: pitfalls.knowledge_md, episodes: search?.episodes ?? [], user_preferences: pitfalls.user_preferences,
@@ -351,7 +373,8 @@ function runSkillCommand(args: readonly string[]): void {
       const grants = db.query<AutonomyGrantRow>("SELECT * FROM autonomy_grants ORDER BY updated_at DESC").all();
       writeOut({ skills, grants });
     } else if (sub === "propose") {
-      writeOut({ proposed: proposeCandidatesFromEpisodes(ctx) });
+      writeOut({ proposed: proposeCandidatesFromEpisodes({ ...ctx, botId: config.botId,
+        allowedCanonicalRepoIds: knownCanonicalRepoIds(repositoryScopeForBot(config)) }) });
     } else if (sub === "evaluate") {
       const skillSlug = positional[0];
       const version = z.coerce.number().int().positive().parse(positional[1]);

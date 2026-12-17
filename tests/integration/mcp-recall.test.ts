@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { loadConfig } from "../../src/core/config.ts";
-import { openDatabase } from "../../src/core/db.ts";
+import { episodeScopeRecord, openDatabase } from "../../src/core/db.ts";
+import { createOrcaItem } from "../../src/core/orca-board.ts";
+import { canonicalRepoId } from "../../src/core/repo-id.ts";
 import { distillEpisode } from "../../src/memory/distiller.ts";
 import {
   IdempotencyConflictError,
@@ -332,6 +334,34 @@ describe("Wave 2: DLP ChatStore, FTS Recall, Stdio MCP & hc-bot CLI", () => {
     expect(pitfallsData.knowledge_md).toContain("Redis HTTP-503");
   });
 
+  it("applies the current DLP policy to existing episode, correction and Markdown data on recall", async () => {
+    const { env } = createIsolatedEnv();
+    const cfg = loadConfig(env);
+    const secret = "fixture-legacy-lilac";
+    const db = openDatabase(cfg.dbPath);
+    try {
+      distillEpisode({ db, memoryDir: cfg.memoryDir }, {
+        episodeId: "legacy-recall", hostId: "local", repoSlug: "app", harness: "codex", verifiedLevel: "pitfall",
+        title: "Legacy retry " + secret, goal: "Retry safely", summaryMd: "Historical summary " + secret,
+        pitfallsMd: "Historical pitfall " + secret, userCorrections: ["Historical correction " + secret], createdAt: Date.now(),
+      });
+      expect(db.query("SELECT title FROM episodes").get()).toEqual({ title: "Legacy retry " + secret });
+    } finally { db.close(); }
+    writeFileSync(join(cfg.botDir, "bot.toml"), '[dlp]\nsecrets = [' + JSON.stringify(secret) + ']\n');
+    const client = createSubprocessMcpClient(env);
+    cleanups.push(() => client.close());
+    const call = async (name: string, args: Record<string, unknown>) => (await client.call("tools/call", { name, arguments: args })).result;
+    const [search, pitfalls] = await Promise.all([
+      call("memory_search", { query: "historical", repo_slug: "app" }), call("repo_pitfalls", { repo_slug: "app" }),
+    ]);
+    expect(search.structuredContent).toMatchObject({ episodes: [{ title: "Legacy retry [REDACTED]",
+      summary_md: "Historical summary [REDACTED]", pitfalls_md: "Historical pitfall [REDACTED]" }] });
+    expect(pitfalls.structuredContent).toMatchObject({ user_corrections: ["Historical correction [REDACTED]"] });
+    const reply = JSON.stringify([search, pitfalls]);
+    expect(reply).not.toContain(secret);
+    expect(reply).toContain("Historical correction [REDACTED]");
+  });
+
   it("supports Content-Length framed JSON-RPC over duplex streams", async () => {
     const { env } = createIsolatedEnv();
     const cfg = loadConfig(env);
@@ -425,10 +455,25 @@ describe("Wave 2: DLP ChatStore, FTS Recall, Stdio MCP & hc-bot CLI", () => {
     expect(chatOut.status).toBe(0);
     expect(chatOut.stdout).toContain("Understood: hello from cli");
 
-    const recallOut = runCli(["recall", "--cwd", root, "--query", "hello"]);
+    const requestedRepo = join(root, "first", "app");
+    const otherRepo = join(root, "second", "app");
+    const cfg = loadConfig(env);
+    const db = openDatabase(cfg.dbPath, { recoverRunning: false });
+    try {
+      for (const [id, path] of [["requested", requestedRepo], ["unrelated", otherRepo]] as const) {
+        mkdirSync(path, { recursive: true });
+        distillEpisode({ db, memoryDir: cfg.memoryDir }, { episodeId: id, hostId: "local", repoSlug: "app", harness: "codex",
+          title: "Hello CLI fixture", goal: "Read matching repository memory", summaryMd: "Hello from " + id,
+          pitfallsMd: "Hello fixture pitfall", verifiedLevel: "pitfall", createdAt: Date.now(),
+          gitCommits: [episodeScopeRecord({ bot_id: "main", scope: "repo_shared", canonical_repo_id: canonicalRepoId(path), source: "transcript" })] });
+      }
+    } finally { db.close(); }
+
+    const recallOut = runCli(["recall", "--cwd", requestedRepo, "--query", "hello"]);
     expect(recallOut.status).toBe(0);
-    const recallJson = JSON.parse(recallOut.stdout) as Record<string, unknown>;
-    expect(Array.isArray(recallJson.pitfalls)).toBe(true);
+    const recallJson = JSON.parse(recallOut.stdout) as { episodes: { episode_id: string }[]; pitfalls: { episode_id: string }[]; user_preferences: unknown };
+    expect(recallJson.episodes.map(({ episode_id }) => episode_id)).toEqual(["requested"]);
+    expect(recallJson.pitfalls.map(({ episode_id }) => episode_id)).toEqual(["requested"]);
     expect(typeof recallJson.user_preferences).toBe("string");
 
     const stopped = runCli(["daemon", "stop"]);
@@ -504,6 +549,7 @@ describe("Wave 2: DLP ChatStore, FTS Recall, Stdio MCP & hc-bot CLI", () => {
         episodeId: "ep-allowed-1", hostId: "local", repoSlug: "allowed-repo", harness: "codex",
         title: "Allowed repo WAL note", goal: "g", summaryMd: "Use WAL in allowed repo",
         pitfallsMd: "Allowed pitfall", verifiedLevel: "pitfall", createdAt: Date.now(),
+        gitCommits: [episodeScopeRecord({ bot_id: "main", scope: "repo_shared", canonical_repo_id: canonicalRepoId(allowedRepo), source: "transcript" })],
       },
     );
     distillEpisode(
@@ -512,6 +558,7 @@ describe("Wave 2: DLP ChatStore, FTS Recall, Stdio MCP & hc-bot CLI", () => {
         episodeId: "ep-secret-1", hostId: "local", repoSlug: "secret-repo", harness: "codex",
         title: "Secret repo WAL note", goal: "g", summaryMd: "Secret repo data must never leak",
         pitfallsMd: "Secret pitfall", verifiedLevel: "pitfall", createdAt: Date.now(),
+        gitCommits: [episodeScopeRecord({ bot_id: "main", scope: "repo_shared", canonical_repo_id: canonicalRepoId(secretRepo), source: "transcript" })],
       },
     );
 
@@ -566,6 +613,15 @@ describe("Wave 2: DLP ChatStore, FTS Recall, Stdio MCP & hc-bot CLI", () => {
     });
     expect(boardRes.error).toBeUndefined();
     expect(db.query("SELECT chat_id, title FROM bot_items").get()).toEqual({ chat_id: "qa:trusted", title: "Scoped MCP Item" });
+    const proposal = createOrcaItem(db, { chatId: "qa:trusted", kind: "skill_proposal", status: "needs_you", title: "Reviewed workflow" });
+    for (const [id, args] of [[7, { kind: "skill_proposal", status: "done", title: "Fake proposal" }],
+      [8, { item_id: proposal.itemId, kind: "task", status: "done", title: "Bypass review" }]] as const) {
+      expect((await callRpc(id, "board_upsert_item", args)).error)
+        .toEqual({ code: -32602, message: "Permission denied for tool: board_upsert_item" });
+    }
+    expect(db.query("SELECT kind, status, version FROM bot_items WHERE item_id = ?").get(proposal.itemId))
+      .toEqual({ kind: "skill_proposal", status: "needs_you", version: proposal.version });
+    expect(db.query("SELECT COUNT(*) AS count FROM bot_items").get()).toEqual({ count: 2 });
 
     // 3) run_dispatch succeeds during a normal user turn and uses trusted chat_id.
     const runOk = await callRpc(4, "run_dispatch", {

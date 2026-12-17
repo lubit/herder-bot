@@ -40,12 +40,13 @@ const episode = (episodeId: string, opts = {}) => ({
   createdAt: now, ...opts,
 });
 
-test("indexes Chinese bigrams and exact punctuated codes with whole-word mixed retrieval", async () => {
+test("recalls partial mixed queries and ranks exact punctuated codes first", async () => {
   const { ctx, distillEpisode, searchMemory } = await setup();
   distillEpisode(ctx, episode("correct", { summaryMd: "数据库连接超时 Redis，错误 HTTP-503。细节 ERR_IO:42 与 C++。" }));
   distillEpisode(ctx, episode("near", { title: "连接排障 HTTP-5030 Redis", summaryMd: "数据库连接超时 Redis，错误 HTTP-5030。ERR_IO:420 与 C。" }));
   expect(searchMemory(ctx.db, { query: "连接超时 Redis HTTP-503", now }).map(({ episode_id }) => episode_id))
-    .toEqual(["correct"]);
+    .toEqual(["correct", "near"]);
+  expect(searchMemory(ctx.db, { query: "HTTP-503", now }).map(({ episode_id }) => episode_id)).toEqual(["correct"]);
   expect(searchMemory(ctx.db, { query: "ERR_IO:42", now }).map(({ episode_id }) => episode_id)).toEqual(["correct"]);
   expect(searchMemory(ctx.db, { query: "C++", now }).map(({ episode_id }) => episode_id)).toEqual(["correct"]);
   expect(searchMemory(ctx.db, { query: "数据库", now })).toHaveLength(2);

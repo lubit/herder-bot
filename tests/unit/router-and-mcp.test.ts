@@ -9,8 +9,10 @@ import {
   type AutonomousRoutingDecision,
 } from "../../src/chat/brain-router.ts";
 import { openDatabase } from "../../src/core/db.ts";
+import { canonicalRepoId } from "../../src/core/repo-id.ts";
 import { adoptCandidate, approvePromotion, recordSkillRun } from "../../src/evolution/autonomy.ts";
 import { ensureEvolutionTables } from "../../src/evolution/evaluator.ts";
+import { repoKnowledgePath } from "../../src/memory/compiler.ts";
 import { createMcpServer } from "../../src/memory/mcp-server.ts";
 
 describe("In-Process Coverage: MemoryMcpService/createMcpServer & brain-router", () => {
@@ -23,9 +25,12 @@ describe("In-Process Coverage: MemoryMcpService/createMcpServer & brain-router",
     const root = mkdtempSync(join(tmpdir(), "herdr-mcp-unit-"));
     dirs.push(root);
     const memoryDir = join(root, "memory");
+    const repo = join(root, "demo-repo");
+    mkdirSync(repo);
+    const repoId = canonicalRepoId(repo);
     mkdirSync(join(memoryDir, "knowledge"), { recursive: true });
     writeFileSync(join(memoryDir, "USER.md"), "Always use WAL mode.\n", "utf8");
-    writeFileSync(join(memoryDir, "knowledge", "demo-repo.md"), "Demo repo architecture notes.\n", "utf8");
+    writeFileSync(join(memoryDir, repoKnowledgePath(repoId)), "Demo repo architecture notes.\n", "utf8");
 
     const db = openDatabase(join(root, "bot.db"), { recoverRunning: false });
     const input = new PassThrough();
@@ -56,12 +61,12 @@ describe("In-Process Coverage: MemoryMcpService/createMcpServer & brain-router",
         arguments: {
           title: "SQLite WAL", goal: "Avoid lock", summary_md: "Use WAL not TOP_SECRET_999",
           pitfalls_md: "Avoid DELETE journal", verified_level: "pitfall", repo_slug: "demo-repo",
-          user_corrections: ["Never skip busy_timeout"],
+          canonical_repo_id: repoId, user_corrections: ["Never skip busy_timeout"],
         },
       },
     });
-    send({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "memory_search", arguments: { query: "SQLite WAL", repo_slug: "demo-repo" } } });
-    send({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "repo_pitfalls", arguments: { cwd: "/tmp/demo-repo" } } });
+    send({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "memory_search", arguments: { query: "SQLite WAL", canonical_repo_id: repoId } } });
+    send({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "repo_pitfalls", arguments: { cwd: repo } } });
     send({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "repo_pitfalls", arguments: {} } });
     send({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "no_such_tool", arguments: {} } });
     send({ jsonrpc: "2.0", id: 9, method: "unknown/method" });
@@ -79,7 +84,7 @@ describe("In-Process Coverage: MemoryMcpService/createMcpServer & brain-router",
       "run_cancel", "run_dispatch", "run_status", "worker_dispatch", "worker_status", "worker_stop",
     ]);
     const searchRes = (byId(5)?.result as { structuredContent: { episodes: Array<{ summary_md: string }>; user_preferences: string } }).structuredContent;
-    expect(searchRes.episodes[0]?.summary_md).not.toContain("TOP_SECRET_999");
+    expect(searchRes.episodes[0]?.summary_md).toBe("Use WAL not [REDACTED]");
     expect(searchRes.user_preferences).toContain("WAL");
     const cwdPitfalls = (byId(6)?.result as { structuredContent: { repo_slug: string; knowledge_md: string; user_corrections: string[] } }).structuredContent;
     expect(cwdPitfalls.repo_slug).toBe("demo-repo");

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openDatabase } from "../../src/core/db.ts";
+import { episodeScopeRecord, openDatabase } from "../../src/core/db.ts";
 import { distillEpisode } from "../../src/memory/distiller.ts";
 import {
   assertCandidateWritePath,
@@ -19,6 +19,13 @@ import {
 
 describe("Stage 4: Proposer Isolation, Holdout Evaluator & Shadow Mode", () => {
   const cleanups: Array<() => void> = [];
+  const repoA = "a".repeat(16);
+  const repoB = "b".repeat(16);
+  const repoC = "c".repeat(16);
+  const canonicalRepos = new Set([repoA, repoB]);
+  const repoScope = (bot_id: string, canonical_repo_id: string) => episodeScopeRecord({
+    bot_id, canonical_repo_id, scope: "repo_shared", source: "transcript",
+  });
 
   afterEach(() => {
     while (cleanups.length > 0) {
@@ -65,6 +72,7 @@ describe("Stage 4: Proposer Isolation, Holdout Evaluator & Shadow Mode", () => {
           goal: "Keep bun test green under SQLite WAL",
           summaryMd: "Run bun test after enabling PRAGMA busy_timeout=5000.",
           verifiedLevel: "verified",
+          gitCommits: [repoScope("main", repoA)],
           createdAt: Date.now(),
         },
       );
@@ -80,8 +88,8 @@ describe("Stage 4: Proposer Isolation, Holdout Evaluator & Shadow Mode", () => {
       expectedTrigger: true,
     });
 
-    const proposals = proposeCandidatesFromEpisodes({ db, memoryDir });
-    expect(proposals.length).toBeGreaterThanOrEqual(1);
+    const proposals = proposeCandidatesFromEpisodes({ db, memoryDir, botId: "main", allowedCanonicalRepoIds: canonicalRepos });
+    expect(proposals).toHaveLength(1);
     const first = proposals[0]!;
     expect(first.manifest_path.startsWith("skills/_candidates/")).toBe(true);
     expect(first.status).toBe("candidate");
@@ -91,6 +99,32 @@ describe("Stage 4: Proposer Isolation, Holdout Evaluator & Shadow Mode", () => {
     expect(existsSync(join(memoryDir, "skills", first.skill_slug))).toBe(false);
     // Proposer must not have read or embedded holdout canary
     expect(JSON.stringify(first)).not.toContain("HOLDOUT_ONLY_CANARY_TOKEN_DO_NOT_LEAK");
+  });
+
+  it("filters trusted Bot and repository ownership before limiting and clustering same-slug episodes", () => {
+    const { db, memoryDir } = setupEnv();
+    const insert = db.query(
+      "INSERT INTO episodes(episode_id, host_id, repo_slug, harness, title, goal, verified_level, summary_md, "
+      + "git_commits_json, md_path, created_at) VALUES (?, 'host', 'shared-slug', 'codex', 'Validate WAL retry', "
+      + "'Check SQLite retry', 'verified', 'Checked the retry workflow', ?, 'fixture', ?)",
+    );
+    db.transaction(() => {
+      for (const [label, bot, repo] of [["a", "main", repoA], ["b", "main", repoB], ["qa", "qa", repoA]] as const) {
+        for (const suffix of [1, 2]) insert.run(label + suffix, JSON.stringify([repoScope(bot, repo)]), suffix);
+      }
+      const denied = JSON.stringify([repoScope("main", repoC)]);
+      for (let i = 0; i < 501; i++) insert.run("denied-" + i, denied, i + 100);
+    })();
+
+    const report = (botId: string) => proposeCandidatesFromEpisodes({ db, memoryDir, botId, allowedCanonicalRepoIds: canonicalRepos });
+    const main = report("main");
+    expect(Object.fromEntries(main.map((candidate) => [candidate.repo_scope, JSON.parse(candidate.source_episodes_json)])))
+      .toEqual({ [repoA]: ["a1", "a2"], [repoB]: ["b1", "b2"] });
+    const qa = report("qa");
+    expect(qa).toHaveLength(1);
+    expect(JSON.parse(qa[0]!.source_episodes_json)).toEqual(["qa1", "qa2"]);
+    expect(new Set([...main, ...qa].map(({ skill_slug }) => skill_slug)).size).toBe(3);
+    expect(report("main")).toEqual([]);
   });
 
   it("rejects candidates missing oracle_cmd and blocks over-generalized candidates that trigger cross-repo negative samples", () => {

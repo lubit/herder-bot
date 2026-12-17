@@ -52,6 +52,31 @@ export const ChatCancelRequestSchema = z.object({
   turn_id: z.string().min(1).max(128).optional(),
 });
 
+export const ChatIdSchema = z.string().min(1).max(128).refine((id) => !/[\p{White_Space}\p{Cc}\p{Cs}]/u.test(id));
+export const ChatClearRequestSchema = z.object({
+  chat_id: ChatIdSchema.nullish(),
+});
+export const ChatThreadsQuerySchema = z.object({
+  chat_id: ChatIdSchema.optional(),
+  bot_id: z.preprocess((value) => value === "" ? undefined : value, BotIdSchema.default("main")),
+  include_archived: z.string().transform((value) => value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, ""))
+    .pipe(z.enum(["", "0", "1", "false", "true"]))
+    .default("0").transform((value) => value === "1" || value === "true"),
+});
+export const ChatTurnsQuerySchema = z.object({
+  chat_id: ChatIdSchema,
+  limit: z.string().regex(/^[1-9]\d*$/u).default("6").transform(Number).pipe(z.number().int().max(100)),
+});
+export interface ChatThreadSummary {
+  readonly chat_id: string; readonly title: string | null; readonly scope_repo: string | null;
+  readonly is_home: boolean; readonly context_epoch: number; readonly updated_at: number;
+  readonly archived_at: number | null; readonly last_turn_preview: string | null;
+}
+export interface ChatClearResult {
+  readonly ok: true; readonly chat_id: string; readonly context_epoch: number;
+  readonly frozen_memory_epoch: number; readonly cleared_after_rowid: number; readonly last_seq: number;
+}
+
 export const EventsQuerySchema = z.object({
   chat_id: z.string().min(1).max(128).optional(),
   after_seq: z.coerce.number().int().min(0).default(0),
@@ -133,7 +158,8 @@ export interface ChatRecord {
   readonly chat_id: string; readonly bot_id: string; readonly channel: string; readonly external_thread_id: string | null;
   readonly scope_space_id: string | null; readonly scope_repo: string | null;
   readonly frozen_memory_epoch: number; readonly created_at: number; readonly updated_at: number;
-  readonly archived_at?: number | null;
+  readonly archived_at?: number | null; readonly title?: string | null;
+  readonly context_epoch: number; readonly cleared_after_turn_rowid: number;
 }
 export interface ChatTurnRecord {
   readonly turn_id: string; readonly chat_id: string; readonly client_msg_id: string;
@@ -169,18 +195,26 @@ export interface MemoryRecallProvider {
   recall(query: MemoryRecallQuery): Promise<readonly MemorySnippet[]>;
 }
 export interface PromptFilesProvider {
+  readonly compiledDatabase?: Database;
   loadSoul(): Promise<string>;
-  loadMemorySnapshot(epoch: number): Promise<{ readonly epoch: number; readonly content: string }>;
+  loadMemorySnapshot(epoch: number, chat?: ChatRecord): Promise<{ readonly epoch: number; readonly content: string }>;
   loadUserProfile(): Promise<string>;
+  readCompiledPrompt?(chat: ChatRecord, db?: Database): { readonly revision: string | null | undefined;
+    readonly memory: string; readonly user: string; readonly unavailable?: true } | undefined;
 }
 export interface FrozenPrefixSnapshot {
   readonly chatId: string; readonly epoch: number; readonly content: string;
+  readonly contextEpoch: number; readonly scopeRepo: string | null;
+  readonly scopeSpaceId: string | null;
+  readonly publishedRevision?: string | null;
   readonly hash: string; readonly createdAt: number;
 }
 export interface ConversationMessage { readonly role: "user" | "assistant"; readonly content: string; }
 export interface ModelStreamRequest {
   readonly chatId: string; readonly turnId: string; readonly frozenPrefix: string;
   readonly prefixHash: string; readonly frozenMemoryEpoch: number; readonly dynamicContext: string;
+  readonly contextEpoch?: number; readonly scopeRepo?: string | null;
+  readonly historyTurnIds?: readonly string[];
   readonly history: readonly ConversationMessage[]; readonly userText: string;
   readonly contextRefs: readonly ContextRef[]; readonly recalledMemories: readonly MemorySnippet[];
   readonly model?: string;
@@ -234,10 +268,14 @@ export interface ChatStore {
   ensureChat(input: EnsureChatInput): ChatRecord;
   getChat(chatId: string): ChatRecord | null;
   rotateFrozenMemoryEpoch(chatId: string): ChatRecord;
+  clearChatContext(chatId: string, botId?: string): ChatClearResult | null;
+  listChats(botId: string, includeArchived?: boolean): readonly ChatThreadSummary[];
   submitTurn(input: SubmitTurnInput): SubmitTurnResult;
+  startQueuedTurn(turnId: string, startedAt: number): { readonly turn: ChatTurnRecord; readonly claimed: boolean };
   updateTurnStatus(turnId: string, status: TurnStatus, patch?: TurnStatusPatch): ChatTurnRecord;
   getTurn(turnId: string): ChatTurnRecord | null;
   listTurns(chatId: string, limit?: number): readonly ChatTurnRecord[];
+  listHistoryTurns(chatId: string, excludeTurnId: string): readonly ChatTurnRecord[];
   latestEventSeq(chatId: string): number;
   readTurnSnapshot(chatId: string, limit: number): {
     readonly bot_id: string; readonly last_seq: number; readonly turns: readonly ChatTurnRecord[];
@@ -262,15 +300,46 @@ export class IdempotencyConflictError extends Error {
   }
 }
 
+export class ChatBotMismatchError extends Error {
+  constructor() { super("chats.bot_id is immutable"); }
+}
+
 function chatOwner(input: EnsureChatInput, existing: ChatRecord | null | undefined): string {
   if (input.bot_id === undefined) return existing?.bot_id ?? "main";
-  if (existing && input.bot_id !== existing.bot_id) throw new Error("chats.bot_id is immutable");
+  if (existing && input.bot_id !== existing.bot_id) throw new ChatBotMismatchError();
   return BotIdSchema.parse(input.bot_id);
+}
+
+function clearResult(chat: ChatRecord, lastSeq: number): ChatClearResult {
+  return { ok: true, chat_id: chat.chat_id, context_epoch: chat.context_epoch,
+    frozen_memory_epoch: chat.frozen_memory_epoch, cleared_after_rowid: chat.cleared_after_turn_rowid, last_seq: lastSeq };
+}
+
+export const CHAT_HISTORY_TURN_LIMIT = 20;
+const historyKind = (turn: ChatTurnRecord) => turn.turn_kind === "user" || turn.turn_kind === "run_summary";
+function threadSummary(chat: ChatRecord, homeId: string, last?: Pick<ChatTurnRecord, "turn_kind" | "user_text" | "reply_md">,
+  clean = (text: string) => text): ChatThreadSummary {
+  const { chat_id, context_epoch, updated_at } = chat;
+  const is_home = chat_id === homeId;
+  const summary = last?.turn_kind === "run_summary";
+  const raw = summary ? last.reply_md?.trim() || last.user_text : last?.user_text.trim() || last?.reply_md;
+  const preview = clean(raw?.trim() ?? "").replace(/\s+/gu, " ");
+  const chars = [...(summary && preview && !preview.startsWith("[Run Summary]") ? "[Run Summary] " + preview : preview)];
+  return { chat_id, context_epoch, updated_at, is_home, archived_at: chat.archived_at ?? null,
+    title: clean(chat.title?.trim() ?? "") || null, scope_repo: clean(chat.scope_repo?.trim() ?? "") || null,
+    last_turn_preview: chars.length > 80 ? chars.slice(0, 80).join("") + "…" : chars.join("") || null };
+}
+
+function sortThreads(threads: ChatThreadSummary[]): readonly ChatThreadSummary[] {
+  return threads.sort((a, b) => Number(b.is_home) - Number(a.is_home) || b.updated_at - a.updated_at
+    || Buffer.compare(Buffer.from(a.chat_id), Buffer.from(b.chat_id)));
 }
 
 export class InMemoryChatStore implements ChatStore {
   private readonly chats = new Map<string, ChatRecord>();
   private readonly turns = new Map<string, ChatTurnRecord>();
+  private readonly turnRows = new Map<string, number>();
+  private turnRow = 0;
   private readonly turnByKey = new Map<string, string>();
   private readonly events: ChatEventRecord[] = [];
   private readonly keptTerminals = new Map<string, { readonly workId: string | null; readonly at: number }>();
@@ -283,12 +352,32 @@ export class InMemoryChatStore implements ChatStore {
     const now = Date.now();
     const record: ChatRecord = existing
       ? { ...existing, scope_space_id: input.scope_space_id ?? existing.scope_space_id, scope_repo: input.scope_repo ?? existing.scope_repo, updated_at: now }
-      : { chat_id: input.chat_id, bot_id: botId, channel: input.channel ?? "herdr_local", external_thread_id: input.external_thread_id ?? null, scope_space_id: input.scope_space_id ?? null, scope_repo: input.scope_repo ?? null, frozen_memory_epoch: 1, created_at: now, updated_at: now };
+      : { chat_id: input.chat_id, bot_id: botId, channel: input.channel ?? "herdr_local", external_thread_id: input.external_thread_id ?? null, scope_space_id: input.scope_space_id ?? null, scope_repo: input.scope_repo ?? null,
+        frozen_memory_epoch: 1, context_epoch: 1, cleared_after_turn_rowid: 0, created_at: now, updated_at: now };
     this.chats.set(input.chat_id, record);
     return record;
   }
 
   getChat(chatId: string): ChatRecord | null { return this.chats.get(chatId) ?? null; }
+
+  clearChatContext(chatId: string, botId?: string): ChatClearResult | null {
+    const chat = this.chats.get(chatId) ?? this.ensureChat({ chat_id: chatId, bot_id: botId });
+    chatOwner({ chat_id: chatId, bot_id: botId }, chat);
+    const turns = [...this.turns.values()].filter((turn) => turn.chat_id === chatId);
+    if (turns.some((turn) => turn.status === "running" || (turn.turn_kind === "user" && turn.status === "queued"))) return null;
+    const now = Date.now();
+    const updated = { ...chat, updated_at: now, context_epoch: chat.context_epoch + 1,
+      frozen_memory_epoch: chat.frozen_memory_epoch + 1,
+      cleared_after_turn_rowid: turns.reduce((max, turn) => Math.max(max, this.turnRows.get(turn.turn_id)!), 0) };
+    this.chats.set(chatId, updated);
+    return clearResult(updated, this.latestEventSeq(chatId));
+  }
+
+  listChats(botId: string, includeArchived = false): readonly ChatThreadSummary[] {
+    const home = botId === "main" ? (this.getChat("default")?.bot_id === "main" ? "default" : "main") : botId + ":home";
+    return sortThreads([...this.chats.values()].filter((chat) => chat.bot_id === botId && (includeArchived || chat.archived_at == null))
+      .map((chat) => threadSummary(chat, home, this.listTurns(chat.chat_id, Number.MAX_SAFE_INTEGER).findLast(historyKind))));
+  }
 
   rotateFrozenMemoryEpoch(chatId: string): ChatRecord {
     const chat = this.ensureChat({ chat_id: chatId });
@@ -314,6 +403,7 @@ export class InMemoryChatStore implements ChatStore {
       user_text: input.user_text, turn_kind: turnKind, status: "queued", reply_md: null, started_at: null, completed_at: null,
     };
     this.turns.set(turn.turn_id, turn);
+    this.turnRows.set(turn.turn_id, ++this.turnRow);
     this.turnByKey.set(key, turn.turn_id);
     return { turn, duplicate: false };
   }
@@ -331,9 +421,32 @@ export class InMemoryChatStore implements ChatStore {
     return updated;
   }
 
+  startQueuedTurn(turnId: string, startedAt: number) {
+    const turn = this.turns.get(turnId);
+    if (!turn) throw new Error("Turn no longer exists");
+    if (turn.status !== "queued") return { turn, claimed: false };
+    const row = this.turnRows.get(turnId)!;
+    if (turn.turn_kind === "run_summary" && row <= this.getChat(turn.chat_id)!.cleared_after_turn_rowid) {
+      this.turnRows.set(turnId, ++this.turnRow);
+      this.turns.delete(turnId);
+    }
+    this.turns.set(turnId, turn);
+    return { turn: this.updateTurnStatus(turnId, "running", { started_at: startedAt }), claimed: true };
+  }
+
   getTurn(turnId: string): ChatTurnRecord | null { return this.turns.get(turnId) ?? null; }
   listTurns(chatId: string, limit = 50): readonly ChatTurnRecord[] {
-    return Array.from(this.turns.values()).filter((t) => t.chat_id === chatId).slice(-limit);
+    return this.visibleTurns(chatId).slice(-limit);
+  }
+
+  private visibleTurns(chatId: string): readonly ChatTurnRecord[] {
+    const watermark = this.getChat(chatId)?.cleared_after_turn_rowid ?? 0;
+    return [...this.turns.values()].filter((turn) => turn.chat_id === chatId && this.turnRows.get(turn.turn_id)! > watermark);
+  }
+
+  listHistoryTurns(chatId: string, excludeTurnId: string): readonly ChatTurnRecord[] {
+    return this.visibleTurns(chatId).filter((turn) => turn.turn_id !== excludeTurnId && historyKind(turn)
+      && turn.status === "succeeded" && turn.reply_md !== null).slice(-CHAT_HISTORY_TURN_LIMIT);
   }
 
   latestEventSeq(chatId: string): number {
@@ -417,7 +530,7 @@ function toJsonValue(value: unknown): JsonValue {
 }
 
 export class SqliteChatStore implements ChatStore {
-  private readonly db: Database;
+  readonly db: Database;
   private readonly secrets: readonly string[];
 
   constructor(dbOrPath: Database | string, options?: { readonly secrets?: readonly string[] }) {
@@ -455,6 +568,34 @@ export class SqliteChatStore implements ChatStore {
 
   getChat(chatId: string): ChatRecord | null { return this.db.query<ChatRecord>("SELECT * FROM chats WHERE chat_id = ?").get(chatId); }
 
+  clearChatContext(chatId: string, botId?: string): ChatClearResult | null {
+    return this.db.transaction(() => {
+      const chat = this.getChat(chatId) ?? this.ensureChat({ chat_id: chatId, bot_id: botId });
+      chatOwner({ chat_id: chatId, bot_id: botId }, chat);
+      if (this.db.query("SELECT 1 FROM chat_turns WHERE chat_id = ? AND (status = 'running' OR (status = 'queued' AND turn_kind = 'user')) LIMIT 1").get(chatId)) return null;
+      const now = Date.now();
+      const updated = this.db.query<ChatRecord>(`UPDATE chats SET context_epoch = context_epoch + 1,
+        frozen_memory_epoch = frozen_memory_epoch + 1, updated_at = ?,
+        cleared_after_turn_rowid = (SELECT COALESCE(MAX(rowid), 0) FROM chat_turns WHERE chat_id = ?)
+        WHERE chat_id = ? RETURNING *`).get(now, chatId, chatId)!;
+      return clearResult(updated, this.latestEventSeq(chatId));
+    }).immediate();
+  }
+
+  listChats(botId: string, includeArchived = false): readonly ChatThreadSummary[] {
+    type Row = ChatRecord & { home_id: string; last_kind: TurnKind | null; last_user: string | null; last_reply: string | null };
+    const rows = this.db.query<Row>(`SELECT c.*, t.turn_kind AS last_kind, t.user_text AS last_user, t.reply_md AS last_reply,
+      CASE WHEN c.bot_id <> 'main' THEN c.bot_id || ':home'
+        WHEN EXISTS (SELECT 1 FROM chats WHERE chat_id = 'default' AND bot_id = 'main') THEN 'default' ELSE 'main' END AS home_id
+      FROM chats c LEFT JOIN chat_turns t ON t.rowid = (
+        SELECT rowid FROM chat_turns WHERE chat_id = c.chat_id AND rowid > c.cleared_after_turn_rowid
+          AND turn_kind IN ('user', 'run_summary') ORDER BY rowid DESC LIMIT 1)
+      WHERE c.bot_id = ? AND (? = 1 OR c.archived_at IS NULL)`).all(botId, Number(includeArchived));
+    return sortThreads(rows.map((row) => threadSummary(row, row.home_id, row.last_kind ? {
+      turn_kind: row.last_kind, user_text: row.last_user ?? "", reply_md: row.last_reply,
+    } : undefined, (text) => this.clean(text))));
+  }
+
   rotateFrozenMemoryEpoch(chatId: string): ChatRecord {
     this.ensureChat({ chat_id: chatId });
     this.db.query("UPDATE chats SET frozen_memory_epoch = frozen_memory_epoch + 1, updated_at = ? WHERE chat_id = ?").run(Date.now(), chatId);
@@ -489,7 +630,7 @@ export class SqliteChatStore implements ChatStore {
     const existing = this.getTurn(turnId);
     if (!existing) throw new Error(`Turn not found: ${turnId}`);
     const nextReply = patch?.reply_md === undefined ? existing.reply_md : patch.reply_md === null ? null : this.clean(patch.reply_md);
-    this.db.query("UPDATE chat_turns SET status = ?, reply_md = ?, started_at = ?, completed_at = ? WHERE turn_id = ?").run(
+    this.db.run("UPDATE chat_turns SET status = ?, reply_md = ?, started_at = ?, completed_at = ? WHERE turn_id = ?",
       status, nextReply,
       patch?.started_at !== undefined ? patch.started_at : existing.started_at,
       patch?.completed_at !== undefined ? patch.completed_at : existing.completed_at,
@@ -499,8 +640,34 @@ export class SqliteChatStore implements ChatStore {
   }
 
   getTurn(turnId: string): ChatTurnRecord | null { return this.db.query<ChatTurnRecord>("SELECT * FROM chat_turns WHERE turn_id = ?").get(turnId); }
+  startQueuedTurn(turnId: string, startedAt: number) {
+    return this.db.transaction(() => {
+      const turn = this.db.query<ChatTurnRecord & { rowid: number; cleared_after_turn_rowid: number }>(`
+        SELECT t.*, t.rowid, c.cleared_after_turn_rowid FROM chat_turns t JOIN chats c USING(chat_id) WHERE turn_id = ?`).get(turnId);
+      if (!turn) throw new Error("Turn no longer exists");
+      const { rowid, cleared_after_turn_rowid, ...record } = turn;
+      if (record.status !== "queued") return { turn: record, claimed: false };
+      if (rowid <= cleared_after_turn_rowid && turn.turn_kind === "user") {
+        return { turn: this.updateTurnStatus(turnId, "interrupted", { completed_at: startedAt }), claimed: false };
+      }
+      // A pending background summary becomes visible in the new context while preserving its stable turn ID.
+      if (rowid <= cleared_after_turn_rowid && turn.turn_kind === "run_summary") {
+        this.db.run("UPDATE chat_turns SET rowid = (SELECT MAX(rowid) + 1 FROM chat_turns) WHERE turn_id = ?", turnId);
+      }
+      return { turn: this.updateTurnStatus(turnId, "running", { started_at: startedAt }), claimed: true };
+    }).immediate();
+  }
+
   listTurns(chatId: string, limit = 50): readonly ChatTurnRecord[] {
-    return [...this.db.query<ChatTurnRecord>("SELECT * FROM chat_turns WHERE chat_id = ? ORDER BY rowid DESC LIMIT ?").all(chatId, limit)].reverse();
+    return this.db.query<ChatTurnRecord>(`SELECT t.* FROM chat_turns t JOIN chats c USING(chat_id)
+      WHERE t.chat_id = ? AND t.rowid > c.cleared_after_turn_rowid ORDER BY t.rowid DESC LIMIT ?`).all(chatId, limit).reverse();
+  }
+
+  listHistoryTurns(chatId: string, excludeTurnId: string): readonly ChatTurnRecord[] {
+    return this.db.query<ChatTurnRecord>(`SELECT t.* FROM chat_turns t JOIN chats c USING(chat_id)
+      WHERE t.chat_id = ? AND t.rowid > c.cleared_after_turn_rowid AND t.turn_id <> ?
+        AND t.turn_kind IN ('user', 'run_summary') AND t.status = 'succeeded' AND t.reply_md IS NOT NULL
+      ORDER BY t.rowid DESC LIMIT ?`).all(chatId, excludeTurnId, CHAT_HISTORY_TURN_LIMIT).reverse();
   }
 
   latestEventSeq(chatId: string): number {

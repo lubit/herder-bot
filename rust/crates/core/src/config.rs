@@ -251,13 +251,121 @@ pub struct BotDescriptor {
     pub gateway: GatewayConfig,
 }
 
-pub fn read_bot_file(path: &Path) -> CoreResult<Option<String>> {
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
+    let mut has_root = false;
+    for comp in abs.components() {
+        match comp {
+            Component::RootDir => {
+                has_root = true;
+                stack.clear();
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                stack.pop();
+            }
+            Component::Normal(p) => stack.push(p.to_os_string()),
+            Component::Prefix(p) => stack.push(p.as_os_str().to_os_string()),
+        }
+    }
+    let mut out = PathBuf::new();
+    if has_root {
+        out.push("/");
+    }
+    for part in stack {
+        out.push(part);
+    }
+    out
+}
+
+/// Verifies `path` is lexically and physically contained inside `root`, rejecting any
+/// symlink at `root`, any intermediate ancestor directory under `root`, or the leaf target.
+/// Mirrors TS `assertContainedPath()` in `src/core/config.ts`.
+pub fn assert_contained_path(root: &Path, path: &Path) -> CoreResult<()> {
+    let norm_root = normalize_lexical(root);
+    let norm_path = normalize_lexical(path);
+    let rel = norm_path.strip_prefix(&norm_root).map_err(|_| {
+        CoreError::InvalidInput(format!(
+            "Path escapes configuration root: {}",
+            path.display()
+        ))
+    })?;
+
+    let root_meta = match fs::symlink_metadata(&norm_root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(CoreError::Internal(format!(
+                "Stat {}: {e}",
+                norm_root.display()
+            )));
+        }
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(CoreError::InvalidInput(format!(
+            "Unsafe configuration root: {}",
+            norm_root.display()
+        )));
+    }
+    let canonical_root = fs::canonicalize(&norm_root).map_err(|e| {
+        CoreError::Internal(format!("Canonicalize {}: {e}", norm_root.display()))
+    })?;
+
+    let components: Vec<std::ffi::OsString> = rel
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let mut current = norm_root.clone();
+    for (idx, part) in components.iter().enumerate() {
+        current.push(part);
+        let is_last = idx + 1 == components.len();
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(CoreError::Internal(format!(
+                    "Stat {}: {e}",
+                    current.display()
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() || (!is_last && !meta.file_type().is_dir()) {
+            return Err(CoreError::InvalidInput(format!(
+                "Unsafe path under configuration root: {}",
+                current.display()
+            )));
+        }
+        let canonical_curr = fs::canonicalize(&current).map_err(|e| {
+            CoreError::Internal(format!("Canonicalize {}: {e}", current.display()))
+        })?;
+        if !canonical_curr.starts_with(&canonical_root) {
+            return Err(CoreError::InvalidInput(format!(
+                "Path escapes configuration root: {}",
+                current.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Safely reads raw bytes of a regular file strictly contained within `root`, rejecting any
+/// ancestor directory symlink or root escape both before and after opening with `O_NOFOLLOW`.
+pub fn read_bot_file_bytes_under(root: &Path, path: &Path) -> CoreResult<Option<Vec<u8>>> {
+    assert_contained_path(root, path)?;
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(CoreError::Internal(format!("Read {}: {e}", path.display()))),
     };
-    if !meta.is_file() {
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(CoreError::InvalidInput(format!(
             "Expected a regular Bot file: {}",
             path.display()
@@ -277,10 +385,27 @@ pub fn read_bot_file(path: &Path) -> CoreResult<Option<String>> {
             path.display()
         )));
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text)
+    assert_contained_path(root, path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
         .map_err(|e| CoreError::Internal(format!("Read {}: {e}", path.display())))?;
+    Ok(Some(bytes))
+}
+
+/// Safely reads a UTF-8 regular file strictly contained within `root`, rejecting any ancestor
+/// directory symlink or root escape both before and after opening with `O_NOFOLLOW`.
+pub fn read_bot_file_under(root: &Path, path: &Path) -> CoreResult<Option<String>> {
+    let Some(bytes) = read_bot_file_bytes_under(root, path)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|e| CoreError::Internal(format!("Read {}: invalid UTF-8: {e}", path.display())))?;
     Ok(Some(text))
+}
+
+pub fn read_bot_file(path: &Path) -> CoreResult<Option<String>> {
+    let root = path.parent().unwrap_or_else(|| Path::new("/"));
+    read_bot_file_under(root, path)
 }
 
 pub fn read_bot_settings(bot_dir: &Path) -> CoreResult<BotSettings> {
@@ -411,6 +536,8 @@ pub fn load_bot_config(
 
     let bot_dir = find_bot_directory(config_dir, bot_id)
         .ok_or_else(|| CoreError::NotFound("bot_not_found".to_string()))?;
+    assert_contained_path(config_dir, &bot_dir)?;
+    assert_contained_path(config_dir, &memory_dir)?;
 
     if bot_id == "main" {
         seed_file(
@@ -1014,5 +1141,43 @@ secrets = [\"top-secret\"]
         rb.unwrap().rollback().unwrap();
         assert_eq!(fs::read_to_string(dir.join("bot.toml")).unwrap(), initial);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_bot_file_under_rejects_ancestor_dir_symlink_and_traversal() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("herdr-symlink-test-{}", Uuid::new_v4()));
+        let mem_dir = root.join("memory");
+        let outside = root.join("outside");
+        fs::create_dir_all(mem_dir.join("knowledge")).unwrap();
+        fs::create_dir_all(outside.join("review")).unwrap();
+        fs::write(outside.join("review/MEMORY.md"), "SECRET_OUTSIDE").unwrap();
+        fs::write(mem_dir.join("knowledge/safe.md"), "SAFE_CONTENT").unwrap();
+
+        // Legitimate regular file inside root succeeds.
+        assert_eq!(
+            read_bot_file_under(&mem_dir, &mem_dir.join("knowledge/safe.md"))
+                .unwrap()
+                .as_deref(),
+            Some("SAFE_CONTENT")
+        );
+
+        // Ancestor directory symlink (`memory/bots -> outside`) is rejected even though
+        // the leaf `MEMORY.md` itself is a regular file!
+        symlink(&outside, mem_dir.join("bots")).unwrap();
+        let err = read_bot_file_under(&mem_dir, &mem_dir.join("bots/review/MEMORY.md"))
+            .expect_err("ancestor symlink must be rejected");
+        assert!(
+            matches!(err, CoreError::InvalidInput(_)),
+            "expected InvalidInput, got {err:?}"
+        );
+
+        // Lexical `..` traversal escaping root is rejected.
+        let esc = read_bot_file_under(&mem_dir, &mem_dir.join("../outside/review/MEMORY.md"))
+            .expect_err("path traversal must be rejected");
+        assert!(matches!(esc, CoreError::InvalidInput(_)));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

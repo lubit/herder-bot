@@ -271,13 +271,13 @@ function toolsFor(context: GatewayToolContext): GatewayTool[] {
   const { memoryService, controlPlane } = context;
   if (memoryService) {
     add("memory_search", "Search remembered engineering lessons and user preferences.",
-      { query: string, repo_slug: string, limit: integer(10, 50) }, ["query"], (args) => memoryService.memorySearch(args));
+      { query: string, repo_slug: string, canonical_repo_id: string, limit: integer(10, 50) }, ["query"], (args, ctx) => memoryService.memorySearch(args, ctx));
     add("repo_pitfalls", "Read known pitfalls and corrections for a repository.",
-      { repo_slug: string, cwd: string, limit: integer(20, 50) }, [], (args) => memoryService.repoPitfalls(args));
+      { repo_slug: string, canonical_repo_id: string, cwd: string, limit: integer(20, 50) }, [], (args, ctx) => memoryService.repoPitfalls(args, ctx));
     add("record_lesson", "Record an engineering lesson or pitfall.", {
-      episode_id: string, title: string, goal: string, summary_md: string, pitfalls_md: string, repo_slug: string,
+      episode_id: string, title: string, goal: string, summary_md: string, pitfalls_md: string, repo_slug: string, canonical_repo_id: string,
       verified_level: { type: "string", enum: ["verified", "pitfall", "unverified"] }, user_corrections: strings,
-    }, ["title", "goal", "summary_md"], (args) => memoryService.recordLesson(args));
+    }, ["title", "goal", "summary_md"], (args, ctx) => memoryService.recordLesson(args, ctx));
   }
   if (controlPlane) {
     add("board_upsert_item", "Create or update an item on the Herdr Board.", {

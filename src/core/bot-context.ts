@@ -100,8 +100,8 @@ function permitsTarget(scope: ToolScope, tool: string, args: ToolArgs): boolean 
 
 function ownsToolResource(db: Database, chatId: string, tool: string, args: ToolArgs): boolean {
   if (tool === "board_upsert_item" && typeof args.item_id === "string") {
-    const item = db.query<{ chat_id: string | null }>("SELECT chat_id FROM bot_items WHERE item_id = ?").get(args.item_id);
-    return !item || item.chat_id === chatId;
+    const item = db.query<{ chat_id: string | null; kind: string }>("SELECT chat_id, kind FROM bot_items WHERE item_id = ?").get(args.item_id);
+    return !item || (item.chat_id === chatId && item.kind !== "skill_proposal");
   }
   if (tool === "worker_stop" && typeof args.work_id === "string") {
     return Boolean(db.query(
@@ -116,6 +116,7 @@ export function createToolAuthorizer(db: Database | undefined, scope: ToolScope)
   return Object.freeze({
     authorize(context: BotContext, tool: string, args: ToolArgs): boolean {
       if (context.botId !== scope.botId) return false;
+      if (tool === "board_upsert_item" && args.kind === "skill_proposal") return false;
       if (scope.allowedTools ? !scope.allowedTools.includes(tool) : scope.botId !== "main") return false;
       try {
         const persisted = db ? readBotContext(db, context.botId, context.chatId, context.turnId) : context;

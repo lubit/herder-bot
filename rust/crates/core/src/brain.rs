@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use herdr_bot_protocol::{
-    CancelChatResponse, ContextRef, ContextRefKind, ModelCatalog, ModelCatalogProvider,
-    ModelSelection, ModelSelectionPatch, SelectModelRequest, SelectModelResponse, SendChatInput,
-    SendChatResponse,
+    CancelChatResponse, ChatClearResponse, ContextRef, ContextRefKind, ModelCatalog,
+    ModelCatalogProvider, ModelSelection, ModelSelectionPatch, SelectModelRequest,
+    SelectModelResponse, SendChatInput, SendChatResponse,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, broadcast, mpsc};
@@ -20,21 +20,24 @@ use crate::agents::{
 };
 use crate::config::{
     BotAgentLaunchConfig, BotConfig, BotDescriptor, ModelConfig, bot_cli_environment,
-    collect_runtime_secrets, describe_bot, find_bot_directory, is_valid_bot_id, load_bot_config,
-    merge_model_selection_patch, read_bot_file, resolve_gateway_config, resolve_model_config,
-    write_model_selection,
+    collect_runtime_secrets, describe_bot, is_valid_bot_id, load_bot_config,
+    merge_model_selection_patch, read_bot_file_bytes_under, read_bot_file_under,
+    resolve_gateway_config, resolve_model_config, write_model_selection,
 };
-use crate::db::{ChatRow, DbHandle, EnsureChatParams, now_ms};
+use crate::db::{
+    ChatRow, DbHandle, EnsureChatParams, FrozenPrefixDbSnapshot, PublishedMemoryRev, now_ms,
+};
 use crate::effort::{
     is_valid_provider, normalize_effort_input, normalize_provider_id, resolve_effective_effort,
     supported_efforts_for_provider,
 };
-use crate::memory::{MemorySearchHit, search_memory_in};
+use crate::memory::{MemoryAccess, MemorySearchHit, MemorySearchOptions, search_memory_in};
 use crate::pool::{
     CancelToken, DEFAULT_INTERRUPT_GRACE_MS, DEFAULT_MAX_SESSIONS, PersistentCliPool,
     PersistentSessionSpec, PersistentSpecKind, StreamError, run_gemini_oneshot,
 };
 use crate::redact::{redact_text, sha256_hex};
+use crate::repo_id::{RepositoryScope, scope_label};
 use crate::{CoreConfig, CoreError, CoreResult};
 
 const THINKING_BATCH_MS: u64 = 90;
@@ -42,6 +45,11 @@ const THINKING_BATCH_MS: u64 = 90;
 #[derive(Debug, Clone)]
 pub struct FrozenPrefixSnapshot {
     pub epoch: i64,
+    pub context_epoch: i64,
+    pub scope_repo: Option<String>,
+    pub published_rev: Option<String>,
+    pub compiled_hash: String,
+    pub user_hash: String,
     pub content: String,
     pub hash: String,
 }
@@ -152,8 +160,12 @@ impl ProviderRegistry {
             DEFAULT_MAX_SESSIONS,
             Duration::from_millis(DEFAULT_INTERRUPT_GRACE_MS),
         );
-        let mcp_candidate = bot_cfg.bot_dir.join("mcp.json");
-        let mcp_config_path = mcp_candidate.exists().then_some(mcp_candidate);
+        let mcp_config_path = [
+            bot_cfg.bot_dir.join(".mcp.json"),
+            bot_cfg.bot_dir.join("mcp.json"),
+        ]
+        .into_iter()
+        .find(|p| p.exists());
         let resolved_gateway =
             resolve_gateway_config(&bot_cfg.bot.gateway, &core.env, &bot_cfg.bot_id);
         let gateway_configured = resolved_gateway.is_some();
@@ -386,11 +398,13 @@ impl ProviderRegistry {
         Ok((provider, model, effort, self.timeout_ms))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_persistent_spec(
         &self,
         provider: &str,
         model: &str,
         effort: &str,
+        context_epoch: i64,
         frozen_prefix: &str,
         prefix_hash: &str,
     ) -> CoreResult<Option<PersistentSessionSpec>> {
@@ -445,6 +459,7 @@ impl ProviderRegistry {
             secrets: self.secrets.clone(),
             model: model.to_string(),
             effort: effort.to_string(),
+            context_epoch,
             prefix_hash: prefix_hash.to_string(),
             mcp_config_hash: mcp_hash,
             permission_scope_hash: self.permission_scope_hash.clone(),
@@ -452,17 +467,36 @@ impl ProviderRegistry {
         }))
     }
 
-    pub async fn warm_chat(&self, chat_id: &str, frozen_prefix: &str, prefix_hash: &str) {
+    pub async fn warm_chat_checked<F>(
+        &self,
+        chat_id: &str,
+        context_epoch: i64,
+        frozen_prefix: &str,
+        prefix_hash: &str,
+        is_still_current: F,
+    ) -> bool
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
         let Ok((provider, model, effort, _)) =
             self.resolve_turn_selection(&ModelSelectionPatch::default())
         else {
-            return;
+            return false;
         };
-        if let Ok(Some(spec)) =
-            self.build_persistent_spec(&provider, &model, &effort, frozen_prefix, prefix_hash)
-        {
-            self.pool.warm(chat_id, spec, true).await;
+        if let Ok(Some(spec)) = self.build_persistent_spec(
+            &provider,
+            &model,
+            &effort,
+            context_epoch,
+            frozen_prefix,
+            prefix_hash,
+        ) {
+            return self
+                .pool
+                .warm_checked(chat_id, spec, true, is_still_current)
+                .await;
         }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -471,6 +505,7 @@ impl ProviderRegistry {
         provider: &str,
         model: &str,
         effort: &str,
+        context_epoch: i64,
         request: &ModelStreamRequest,
         context_refs: &[ContextRef],
         cancel: &CancelToken,
@@ -545,6 +580,7 @@ impl ProviderRegistry {
                         provider,
                         model,
                         effort,
+                        context_epoch,
                         &request.frozen_prefix,
                         &request.frozen_prefix_hash,
                     )
@@ -623,6 +659,204 @@ pub fn merge_context_refs(explicit: &[ContextRef], parsed: &[ContextRef]) -> Vec
     out
 }
 
+const COMPILED_BEGIN: &str = "<!-- herdr-bot-compiled -->";
+const COMPILED_END: &str = "<!-- /herdr-bot-compiled -->";
+const CONTENT_HASH_PREFIX: &str = "<!-- content_hash: ";
+const MAX_SCOPED_MEMORY_FILE_CHARS: usize = 96_000;
+const MAX_USER_PROFILE_CHARS: usize = 6_000;
+
+fn compiled_memory_index_path(memory_dir: &Path, bot_id: &str) -> PathBuf {
+    if bot_id == "main" {
+        memory_dir.join("MEMORY.md")
+    } else {
+        memory_dir.join("bots").join(bot_id).join("MEMORY.md")
+    }
+}
+
+fn compiled_repo_knowledge_path(memory_dir: &Path, canonical_repo_id: &str) -> PathBuf {
+    memory_dir
+        .join("knowledge")
+        .join(format!("{canonical_repo_id}.md"))
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Reads a compiled Markdown file strictly contained under `root` and verifies its
+/// `<!-- content_hash: <sha256> -->` header on raw UTF-8 body bytes when present (aligned
+/// with TS `verifiedMemoryMarkdown()` in `src/memory/compiler.ts`).
+/// Returns `None` if missing, empty, invalid UTF-8, escaping `root` (including ancestor
+/// symlinks), or failing hash verification.
+fn read_verified_compiled_file(
+    root: &Path,
+    path: &Path,
+    max_chars: usize,
+) -> Option<(String, Option<String>)> {
+    let bytes = match read_bot_file_bytes_under(root, path) {
+        Ok(Some(b)) => b,
+        Ok(None) => return None,
+        Err(err) => {
+            eprintln!(
+                "[herdr-bot] blocked unsafe memory file read {}: {err}",
+                path.display()
+            );
+            return None;
+        }
+    };
+
+    let mut verified_hash: Option<String> = None;
+    if bytes.starts_with(CONTENT_HASH_PREFIX.as_bytes()) {
+        let Some(nl) = bytes.iter().position(|&b| b == b'\n') else {
+            eprintln!(
+                "[herdr-bot] rejecting malformed content_hash header in {}",
+                path.display()
+            );
+            return None;
+        };
+        let header_bytes = bytes[..nl].strip_suffix(b"\r").unwrap_or(&bytes[..nl]);
+        let Ok(header_str) = std::str::from_utf8(header_bytes) else {
+            return None;
+        };
+        let after_prefix = header_str.strip_prefix(CONTENT_HASH_PREFIX)?;
+        let hash_part = after_prefix.strip_suffix(" -->")?;
+        if !is_sha256_hex(hash_part) {
+            return None;
+        }
+        let actual = sha256_hex(&bytes[nl + 1..]);
+        if actual != hash_part {
+            eprintln!(
+                "[herdr-bot] content_hash mismatch in {} (expected {hash_part}, got {actual})",
+                path.display()
+            );
+            return None;
+        }
+        verified_hash = Some(hash_part.to_string());
+    }
+
+    let Ok(raw) = String::from_utf8(bytes) else {
+        eprintln!(
+            "[herdr-bot] rejecting non-UTF-8 memory file {}",
+            path.display()
+        );
+        return None;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded: String = trimmed.chars().take(max_chars).collect();
+    Some((bounded, verified_hash))
+}
+
+fn strip_compiled_and_hash_sections(markdown: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_compiled = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with(CONTENT_HASH_PREFIX) && trimmed.ends_with(" -->") {
+            continue;
+        }
+        if trimmed == COMPILED_BEGIN {
+            in_compiled = true;
+            continue;
+        }
+        if trimmed == COMPILED_END {
+            in_compiled = false;
+            continue;
+        }
+        if !in_compiled {
+            out.push(line.to_string());
+        }
+    }
+    while out.first().is_some_and(|l| l.trim().is_empty()) {
+        out.remove(0);
+    }
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    out
+}
+
+fn strip_legacy_user_sections(markdown: &str) -> String {
+    let mut out = Vec::new();
+    let mut legacy_tag: Option<String> = None;
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if legacy_tag.is_none()
+            && let Some(rest) = trimmed.strip_prefix("<!-- herdr-bot-start ")
+            && let Some(tag) = rest.strip_suffix(" -->")
+            && !tag.is_empty()
+            && tag
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        {
+            legacy_tag = Some(format!("<!-- herdr-bot-end {tag} -->"));
+            continue;
+        }
+        if let Some(ref end_marker) = legacy_tag {
+            if trimmed == end_marker {
+                legacy_tag = None;
+            }
+            continue;
+        }
+        out.push(line);
+    }
+    out.join("\n").trim().to_string()
+}
+
+/// Mirrors TS `composeMemorySnapshot()` in `src/memory/compiler.ts`.
+fn compose_memory_snapshot(bot_index: &str, repo_index: &str) -> String {
+    if repo_index.trim().is_empty() {
+        return bot_index.trim().to_string();
+    }
+    let repo_entries: Vec<String> = repo_index
+        .lines()
+        .filter(|l| l.starts_with("- "))
+        .take(60)
+        .map(ToOwned::to_owned)
+        .collect();
+    let local = strip_compiled_and_hash_sections(bot_index);
+    let local_set: HashSet<&str> = local.iter().map(String::as_str).collect();
+    let bot_entries: Vec<String> = bot_index
+        .lines()
+        .filter(|l| l.starts_with("- ") && !local_set.contains(*l))
+        .map(ToOwned::to_owned)
+        .collect();
+
+    let mut seen = HashSet::new();
+    let mut generated = Vec::new();
+    for line in repo_entries.into_iter().chain(bot_entries.into_iter()) {
+        if seen.insert(line.clone()) {
+            generated.push(line);
+        }
+    }
+
+    let budget = 120usize;
+    let first: Vec<String> = if local.is_empty() {
+        vec!["# MEMORY".to_string()]
+    } else {
+        local.into_iter().take(budget.saturating_sub(5)).collect()
+    };
+    let max_gen = budget.saturating_sub(first.len() + 4);
+    let mut body_lines = first;
+    body_lines.push(String::new());
+    body_lines.push(COMPILED_BEGIN.to_string());
+    body_lines.extend(generated.into_iter().take(max_gen));
+    body_lines.push(COMPILED_END.to_string());
+    let body = format!("{}\n", body_lines.join("\n"));
+    let hash = sha256_hex(body.as_bytes());
+    format!("{CONTENT_HASH_PREFIX}{hash} -->\n{body}")
+}
+
+fn compact_compiled_item_text(text: &str) -> String {
+    collapse_whitespace(text)
+        .replace('<', "&lt;")
+        .chars()
+        .take(230)
+        .collect()
+}
+
 fn build_frozen_prefix_text(soul: &str, memory: &str, user: &str, epoch: i64) -> String {
     format!(
         "=== SOUL (FIXED) ===\n{}\n\n=== MEMORY SNAPSHOT (EPOCH {}, FROZEN) ===\n{}\n\n=== USER PROFILE (FIXED) ===\n{}",
@@ -631,6 +865,31 @@ fn build_frozen_prefix_text(soul: &str, memory: &str, user: &str, epoch: i64) ->
         memory.trim(),
         user.trim()
     )
+}
+
+const MAX_RECALLED_MEMORY_CHARS: usize = 6000;
+const MAX_RECALLED_ITEM_SUMMARY_CHARS: usize = 1000;
+
+fn collapse_whitespace(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars_safe(input: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut iter = input.chars();
+    let taken: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        if max_chars <= 1 {
+            return "…".to_string();
+        }
+        let mut prefix: String = taken.chars().take(max_chars - 1).collect();
+        prefix.push('…');
+        prefix
+    } else {
+        taken
+    }
 }
 
 fn build_dynamic_context_text(context_refs: &[ContextRef], memories: &[MemorySearchHit]) -> String {
@@ -660,14 +919,45 @@ fn build_dynamic_context_text(context_refs: &[ContextRef], memories: &[MemorySea
         sections.push(lines.join("\n"));
     }
     if !memories.is_empty() {
-        let mut lines = vec!["### Recalled Memory".to_string()];
+        let header = "### Recalled Memory";
+        let mut lines = vec![header.to_string()];
+        let mut used_chars = header.chars().count();
         for m in memories {
-            lines.push(format!(
-                "- [{}] {} ({}): {}",
-                m.verified_level, m.title, m.episode_id, m.summary_md
-            ));
+            let remaining = MAX_RECALLED_MEMORY_CHARS.saturating_sub(used_chars + 1);
+            if remaining < 24 {
+                break;
+            }
+            let clean_title = truncate_chars_safe(&collapse_whitespace(&m.title), 140);
+            let prefix = format!("- [{}] {} ({}): ", m.verified_level, clean_title, m.episode_id);
+            let prefix_chars = prefix.chars().count();
+            let line = if prefix_chars >= remaining {
+                if lines.len() > 1 {
+                    break;
+                }
+                truncate_chars_safe(
+                    &format!("- [{}] ({}) {}", m.verified_level, m.episode_id, clean_title),
+                    remaining,
+                )
+            } else {
+                let summary_budget = (remaining - prefix_chars).min(MAX_RECALLED_ITEM_SUMMARY_CHARS);
+                let clean_summary =
+                    truncate_chars_safe(&collapse_whitespace(&m.summary_md), summary_budget);
+                if clean_summary.is_empty() {
+                    format!("- [{}] {} ({})", m.verified_level, clean_title, m.episode_id)
+                } else {
+                    format!("{prefix}{clean_summary}")
+                }
+            };
+            let line_chars = line.chars().count();
+            if used_chars + 1 + line_chars > MAX_RECALLED_MEMORY_CHARS {
+                break;
+            }
+            used_chars += 1 + line_chars;
+            lines.push(line);
         }
-        sections.push(lines.join("\n"));
+        if lines.len() > 1 {
+            sections.push(lines.join("\n"));
+        }
     }
     sections.join("\n\n")
 }
@@ -689,7 +979,7 @@ pub struct BrainEngine {
     pub providers: Arc<ProviderRegistry>,
     wakeups: broadcast::Sender<()>,
     pub secrets: Vec<String>,
-    pub allowed_repo_slugs: Option<Vec<String>>,
+    pub repositories: RepositoryScope,
     frozen_prefix_cache: StdMutex<HashMap<String, FrozenPrefixSnapshot>>,
     chat_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     active_turns: Mutex<HashMap<String, Arc<ActiveTurnHandle>>>,
@@ -706,16 +996,7 @@ impl BrainEngine {
     ) -> CoreResult<Arc<Self>> {
         let providers = Arc::new(ProviderRegistry::from_bot_config(core, bot_cfg, desc)?);
         let secrets = providers.secrets.clone();
-        let allowed_repo_slugs = desc.allowed_repos.as_ref().map(|paths| {
-            paths
-                .iter()
-                .filter_map(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .map(ToString::to_string)
-                })
-                .collect()
-        });
+        let repositories = RepositoryScope::for_bot(bot_cfg, desc, &core.cwd);
 
         Ok(Arc::new(Self {
             bot_id: bot_cfg.bot_id.clone(),
@@ -725,7 +1006,7 @@ impl BrainEngine {
             providers,
             wakeups,
             secrets,
-            allowed_repo_slugs,
+            repositories,
             frozen_prefix_cache: StdMutex::new(HashMap::new()),
             chat_locks: Mutex::new(HashMap::new()),
             active_turns: Mutex::new(HashMap::new()),
@@ -737,30 +1018,253 @@ impl BrainEngine {
         let _ = self.wakeups.send(());
     }
 
+    fn load_compiled_memory_snapshot_with_hook<F>(
+        &self,
+        chat: &ChatRow,
+        mut after_file_read: F,
+    ) -> (FrozenPrefixDbSnapshot, Option<String>, String, String, String)
+    where
+        F: FnMut(usize),
+    {
+        const MAX_DRIFT_RETRIES: usize = 3;
+        let fallback_db_snap = FrozenPrefixDbSnapshot {
+            frozen_memory_epoch: chat.frozen_memory_epoch,
+            context_epoch: chat.context_epoch,
+            scope_repo: chat.scope_repo.clone(),
+            published_rev: PublishedMemoryRev::Unset,
+            scoped_private_items: Vec::new(),
+        };
+
+        for attempt in 0..MAX_DRIFT_RETRIES {
+            let (db_snap, canonical_repo) = match self.db.read_frozen_prefix_snapshot(
+                chat,
+                |repo, space| self.repositories.resolve(repo.or(space)),
+                30,
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!(
+                        "[herdr-bot] failed to read frozen prefix DB snapshot for bot={} chat={}: {err}",
+                        self.bot_id, chat.chat_id
+                    );
+                    return (
+                        fallback_db_snap,
+                        None,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                    );
+                }
+            };
+
+            let (published_rev, view_root) = match &db_snap.published_rev {
+                PublishedMemoryRev::Active(rev) => {
+                    let dir = self.memory_dir.join(".published").join(rev);
+                    let dir_ok = fs::symlink_metadata(&dir)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+                    if !dir_ok {
+                        if attempt + 1 < MAX_DRIFT_RETRIES {
+                            continue;
+                        }
+                        eprintln!(
+                            "[herdr-bot] published memory revision directory missing after retries for bot={}: {rev}",
+                            self.bot_id
+                        );
+                        return (db_snap, None, String::new(), String::new(), String::new());
+                    }
+                    (Some(rev.clone()), dir)
+                }
+                PublishedMemoryRev::Unset => (None, self.memory_dir.clone()),
+                PublishedMemoryRev::Invalid(raw) => {
+                    eprintln!(
+                        "[herdr-bot] ignoring invalid memory_published_rev cursor for bot={}: {raw}",
+                        self.bot_id
+                    );
+                    return (db_snap, None, String::new(), String::new(), String::new());
+                }
+            };
+
+            let index_path = compiled_memory_index_path(&view_root, &self.bot_id);
+            let (global_md, global_hash) = read_verified_compiled_file(
+                &self.memory_dir,
+                &index_path,
+                MAX_SCOPED_MEMORY_FILE_CHARS,
+            )
+            .unwrap_or_else(|| (String::new(), None));
+            let knowledge_md = canonical_repo
+                .as_deref()
+                .and_then(|repo| {
+                    read_verified_compiled_file(
+                        &self.memory_dir,
+                        &compiled_repo_knowledge_path(&view_root, repo),
+                        MAX_SCOPED_MEMORY_FILE_CHARS,
+                    )
+                    .map(|(text, _)| text)
+                })
+                .unwrap_or_default();
+            let user_path = view_root.join("USER.md");
+            let raw_user = read_verified_compiled_file(
+                &self.memory_dir,
+                &user_path,
+                MAX_SCOPED_MEMORY_FILE_CHARS,
+            )
+            .map(|(text, _)| text)
+            .unwrap_or_default();
+
+            after_file_read(attempt);
+
+            // Post-read consistency check: verify `memory_published_rev` did not drift
+            // and the `.published/<rev>` directory was not concurrently pruned while reading.
+            let after_rev = self.db.read_published_memory_rev();
+            let rev_drifted = match after_rev {
+                Ok(ref current) => current != &db_snap.published_rev,
+                Err(err) => {
+                    eprintln!(
+                        "[herdr-bot] post-read memory_published_rev check failed for bot={}: {err}",
+                        self.bot_id
+                    );
+                    true
+                }
+            };
+            let dir_vanished = matches!(db_snap.published_rev, PublishedMemoryRev::Active(_))
+                && !fs::symlink_metadata(&view_root)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+            if rev_drifted || dir_vanished {
+                if attempt + 1 < MAX_DRIFT_RETRIES {
+                    continue;
+                }
+                eprintln!(
+                    "[herdr-bot] memory_published_rev drifted across {MAX_DRIFT_RETRIES} attempts for bot={}; failing closed",
+                    self.bot_id
+                );
+                return (db_snap, None, String::new(), String::new(), String::new());
+            }
+
+            let composed = if canonical_repo.is_some() {
+                let mut parts: Vec<String> = db_snap
+                    .scoped_private_items
+                    .iter()
+                    .map(|(item_id, title, content_md, verified_level)| {
+                        format!(
+                            "- [{verified_level}] {} — {} ({item_id})",
+                            compact_compiled_item_text(title),
+                            compact_compiled_item_text(content_md)
+                        )
+                    })
+                    .collect();
+                if !knowledge_md.is_empty() {
+                    parts.push(knowledge_md);
+                }
+                compose_memory_snapshot(&global_md, &parts.join("\n"))
+            } else {
+                compose_memory_snapshot(&global_md, "")
+            };
+
+            let compiled_hash = if composed.is_empty() {
+                String::new()
+            } else if let Some(after_prefix) = composed.strip_prefix(CONTENT_HASH_PREFIX)
+                && let Some((h, _)) = after_prefix.split_once(" -->")
+                && is_sha256_hex(h)
+            {
+                h.to_string()
+            } else {
+                global_hash.unwrap_or_else(|| sha256_hex(composed.as_bytes()))
+            };
+
+            let user: String = strip_legacy_user_sections(&raw_user)
+                .chars()
+                .take(MAX_USER_PROFILE_CHARS)
+                .collect();
+
+            return (db_snap, published_rev, composed, compiled_hash, user);
+        }
+
+        (
+            fallback_db_snap,
+            None,
+            String::new(),
+            String::new(),
+            String::new(),
+        )
+    }
+
     pub fn get_frozen_prefix(&self, chat: &ChatRow) -> FrozenPrefixSnapshot {
-        let cache_key = format!("{}:{}:{}", chat.bot_id, chat.chat_id, chat.frozen_memory_epoch);
+        self.get_frozen_prefix_with_hook(chat, |_| {})
+    }
+
+    fn get_frozen_prefix_with_hook<F>(
+        &self,
+        chat: &ChatRow,
+        after_file_read: F,
+    ) -> FrozenPrefixSnapshot
+    where
+        F: FnMut(usize),
+    {
+        let (db_snap, published_rev, compiled_md, compiled_hash, user) =
+            self.load_compiled_memory_snapshot_with_hook(chat, after_file_read);
+        let user_hash = if user.is_empty() {
+            String::new()
+        } else {
+            sha256_hex(user.as_bytes())
+        };
+
+        let cache_key = format!("{}:{}", chat.bot_id, chat.chat_id);
         if let Ok(cache) = self.frozen_prefix_cache.lock()
             && let Some(snap) = cache.get(&cache_key)
+            && snap.epoch == db_snap.frozen_memory_epoch
+            && snap.context_epoch == db_snap.context_epoch
+            && snap.scope_repo == db_snap.scope_repo
+            && snap.published_rev == published_rev
+            && snap.compiled_hash == compiled_hash
+            && snap.user_hash == user_hash
         {
             return snap.clone();
         }
 
-        let soul = read_bot_file(&self.bot_dir.join("SOUL.md"))
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let memory = read_bot_file(&self.bot_dir.join("MEMORY.md"))
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let user = read_bot_file(&self.memory_dir.join("USER.md"))
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let content = build_frozen_prefix_text(&soul, &memory, &user, chat.frozen_memory_epoch);
+        let soul = match read_bot_file_under(&self.bot_dir, &self.bot_dir.join("SOUL.md")) {
+            Ok(Some(text)) => text,
+            Ok(None) => String::new(),
+            Err(err) => {
+                eprintln!(
+                    "[herdr-bot] blocked unsafe SOUL.md read for bot={}: {err}",
+                    self.bot_id
+                );
+                String::new()
+            }
+        };
+        let local_memory = match read_bot_file_under(&self.bot_dir, &self.bot_dir.join("MEMORY.md"))
+        {
+            Ok(Some(text)) => text,
+            Ok(None) => String::new(),
+            Err(err) => {
+                eprintln!(
+                    "[herdr-bot] blocked unsafe bot MEMORY.md read for bot={}: {err}",
+                    self.bot_id
+                );
+                String::new()
+            }
+        };
+        let local_trimmed = local_memory.trim();
+        let memory = if !compiled_md.is_empty() {
+            if local_trimmed.is_empty() || local_trimmed == compiled_md.trim() {
+                compiled_md
+            } else {
+                format!("{local_trimmed}\n\n{compiled_md}")
+            }
+        } else {
+            local_memory
+        };
+
+        let content =
+            build_frozen_prefix_text(&soul, &memory, &user, db_snap.frozen_memory_epoch);
         let hash = sha256_hex(content.as_bytes());
         let snap = FrozenPrefixSnapshot {
-            epoch: chat.frozen_memory_epoch,
+            epoch: db_snap.frozen_memory_epoch,
+            context_epoch: db_snap.context_epoch,
+            scope_repo: db_snap.scope_repo,
+            published_rev,
+            compiled_hash,
+            user_hash,
             content,
             hash,
         };
@@ -779,6 +1283,38 @@ impl BrainEngine {
     }
 
     pub async fn warm_chat(&self, chat_id: &str) -> CoreResult<()> {
+        if self.closing.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Best-effort warmup: bail immediately if a turn is already active on this chat.
+        {
+            let active = self.active_turns.lock().await;
+            if active
+                .values()
+                .any(|h| h.chat_id == chat_id && !h.finished.load(Ordering::Acquire))
+            {
+                return Ok(());
+            }
+        }
+
+        // Serialize warmup under the same per-chat lock as `clear_chat_context` & `execute_turn`.
+        let chat_lock = self.chat_lock(chat_id).await;
+        let Ok(_serial_guard) = chat_lock.try_lock() else {
+            return Ok(());
+        };
+        if self.closing.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        {
+            let active = self.active_turns.lock().await;
+            if active
+                .values()
+                .any(|h| h.chat_id == chat_id && !h.finished.load(Ordering::Acquire))
+            {
+                return Ok(());
+            }
+        }
+
         let chat = self.db.ensure_chat(
             EnsureChatParams {
                 chat_id,
@@ -791,10 +1327,202 @@ impl BrainEngine {
             &self.secrets,
         )?;
         let prefix = self.get_frozen_prefix(&chat);
+        let expected_ctx_epoch = prefix.context_epoch;
+        let expected_mem_epoch = prefix.epoch;
+        let expected_rev = prefix.published_rev.clone();
+
+        let db_check = self.db.clone();
+        let chat_id_owned = chat.chat_id.clone();
         self.providers
-            .warm_chat(chat_id, &prefix.content, &prefix.hash)
+            .warm_chat_checked(
+                chat_id,
+                expected_ctx_epoch,
+                &prefix.content,
+                &prefix.hash,
+                move || {
+                    db_check
+                        .read_chat_memory_state(&chat_id_owned)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|cur| {
+                            let rev_ok = match cur.published_rev {
+                                PublishedMemoryRev::Active(ref r) => {
+                                    expected_rev.as_deref() == Some(r.as_str())
+                                }
+                                PublishedMemoryRev::Unset => expected_rev.is_none(),
+                                PublishedMemoryRev::Invalid(_) => false,
+                            };
+                            cur.context_epoch == expected_ctx_epoch
+                                && cur.frozen_memory_epoch == expected_mem_epoch
+                                && rev_ok
+                        })
+                },
+            )
             .await;
         Ok(())
+    }
+
+    fn is_current_prefix(&self, chat_id: &str, prefix: &FrozenPrefixSnapshot) -> bool {
+        let Ok(Some(cur)) = self.db.read_chat_memory_state(chat_id) else {
+            return false;
+        };
+        let rev_ok = match cur.published_rev {
+            PublishedMemoryRev::Active(ref r) => {
+                prefix.published_rev.as_deref() == Some(r.as_str())
+            }
+            PublishedMemoryRev::Unset => prefix.published_rev.is_none(),
+            PublishedMemoryRev::Invalid(_) => false,
+        };
+        cur.frozen_memory_epoch == prefix.epoch
+            && cur.context_epoch == prefix.context_epoch
+            && cur.scope_repo == prefix.scope_repo
+            && rev_ok
+    }
+
+    fn load_consistent_prefix_and_recall(
+        &self,
+        chat: &ChatRow,
+        turn_kind: &str,
+        user_text: &str,
+        context_refs: &[ContextRef],
+    ) -> CoreResult<(FrozenPrefixSnapshot, Vec<MemorySearchHit>)> {
+        self.load_consistent_prefix_and_recall_with_hook(
+            chat,
+            turn_kind,
+            user_text,
+            context_refs,
+            |_| {},
+        )
+    }
+
+    /// Loads the frozen memory prefix and dynamic recalled memories consistently, re-checking
+    /// `(frozen_memory_epoch, context_epoch, scope_repo, memory_published_rev)` after recall and
+    /// retrying both reads up to 3 times if a memory publication landed in between
+    /// (100% aligned with TS `src/chat/brain.ts:665-672`).
+    fn load_consistent_prefix_and_recall_with_hook<F>(
+        &self,
+        chat: &ChatRow,
+        turn_kind: &str,
+        user_text: &str,
+        context_refs: &[ContextRef],
+        mut between_prefix_and_recall: F,
+    ) -> CoreResult<(FrozenPrefixSnapshot, Vec<MemorySearchHit>)>
+    where
+        F: FnMut(usize),
+    {
+        const MAX_MEMORY_READ_ATTEMPTS: usize = 3;
+        for attempt in 0..MAX_MEMORY_READ_ATTEMPTS {
+            let prefix = self.get_frozen_prefix(chat);
+            between_prefix_and_recall(attempt);
+            let recalled_memories = if turn_kind == "run_summary" {
+                Vec::new()
+            } else {
+                let repo_from_ref = context_refs
+                    .iter()
+                    .find(|r| matches!(r.kind, ContextRefKind::Repo | ContextRefKind::Space))
+                    .map(|r| r.id.as_str());
+                let repo_hint = repo_from_ref
+                    .or(prefix.scope_repo.as_deref())
+                    .or(chat.scope_space_id.as_deref());
+                let canonical_repo = self.repositories.resolve(repo_hint);
+                let repo_slug = scope_label(repo_hint);
+                let access = MemoryAccess {
+                    bot_id: &self.bot_id,
+                    allowed_repo_ids: self.repositories.ids.as_deref(),
+                };
+                self.db
+                    .with_conn(|conn| {
+                        search_memory_in(
+                            conn,
+                            &MemorySearchOptions {
+                                query: user_text,
+                                repo_slug,
+                                canonical_repo_id: canonical_repo.as_deref(),
+                                limit: 5,
+                                only_repo: false,
+                                pitfalls_only: false,
+                            },
+                            &access,
+                            &self.secrets,
+                        )
+                    })
+                    .unwrap_or_else(|err| {
+                        eprintln!(
+                            "[herdr-bot] memory recall failed for bot={} chat={}: {err}",
+                            self.bot_id, chat.chat_id
+                        );
+                        Vec::new()
+                    })
+            };
+
+            if self.is_current_prefix(&chat.chat_id, &prefix) {
+                return Ok((prefix, recalled_memories));
+            }
+        }
+        Err(CoreError::Conflict {
+            code: "memory_publication_drifted",
+            message: "Memory publication changed during recall".to_string(),
+        })
+    }
+
+    pub async fn clear_chat_context(&self, chat_id: &str) -> CoreResult<ChatClearResponse> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(CoreError::Unavailable {
+                code: "brain_stopping",
+                message: "Daemon is shutting down".to_string(),
+            });
+        }
+
+        let has_in_memory_turn = {
+            let active = self.active_turns.lock().await;
+            active
+                .values()
+                .any(|h| h.chat_id == chat_id && !h.finished.load(Ordering::Acquire))
+        };
+        if has_in_memory_turn && self.db.has_running_or_queued_user_turn(chat_id)? {
+            return Err(CoreError::Conflict {
+                code: "turn_in_progress",
+                message: format!(
+                    "Turn in progress for chat {chat_id}. Stop it before clearing context."
+                ),
+            });
+        }
+
+        // Wait cleanly for any concurrent `warm_chat` (or finishing turn teardown) holding
+        // `chat_lock`, then re-check active/running turns inside the serialized boundary.
+        let chat_lock = self.chat_lock(chat_id).await;
+        let _serial_guard = chat_lock.lock().await;
+
+        {
+            let active = self.active_turns.lock().await;
+            if active
+                .values()
+                .any(|h| h.chat_id == chat_id && !h.finished.load(Ordering::Acquire))
+            {
+                return Err(CoreError::Conflict {
+                    code: "turn_in_progress",
+                    message: format!(
+                        "Turn in progress for chat {chat_id}. Stop it before clearing context."
+                    ),
+                });
+            }
+        }
+
+        let response = self
+            .db
+            .clear_chat_context(chat_id, Some(&self.bot_id), &self.secrets)?;
+
+        let cache_key = format!("{}:{}", self.bot_id, response.chat_id);
+        if let Ok(mut cache) = self.frozen_prefix_cache.lock() {
+            cache.remove(&cache_key);
+        }
+
+        self.providers
+            .pool
+            .invalidate(&response.chat_id, &self.bot_id)
+            .await;
+
+        Ok(response)
     }
 
     pub async fn enqueue_turn(
@@ -1016,6 +1744,7 @@ impl BrainEngine {
         if latest.status != "queued" {
             return;
         }
+        let chat = self.db.get_chat(&chat.chat_id).ok().flatten().unwrap_or(chat);
 
         let started_at = now_ms();
         let (mut active_provider, mut active_model, requested_effort, timeout_ms) = selection;
@@ -1104,31 +1833,50 @@ impl BrainEngine {
             return;
         }
 
-        let prefix = self.get_frozen_prefix(&chat);
-        let recalled_memories = if turn_kind == "run_summary" {
-            Vec::new()
-        } else {
-            self.db
-                .with_conn(|conn| {
-                    search_memory_in(
-                        conn,
-                        &user_text,
-                        chat.scope_repo.as_deref(),
-                        5,
-                        self.allowed_repo_slugs.as_deref(),
-                        &self.secrets,
-                    )
-                })
-                .unwrap_or_default()
+        let (prefix, recalled_memories) = match self.load_consistent_prefix_and_recall(
+            &chat,
+            &turn_kind,
+            &user_text,
+            &context_refs,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let now = now_ms();
+                let done_payload = json!({
+                    "status": "failed",
+                    "error": err.to_string(),
+                    "provider": active_provider,
+                    "model": active_model,
+                    "duration_ms": now.saturating_sub(started_at),
+                    "recalled_count": 0,
+                });
+                let _ = self.db.complete_turn_atomic(
+                    &chat.chat_id,
+                    &turn_id,
+                    "failed",
+                    None,
+                    now,
+                    &done_payload,
+                    &self.secrets,
+                );
+                self.notify_wakeups();
+                return;
+            }
         };
         let recalled_count = recalled_memories.len();
 
-        let (history, previous_turn_id) = if turn_kind == "run_summary" {
-            (Vec::new(), None)
+        let (history, previous_turn_id, history_turn_ids) = if turn_kind == "run_summary" {
+            (Vec::new(), None, Vec::new())
         } else {
             self.db
                 .build_history(&chat.chat_id, &turn_id)
-                .unwrap_or_default()
+                .unwrap_or_else(|err| {
+                    eprintln!(
+                        "[herdr-bot] build_history failed for bot={} chat={}: {err}",
+                        self.bot_id, chat.chat_id
+                    );
+                    (Vec::new(), None, Vec::new())
+                })
         };
 
         let request = ModelStreamRequest {
@@ -1139,6 +1887,7 @@ impl BrainEngine {
             frozen_prefix_hash: prefix.hash.clone(),
             dynamic_context: build_dynamic_context_text(&context_refs, &recalled_memories),
             history,
+            history_turn_ids,
             previous_turn_id,
             user_text: user_text.clone(),
             effort: (!requested_effort.is_empty()).then(|| requested_effort.clone()),
@@ -1149,6 +1898,7 @@ impl BrainEngine {
         let provider_name = active_provider.clone();
         let model_name = active_model.clone();
         let effort_name = requested_effort.clone();
+        let ctx_epoch = prefix.context_epoch;
         let cancel_clone = handle.cancel.clone();
         let refs_clone = context_refs.clone();
 
@@ -1158,6 +1908,7 @@ impl BrainEngine {
                     &provider_name,
                     &model_name,
                     &effort_name,
+                    ctx_epoch,
                     &request,
                     &refs_clone,
                     &cancel_clone,
@@ -1467,6 +2218,14 @@ impl BrainEngine {
                     &base_payload,
                     &self.secrets,
                 );
+                // Explicitly invalidate the persistent CLI hot slot when a run_summary completes
+                // so the next user turn always reloads history including the new summary.
+                if turn_kind == "run_summary" {
+                    self.providers
+                        .pool
+                        .invalidate(&chat.chat_id, &self.bot_id)
+                        .await;
+                }
             }
             Err(StreamError::Cancelled) | Ok(()) => {
                 let (status, err_msg) = if timed_out {
@@ -1564,12 +2323,6 @@ impl BotRuntimeManager {
         };
         if let Some(chat) = self.db.get_chat(cid)? {
             return Ok(chat.bot_id);
-        }
-        if let Some((prefix, _)) = cid.split_once(':')
-            && is_valid_bot_id(prefix)
-            && find_bot_directory(&self.core.config_dir, prefix).is_some()
-        {
-            return Ok(prefix.to_string());
         }
         Ok("main".to_string())
     }
@@ -1685,5 +2438,854 @@ mod tests {
         assert_eq!(refs[2].id, "sp1");
         assert_eq!(refs[3].kind, ContextRefKind::Agent);
         assert_eq!(refs[3].id, "codex");
+    }
+
+    #[test]
+    fn build_dynamic_context_enforces_6000_char_utf8_budget_and_keeps_episode_ids() {
+        let big_cjk = "中文长记忆摘要内容包含大量上下文细节用于测试字符级安全截断".repeat(120);
+        let memories: Vec<MemorySearchHit> = (0..12)
+            .map(|idx| MemorySearchHit {
+                episode_id: format!("ep_big_{idx}"),
+                memory_item_id: None,
+                md_path: format!("episodes/ep_big_{idx}.md"),
+                repo_slug: Some("herdr-bot".to_string()),
+                title: format!("第{idx}条超长标题{}", "标".repeat(200)),
+                verified_level: "verified".to_string(),
+                summary_md: big_cjk.clone(),
+                pitfalls_md: None,
+                user_corrections: vec![],
+                score: 10.0 - idx as f64,
+                created_at: 1000 + idx as u64,
+            })
+            .collect();
+
+        let rendered = build_dynamic_context_text(&[], &memories);
+        assert!(rendered.starts_with("### Recalled Memory\n"));
+        let char_len = rendered.chars().count();
+        assert!(
+            char_len <= MAX_RECALLED_MEMORY_CHARS,
+            "recalled memory exceeded 6000 char budget: {char_len}"
+        );
+        assert!(rendered.contains("ep_big_0"));
+        assert!(rendered.contains("ep_big_1"));
+        assert!(rendered.contains('…'));
+    }
+
+    #[test]
+    fn provider_registry_prefers_dot_mcp_json_with_fallback_to_mcp_json() {
+        let root = std::env::temp_dir().join(format!("herdr-mcp-test-{}", uuid::Uuid::new_v4()));
+        let state_dir = root.join("state");
+        let config_dir = root.join("config");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+
+        let core = CoreConfig {
+            state_dir: state_dir.clone(),
+            config_dir: config_dir.clone(),
+            cwd: root.clone(),
+            env: BTreeMap::new(),
+        };
+        let bot_cfg = load_bot_config(&config_dir, &state_dir, "main").unwrap();
+        let desc = describe_bot(&bot_cfg.bot_dir, "main").unwrap();
+
+        // 1. Neither file exists -> None.
+        let reg0 = ProviderRegistry::from_bot_config(&core, &bot_cfg, &desc).unwrap();
+        assert!(reg0.mcp_config_path.is_none());
+
+        // 2. Only legacy mcp.json exists -> fallback picks mcp.json.
+        let legacy = bot_cfg.bot_dir.join("mcp.json");
+        fs::write(&legacy, "{}").unwrap();
+        let reg1 = ProviderRegistry::from_bot_config(&core, &bot_cfg, &desc).unwrap();
+        assert_eq!(reg1.mcp_config_path.as_deref(), Some(legacy.as_path()));
+
+        // 3. Both .mcp.json and mcp.json exist -> prefers .mcp.json.
+        let dot_mcp = bot_cfg.bot_dir.join(".mcp.json");
+        fs::write(&dot_mcp, "{}").unwrap();
+        let reg2 = ProviderRegistry::from_bot_config(&core, &bot_cfg, &desc).unwrap();
+        assert_eq!(reg2.mcp_config_path.as_deref(), Some(dot_mcp.as_path()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn brain_clear_chat_context_invalidates_frozen_prefix_cache_and_evicts_pool() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("herdr-clear-brain-{}", uuid::Uuid::new_v4()));
+        let state_dir = root.join("state");
+        let config_dir = root.join("config");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let mock_codex = bin_dir.join("mock-codex.py");
+        fs::write(
+            &mock_codex,
+            r#"#!/usr/bin/env python3
+import json, os, sys
+pid = os.getpid()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    m, rid = msg.get("method", ""), msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"serverInfo":{"name":"mock"}}}), flush=True)
+    elif m == "thread/start":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"thread":{"id":f"t_{pid}"},"model":"m1"}}), flush=True)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mock_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let main_bot_dir = config_dir.join("bots/main");
+        fs::create_dir_all(&main_bot_dir).unwrap();
+        fs::write(
+            main_bot_dir.join("bot.toml"),
+            format!(
+                "[model]\nprovider = \"codex\"\nmodel = \"m1\"\n\n[agents.codex]\ncommand = \"{}\"\n",
+                mock_codex.display()
+            ),
+        )
+        .unwrap();
+
+        let core = CoreConfig {
+            state_dir: state_dir.clone(),
+            config_dir: config_dir.clone(),
+            cwd: root.clone(),
+            env: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+        };
+        let db = DbHandle::open_in_memory().unwrap();
+        let (wakeups, _) = broadcast::channel(16);
+        let bot_cfg = load_bot_config(&config_dir, &state_dir, "main").unwrap();
+        let desc = describe_bot(&bot_cfg.bot_dir, "main").unwrap();
+        let engine = BrainEngine::new(&core, &bot_cfg, &desc, db.clone(), wakeups).unwrap();
+
+        // Warm chat -> populates frozen_prefix_cache AND spawns persistent CLI process.
+        engine.warm_chat("default").await.unwrap();
+        assert!(
+            engine
+                .providers
+                .pool
+                .active_pid_for_chat("main", "default")
+                .await
+                .is_some(),
+            "warm_chat should spawn a persistent process"
+        );
+        assert!(
+            engine
+                .frozen_prefix_cache
+                .lock()
+                .unwrap()
+                .contains_key("main:default"),
+            "frozen prefix cache should hold main:default"
+        );
+
+        // Clear chat context -> bumps epoch, invalidates frozen_prefix_cache, and evicts CLI slot!
+        let cleared = engine.clear_chat_context("default").await.unwrap();
+        assert_eq!(cleared.context_epoch, 2);
+        assert_eq!(cleared.frozen_memory_epoch, 2);
+        assert!(
+            engine
+                .providers
+                .pool
+                .active_pid_for_chat("main", "default")
+                .await
+                .is_none(),
+            "clear_chat_context must immediately evict persistent CLI slot"
+        );
+        assert!(
+            !engine
+                .frozen_prefix_cache
+                .lock()
+                .unwrap()
+                .contains_key("main:default"),
+            "clear_chat_context must invalidate frozen prefix cache"
+        );
+
+        engine.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn frozen_prefix_loads_verified_compiled_memory_view_and_rejects_corrupted_hash() {
+        let root = std::env::temp_dir().join(format!("herdr-compiled-mem-{}", uuid::Uuid::new_v4()));
+        let state_dir = root.join("state");
+        let config_dir = root.join("config");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+
+        let core = CoreConfig {
+            state_dir: state_dir.clone(),
+            config_dir: config_dir.clone(),
+            cwd: root.clone(),
+            env: BTreeMap::new(),
+        };
+        let db = DbHandle::open_in_memory().unwrap();
+        let (wakeups, _) = broadcast::channel(16);
+        let bot_cfg = load_bot_config(&config_dir, &state_dir, "main").unwrap();
+        let desc = describe_bot(&bot_cfg.bot_dir, "main").unwrap();
+        let engine = BrainEngine::new(&core, &bot_cfg, &desc, db.clone(), wakeups).unwrap();
+
+        let chat = db
+            .ensure_chat(
+                EnsureChatParams {
+                    chat_id: "default",
+                    bot_id: Some("main"),
+                    channel: Some("herdr_local"),
+                    external_thread_id: None,
+                    scope_space_id: None,
+                    scope_repo: None,
+                },
+                &[],
+            )
+            .unwrap();
+
+        // 1. Write a valid compiled memory/MEMORY.md with matching content_hash.
+        fs::create_dir_all(&bot_cfg.memory_dir).unwrap();
+        let body_v1 = "# MEMORY\n\n<!-- herdr-bot-compiled -->\n- [verified] Rule V1 — always verify hash (mi_1)\n<!-- /herdr-bot-compiled -->\n";
+        let hash_v1 = sha256_hex(body_v1.as_bytes());
+        let compiled_path = bot_cfg.memory_dir.join("MEMORY.md");
+        fs::write(
+            &compiled_path,
+            format!("<!-- content_hash: {hash_v1} -->\n{body_v1}"),
+        )
+        .unwrap();
+
+        let snap1 = engine.get_frozen_prefix(&chat);
+        assert!(snap1.content.contains("Rule V1"));
+        assert_eq!(snap1.compiled_hash, hash_v1);
+
+        // 2. Recompile with updated memory_items -> new content_hash is picked up on rebuild!
+        let body_v2 = "# MEMORY\n\n<!-- herdr-bot-compiled -->\n- [verified] Rule V2 — updated item (mi_2)\n<!-- /herdr-bot-compiled -->\n";
+        let hash_v2 = sha256_hex(body_v2.as_bytes());
+        fs::write(
+            &compiled_path,
+            format!("<!-- content_hash: {hash_v2} -->\n{body_v2}"),
+        )
+        .unwrap();
+
+        let snap2 = engine.get_frozen_prefix(&chat);
+        assert!(snap2.content.contains("Rule V2"));
+        assert!(!snap2.content.contains("Rule V1"));
+        assert_eq!(snap2.compiled_hash, hash_v2);
+        assert_ne!(snap2.hash, snap1.hash);
+
+        // 3. Corrupted content_hash is rejected cleanly (falls back to local MEMORY.md).
+        fs::write(
+            &compiled_path,
+            format!("<!-- content_hash: {hash_v1} -->\n# MEMORY\nTAMPERED_PAYLOAD\n"),
+        )
+        .unwrap();
+        let snap3 = engine.get_frozen_prefix(&chat);
+        assert!(!snap3.content.contains("TAMPERED_PAYLOAD"));
+
+        // 4. Non-main bot reads memory/bots/<bot_id>/MEMORY.md, isolated from main's MEMORY.md.
+        let ops_dir = config_dir.join("bots/ops");
+        fs::create_dir_all(&ops_dir).unwrap();
+        fs::write(ops_dir.join("bot.toml"), "name = \"ops\"\n").unwrap();
+        let ops_cfg = load_bot_config(&config_dir, &state_dir, "ops").unwrap();
+        let ops_desc = describe_bot(&ops_cfg.bot_dir, "ops").unwrap();
+        let (ops_wake, _) = broadcast::channel(4);
+        let ops_engine = BrainEngine::new(&core, &ops_cfg, &ops_desc, db.clone(), ops_wake).unwrap();
+        let ops_compiled = ops_cfg.memory_dir.join("bots/ops/MEMORY.md");
+        fs::create_dir_all(ops_compiled.parent().unwrap()).unwrap();
+        let ops_body = "# MEMORY\n\n<!-- herdr-bot-compiled -->\n- [verified] Ops Secret Rule (mi_ops)\n<!-- /herdr-bot-compiled -->\n";
+        let ops_hash = sha256_hex(ops_body.as_bytes());
+        fs::write(&ops_compiled, format!("<!-- content_hash: {ops_hash} -->\n{ops_body}")).unwrap();
+        let ops_chat = db
+            .ensure_chat(
+                EnsureChatParams {
+                    chat_id: "ops:home",
+                    bot_id: Some("ops"),
+                    channel: Some("herdr_local"),
+                    external_thread_id: None,
+                    scope_space_id: None,
+                    scope_repo: None,
+                },
+                &[],
+            )
+            .unwrap();
+        let ops_snap = ops_engine.get_frozen_prefix(&ops_chat);
+        assert!(ops_snap.content.contains("Ops Secret Rule"));
+        assert!(!ops_snap.content.contains("Rule V2"));
+        assert_eq!(ops_snap.compiled_hash, ops_hash);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn concurrent_warm_chat_and_clear_chat_context_never_publishes_stale_epoch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("herdr-warm-clear-race-{}", uuid::Uuid::new_v4()));
+        let state_dir = root.join("state");
+        let config_dir = root.join("config");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let slow_codex = bin_dir.join("slow-init-codex.py");
+        fs::write(
+            &slow_codex,
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+pid = os.getpid()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    m, rid = msg.get("method", ""), msg.get("id")
+    if m == "initialize":
+        time.sleep(0.15)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"serverInfo":{"name":"slow"}}}), flush=True)
+    elif m == "thread/start":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"thread":{"id":f"t_{pid}"},"model":"m1"}}), flush=True)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&slow_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let main_bot_dir = config_dir.join("bots/main");
+        fs::create_dir_all(&main_bot_dir).unwrap();
+        fs::write(
+            main_bot_dir.join("bot.toml"),
+            format!(
+                "[model]\nprovider = \"codex\"\nmodel = \"m1\"\n\n[agents.codex]\ncommand = \"{}\"\n",
+                slow_codex.display()
+            ),
+        )
+        .unwrap();
+
+        let core = CoreConfig {
+            state_dir: state_dir.clone(),
+            config_dir: config_dir.clone(),
+            cwd: root.clone(),
+            env: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+        };
+        let db = DbHandle::open_in_memory().unwrap();
+        let (wakeups, _) = broadcast::channel(16);
+        let bot_cfg = load_bot_config(&config_dir, &state_dir, "main").unwrap();
+        let desc = describe_bot(&bot_cfg.bot_dir, "main").unwrap();
+        let engine = Arc::new(BrainEngine::new(&core, &bot_cfg, &desc, db.clone(), wakeups).unwrap());
+
+        let eng_warm = Arc::clone(&engine);
+        let warm_task = tokio::spawn(async move { eng_warm.warm_chat("default").await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let cleared = engine
+            .clear_chat_context("default")
+            .await
+            .expect("clear_chat_context must serialize cleanly with warm_chat, never 409");
+        warm_task.await.unwrap().unwrap();
+
+        assert_eq!(cleared.context_epoch, 2);
+        assert_eq!(cleared.frozen_memory_epoch, 2);
+        assert!(
+            engine
+                .providers
+                .pool
+                .active_pid_for_chat("main", "default")
+                .await
+                .is_none(),
+            "no stale epoch=1 warmed slot may survive clear_chat_context"
+        );
+
+        engine.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn frozen_prefix_reads_versioned_published_rev_and_rejects_ancestor_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("herdr-pubrev-{}", uuid::Uuid::new_v4()));
+        let state_dir = root.join("state");
+        let config_dir = root.join("config");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+
+        let core = CoreConfig {
+            state_dir: state_dir.clone(),
+            config_dir: config_dir.clone(),
+            cwd: root.clone(),
+            env: BTreeMap::new(),
+        };
+        let db = DbHandle::open_in_memory().unwrap();
+        let (wakeups, _) = broadcast::channel(16);
+        let bot_cfg = load_bot_config(&config_dir, &state_dir, "main").unwrap();
+        let desc = describe_bot(&bot_cfg.bot_dir, "main").unwrap();
+        let engine = BrainEngine::new(&core, &bot_cfg, &desc, db.clone(), wakeups).unwrap();
+        let chat = db
+            .ensure_chat(
+                EnsureChatParams {
+                    chat_id: "default",
+                    bot_id: Some("main"),
+                    channel: Some("herdr_local"),
+                    external_thread_id: None,
+                    scope_space_id: None,
+                    scope_repo: None,
+                },
+                &[],
+            )
+            .unwrap();
+
+        // Populate mutable working-tree root with dirty uncommitted content (simulating in-flight git revert).
+        let dirty_body = "# MEMORY\n\n<!-- herdr-bot-compiled -->\n- [verified] DIRTY_ROOT_REVERT (mi_dirty)\n<!-- /herdr-bot-compiled -->\n";
+        let dirty_hash = sha256_hex(dirty_body.as_bytes());
+        fs::write(
+            bot_cfg.memory_dir.join("MEMORY.md"),
+            format!("<!-- content_hash: {dirty_hash} -->\n{dirty_body}"),
+        )
+        .unwrap();
+        fs::write(bot_cfg.memory_dir.join("USER.md"), "# USER\nDIRTY_ROOT_USER\n").unwrap();
+
+        // Publish rev1 & rev2 atomically under memoryDir/.published/<rev>/.
+        let rev1 = "11111111-aaaa-4bbb-8ccc-000000000001";
+        let rev2 = "22222222-aaaa-4bbb-8ccc-000000000002";
+        for (rev, label, user_label) in [
+            (rev1, "PUBLISHED_REV_1", "USER_REV_1"),
+            (rev2, "PUBLISHED_REV_2", "USER_REV_2"),
+        ] {
+            let dir = bot_cfg.memory_dir.join(".published").join(rev);
+            fs::create_dir_all(&dir).unwrap();
+            let body = format!(
+                "# MEMORY\n\n<!-- herdr-bot-compiled -->\n- [verified] {label} (mi_{rev})\n<!-- /herdr-bot-compiled -->\n"
+            );
+            let h = sha256_hex(body.as_bytes());
+            fs::write(
+                dir.join("MEMORY.md"),
+                format!("<!-- content_hash: {h} -->\n{body}"),
+            )
+            .unwrap();
+            fs::write(dir.join("USER.md"), format!("# USER\n{user_label}\n")).unwrap();
+        }
+
+        // 1. Set memory_published_rev = rev1 -> reads STRICTLY from .published/rev1, NEVER dirty root!
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO reflection_cursors(cursor_key, last_rowid, last_run_at, meta_json)
+                 VALUES ('memory_published_rev', 0, 1000, ?1)",
+                rusqlite::params![json!({ "rev": rev1 }).to_string()],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let snap1 = engine.get_frozen_prefix(&chat);
+        assert_eq!(snap1.published_rev.as_deref(), Some(rev1));
+        assert!(snap1.content.contains("PUBLISHED_REV_1"));
+        assert!(snap1.content.contains("USER_REV_1"));
+        assert!(!snap1.content.contains("DIRTY_ROOT_REVERT"));
+        assert!(!snap1.content.contains("DIRTY_ROOT_USER"));
+
+        // 2. Switch memory_published_rev -> rev2 (e.g. rollback/republish) -> cache refreshes immediately!
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE reflection_cursors SET meta_json = ?1 WHERE cursor_key = 'memory_published_rev'",
+                rusqlite::params![json!({ "rev": rev2 }).to_string()],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let snap2 = engine.get_frozen_prefix(&chat);
+        assert_eq!(snap2.published_rev.as_deref(), Some(rev2));
+        assert!(snap2.content.contains("PUBLISHED_REV_2"));
+        assert!(snap2.content.contains("USER_REV_2"));
+        assert!(!snap2.content.contains("PUBLISHED_REV_1"));
+
+        // 3. Ancestor directory symlink inside .published/<rev2>/bots -> outside dir is rejected!
+        let outside = root.join("outside");
+        fs::create_dir_all(outside.join("ops")).unwrap();
+        let leak_body = "# MEMORY\n\n<!-- herdr-bot-compiled -->\n- [verified] OUTSIDE_SYMLINK_LEAK\n<!-- /herdr-bot-compiled -->\n";
+        let leak_hash = sha256_hex(leak_body.as_bytes());
+        fs::write(
+            outside.join("ops/MEMORY.md"),
+            format!("<!-- content_hash: {leak_hash} -->\n{leak_body}"),
+        )
+        .unwrap();
+        symlink(
+            &outside,
+            bot_cfg.memory_dir.join(".published").join(rev2).join("bots"),
+        )
+        .unwrap();
+
+        let ops_dir = config_dir.join("bots/ops");
+        fs::create_dir_all(&ops_dir).unwrap();
+        fs::write(ops_dir.join("bot.toml"), "name = \"ops\"\n").unwrap();
+        let ops_cfg = load_bot_config(&config_dir, &state_dir, "ops").unwrap();
+        let ops_desc = describe_bot(&ops_cfg.bot_dir, "ops").unwrap();
+        let (ops_wake, _) = broadcast::channel(4);
+        let ops_engine = BrainEngine::new(&core, &ops_cfg, &ops_desc, db.clone(), ops_wake).unwrap();
+        let ops_chat = db
+            .ensure_chat(
+                EnsureChatParams {
+                    chat_id: "ops:home",
+                    bot_id: Some("ops"),
+                    channel: Some("herdr_local"),
+                    external_thread_id: None,
+                    scope_space_id: None,
+                    scope_repo: None,
+                },
+                &[],
+            )
+            .unwrap();
+        let ops_snap = ops_engine.get_frozen_prefix(&ops_chat);
+        assert!(
+            !ops_snap.content.contains("OUTSIDE_SYMLINK_LEAK"),
+            "ancestor symlink must never leak outside file into frozen prefix"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn frozen_prefix_verifies_user_md_content_hash_and_rejects_tampered_user_md() {
+        let root = std::env::temp_dir().join(format!("herdr-user-hash-{}", uuid::Uuid::new_v4()));
+        let state_dir = root.join("state");
+        let config_dir = root.join("config");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+
+        let core = CoreConfig {
+            state_dir: state_dir.clone(),
+            config_dir: config_dir.clone(),
+            cwd: root.clone(),
+            env: BTreeMap::new(),
+        };
+        let db = DbHandle::open_in_memory().unwrap();
+        let (wakeups, _) = broadcast::channel(16);
+        let bot_cfg = load_bot_config(&config_dir, &state_dir, "main").unwrap();
+        let desc = describe_bot(&bot_cfg.bot_dir, "main").unwrap();
+        let engine = BrainEngine::new(&core, &bot_cfg, &desc, db.clone(), wakeups).unwrap();
+        let chat = db
+            .ensure_chat(
+                EnsureChatParams {
+                    chat_id: "default",
+                    bot_id: Some("main"),
+                    channel: Some("herdr_local"),
+                    external_thread_id: None,
+                    scope_space_id: None,
+                    scope_repo: None,
+                },
+                &[],
+            )
+            .unwrap();
+
+        fs::create_dir_all(&bot_cfg.memory_dir).unwrap();
+        let valid_body = "# USER\n\n- Always reply in concise Chinese.\n";
+        let valid_hash = sha256_hex(valid_body.as_bytes());
+        let user_path = bot_cfg.memory_dir.join("USER.md");
+        fs::write(
+            &user_path,
+            format!("<!-- content_hash: {valid_hash} -->\n{valid_body}"),
+        )
+        .unwrap();
+
+        let snap_ok = engine.get_frozen_prefix(&chat);
+        assert!(
+            snap_ok.content.contains("Always reply in concise Chinese."),
+            "valid content_hash on USER.md must be accepted"
+        );
+
+        // Tamper body while keeping the old content_hash -> MUST be rejected cleanly!
+        fs::write(
+            &user_path,
+            format!("<!-- content_hash: {valid_hash} -->\n# USER\n\n- INJECTED_USER_PROMPT\n"),
+        )
+        .unwrap();
+        let snap_tampered = engine.get_frozen_prefix(&chat);
+        assert!(
+            !snap_tampered.content.contains("INJECTED_USER_PROMPT"),
+            "tampered USER.md content_hash must be rejected"
+        );
+        assert!(
+            !snap_tampered.content.contains("Always reply in concise Chinese."),
+            "rejected USER.md must fall back to empty profile instead of stale cache"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn frozen_prefix_single_snapshot_and_retries_on_published_rev_drift() {
+        let root = std::env::temp_dir().join(format!("herdr-snap-drift-{}", uuid::Uuid::new_v4()));
+        let state_dir = root.join("state");
+        let config_dir = root.join("config");
+        let repo_dir = root.join("repo-a");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        let canonical_repo = crate::repo_id::canonical_repo_id(&repo_dir).unwrap();
+        let core = CoreConfig {
+            state_dir: state_dir.clone(),
+            config_dir: config_dir.clone(),
+            cwd: repo_dir.clone(),
+            env: BTreeMap::new(),
+        };
+        let db = DbHandle::open_in_memory().unwrap();
+        let (wakeups, _) = broadcast::channel(16);
+        let bot_cfg = load_bot_config(&config_dir, &state_dir, "main").unwrap();
+        let desc = describe_bot(&bot_cfg.bot_dir, "main").unwrap();
+        let engine = BrainEngine::new(&core, &bot_cfg, &desc, db.clone(), wakeups).unwrap();
+        let chat = db
+            .ensure_chat(
+                EnsureChatParams {
+                    chat_id: "default",
+                    bot_id: Some("main"),
+                    channel: Some("herdr_local"),
+                    external_thread_id: None,
+                    scope_space_id: None,
+                    scope_repo: Some(&canonical_repo),
+                },
+                &[],
+            )
+            .unwrap();
+
+        // Seed rev1 and rev2 published views.
+        let rev1 = "11111111-1111-4111-8111-111111111111";
+        let rev2 = "22222222-2222-4222-8222-222222222222";
+        for (rev, label) in [(rev1, "REV_ONE_RULE"), (rev2, "REV_TWO_RULE")] {
+            let dir = bot_cfg.memory_dir.join(".published").join(rev);
+            fs::create_dir_all(&dir).unwrap();
+            let body = format!(
+                "# MEMORY\n\n<!-- herdr-bot-compiled -->\n- [verified] {label} (mi_{rev})\n<!-- /herdr-bot-compiled -->\n"
+            );
+            let h = sha256_hex(body.as_bytes());
+            fs::write(
+                dir.join("MEMORY.md"),
+                format!("<!-- content_hash: {h} -->\n{body}"),
+            )
+            .unwrap();
+        }
+
+        // Seed SQLite with rev1, one dead-evidence repo-scoped item, and one live repo-scoped item.
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO reflection_cursors(cursor_key, last_rowid, last_run_at, meta_json)
+                 VALUES ('memory_published_rev', 0, 1000, ?1)",
+                rusqlite::params![json!({ "rev": rev1 }).to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO episodes(episode_id, host_id, repo_slug, harness, title, goal, summary_md,
+                                      verified_level, git_commits_json, md_path, created_at, deleted_at)
+                 VALUES ('ep_dead', 'h1', 'repo-a', 'codex', 'dead', 'g', 's', 'verified', '[]', 'episodes/dead.md', 1000, 2000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO memory_items(item_id, bot_id, scope, canonical_repo_id, repo_slug, kind,
+                                          title, content_md, verified_level, status, evidence_episodes_json,
+                                          created_at, updated_at)
+                 VALUES ('mi_dead', 'main', 'bot_private', ?1, 'repo-a', 'workflow',
+                         'Dead Scoped Item', 'SHOULD_NOT_APPEAR', 'verified', 'active', '[\"ep_dead\"]', 1000, 1000),
+                        ('mi_live', 'main', 'bot_private', ?1, 'repo-a', 'workflow',
+                         'Live Scoped Item', 'SCOPED_LIVE_RULE', 'unverified', 'active', '[]', 1000, 1000)",
+                rusqlite::params![&canonical_repo],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        // Simulate concurrent publication advancing rev1 -> rev2 (and epoch 1 -> 2, pruning rev1)
+        // right after attempt 0 finishes reading rev1 files!
+        let mut hook_calls = 0usize;
+        let snap = engine.get_frozen_prefix_with_hook(&chat, |attempt| {
+            hook_calls += 1;
+            if attempt == 0 {
+                db.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE reflection_cursors SET meta_json = ?1 WHERE cursor_key = 'memory_published_rev'",
+                        rusqlite::params![json!({ "rev": rev2 }).to_string()],
+                    )
+                    .unwrap();
+                    conn.execute(
+                        "UPDATE chats SET frozen_memory_epoch = frozen_memory_epoch + 1 WHERE chat_id = 'default'",
+                        [],
+                    )
+                    .unwrap();
+                    Ok(())
+                })
+                .unwrap();
+                let _ = fs::remove_dir_all(bot_cfg.memory_dir.join(".published").join(rev1));
+            }
+        });
+
+        assert_eq!(hook_calls, 2, "must discard rev1 on drift and retry once to load rev2");
+        assert_eq!(snap.published_rev.as_deref(), Some(rev2));
+        assert_eq!(snap.epoch, 2, "must pick up atomic epoch from the retried single DB snapshot");
+        assert!(snap.content.contains("REV_TWO_RULE"));
+        assert!(!snap.content.contains("REV_ONE_RULE"));
+        assert!(snap.content.contains("SCOPED_LIVE_RULE"));
+        assert!(
+            !snap.content.contains("SHOULD_NOT_APPEAR"),
+            "dead-evidence scoped private item must be filtered out in single snapshot"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn execute_turn_prefix_and_recall_retries_when_publication_lands_in_between() {
+        let root = std::env::temp_dir().join(format!("herdr-recall-drift-{}", uuid::Uuid::new_v4()));
+        let state_dir = root.join("state");
+        let config_dir = root.join("config");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+
+        let core = CoreConfig {
+            state_dir: state_dir.clone(),
+            config_dir: config_dir.clone(),
+            cwd: root.clone(),
+            env: BTreeMap::new(),
+        };
+        let db = DbHandle::open_in_memory().unwrap();
+        let (wakeups, _) = broadcast::channel(16);
+        let bot_cfg = load_bot_config(&config_dir, &state_dir, "main").unwrap();
+        let desc = describe_bot(&bot_cfg.bot_dir, "main").unwrap();
+        let engine = BrainEngine::new(&core, &bot_cfg, &desc, db.clone(), wakeups).unwrap();
+        let chat = db
+            .ensure_chat(
+                EnsureChatParams {
+                    chat_id: "default",
+                    bot_id: Some("main"),
+                    channel: Some("herdr_local"),
+                    external_thread_id: None,
+                    scope_space_id: None,
+                    scope_repo: None,
+                },
+                &[],
+            )
+            .unwrap();
+
+        let rev1 = "11111111-aaaa-4111-8111-111111111111";
+        let rev2 = "22222222-bbbb-4222-8222-222222222222";
+        for (rev, label) in [(rev1, "REV1_PREFIX_RULE"), (rev2, "REV2_PREFIX_RULE")] {
+            let dir = bot_cfg.memory_dir.join(".published").join(rev);
+            fs::create_dir_all(&dir).unwrap();
+            let body = format!(
+                "# MEMORY\n\n<!-- herdr-bot-compiled -->\n- [verified] {label} (mi_{rev})\n<!-- /herdr-bot-compiled -->\n"
+            );
+            let h = sha256_hex(body.as_bytes());
+            fs::write(
+                dir.join("MEMORY.md"),
+                format!("<!-- content_hash: {h} -->\n{body}"),
+            )
+            .unwrap();
+        }
+
+        let now = now_ms() as i64;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO reflection_cursors(cursor_key, last_rowid, last_run_at, meta_json)
+                 VALUES ('memory_published_rev', 0, ?1, ?2)",
+                rusqlite::params![now, json!({ "rev": rev1 }).to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO memory_items(item_id, bot_id, scope, canonical_repo_id, repo_slug, kind,
+                                          title, content_md, verified_level, status, evidence_episodes_json,
+                                          pinned, created_at, updated_at)
+                 VALUES ('mi_rev1', 'main', 'bot_private', NULL, NULL, 'workflow',
+                         'Cobalt policy', 'cobalt old rev1 policy', 'unverified', 'active', '[]', 1, ?1, ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        // Inject a publication between frozen prefix read and dynamic memory recall on attempt 0!
+        let mut attempts = 0usize;
+        let (prefix, recalled) = engine
+            .load_consistent_prefix_and_recall_with_hook(
+                &chat,
+                "user",
+                "cobalt policy",
+                &[],
+                |attempt| {
+                    attempts += 1;
+                    if attempt == 0 {
+                        db.with_conn(|conn| {
+                            conn.execute(
+                                "UPDATE reflection_cursors SET meta_json = ?1 WHERE cursor_key = 'memory_published_rev'",
+                                rusqlite::params![json!({ "rev": rev2 }).to_string()],
+                            )
+                            .unwrap();
+                            conn.execute(
+                                "UPDATE chats SET frozen_memory_epoch = frozen_memory_epoch + 1 WHERE chat_id = 'default'",
+                                [],
+                            )
+                            .unwrap();
+                            conn.execute(
+                                "UPDATE memory_items SET status = 'forgotten' WHERE item_id = 'mi_rev1'",
+                                [],
+                            )
+                            .unwrap();
+                            conn.execute(
+                                "INSERT INTO memory_items(item_id, bot_id, scope, canonical_repo_id, repo_slug, kind,
+                                                          title, content_md, verified_level, status, evidence_episodes_json,
+                                                          pinned, created_at, updated_at)
+                                 VALUES ('mi_rev2', 'main', 'bot_private', NULL, NULL, 'workflow',
+                                         'Cobalt policy', 'cobalt fresh rev2 policy', 'unverified', 'active', '[]', 1, ?1, ?1)",
+                                rusqlite::params![now + 1000],
+                            )
+                            .unwrap();
+                            Ok(())
+                        })
+                        .unwrap();
+                    }
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            attempts, 2,
+            "must detect publication drift after recall and retry both prefix + recall"
+        );
+        assert_eq!(prefix.published_rev.as_deref(), Some(rev2));
+        assert_eq!(prefix.epoch, 2);
+        assert!(prefix.content.contains("REV2_PREFIX_RULE"));
+        assert!(!prefix.content.contains("REV1_PREFIX_RULE"));
+        let recalled_ids: Vec<&str> = recalled.iter().map(|h| h.episode_id.as_str()).collect();
+        assert_eq!(recalled_ids, vec!["mi_rev2"]);
+
+        // Continuous drift across all 3 attempts fails closed with memory_publication_drifted.
+        let mut drift_attempts = 0usize;
+        let err = engine
+            .load_consistent_prefix_and_recall_with_hook(
+                &chat,
+                "user",
+                "cobalt policy",
+                &[],
+                |_| {
+                    drift_attempts += 1;
+                    db.with_conn(|conn| {
+                        conn.execute(
+                            "UPDATE chats SET frozen_memory_epoch = frozen_memory_epoch + 1 WHERE chat_id = 'default'",
+                            [],
+                        )
+                        .unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+                },
+            )
+            .unwrap_err();
+        assert_eq!(drift_attempts, 3);
+        assert!(matches!(
+            err,
+            CoreError::Conflict {
+                code: "memory_publication_drifted",
+                ..
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

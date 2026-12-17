@@ -6,16 +6,20 @@ import { HerdrLocalChannelAdapter, InboundHub } from "../chat/channel.ts";
 import { SqliteChatStore } from "../chat/contracts.ts";
 import { ChatServer, type StartedServerInfo } from "../chat/server.ts";
 import { ScopedBotTokens } from "../core/bot-context.ts";
-import { findBotDirectory } from "../core/bot-registry.ts";
+import { findBotDirectory, listBots } from "../core/bot-registry.ts";
 import { collectRuntimeSecrets, type BotConfig } from "../core/config.ts";
 import { openDatabase } from "../core/db.ts";
 import { HcClient } from "../core/hc-client.ts";
 import { redactText } from "../core/redact.ts";
+import { reflectionContextForConfig, runReflection } from "../evolution/reflection.ts";
+import { knownCanonicalRepoIds } from "../memory/context.ts";
+import { commitMemoryGc, reconcileMemory } from "../memory/distiller.ts";
 import { Harvester, startHookListener } from "../memory/harvester.ts";
+import { DAY } from "../memory/memory-items.ts";
 import { ControlPlane } from "../worker/control-plane.ts";
 import { WorkerDispatcher } from "../worker/dispatcher.ts";
 import { pollWorkerReplies } from "../worker/reply.ts";
-import { SqliteRunStore } from "../worker/run-store.ts";
+import { homeChatIdForBot, SqliteRunStore } from "../worker/run-store.ts";
 import { RunSupervisor } from "../worker/run-supervisor.ts";
 import { ThreadManager } from "../worker/thread-manager.ts";
 import { BotRuntimeManager, resolveBotIdForChat } from "./bot-runtime-manager.ts";
@@ -147,7 +151,7 @@ function createChatRuntime(
       void runtime.brain.getFrozenPrefix(chatId)
         .then((prefix) => {
           if (!signal.aborted && pendingWarmups.get(chatId) === warmup) {
-            runtime.providers.warm({ chatId, provider, model, effort, frozenPrefix: prefix.content, prefixHash: prefix.hash });
+            runtime.brain.warmChatPrefix(chatId, prefix, { provider, model, effort });
           }
         })
         .catch(() => undefined)
@@ -175,6 +179,7 @@ function createChatRuntime(
     botDir: config.botDir,
     configDir: config.configDir,
     memoryDir: config.memoryDir,
+    reflectionRepositories: (botId) => reflectionContextForConfig(db, config, secrets, process.env).repositories(botId),
     secrets,
     controlPlane,
     deliverPendingAnswers: () => supervisor.deliverPendingAnswers(),
@@ -183,7 +188,7 @@ function createChatRuntime(
     host: "127.0.0.1",
     port: 0,
   });
-  return { runtimes, supervisor, dispatcher, hub, server, threads };
+  return { runtimes, supervisor, dispatcher, hub, server, threads, store, localAdapter };
 }
 
 function writePidFile(path: string): void {
@@ -210,14 +215,31 @@ function describeError(error: unknown): string {
 
 async function serveDaemon(db: Database, secrets: readonly string[], options: DaemonOptions): Promise<void> {
   const { config, onReady, onError } = options;
+  reconcileMemory({ db, memoryDir: config.memoryDir, secrets });
   const stopping = new AbortController();
   const { promise: stopped, resolve: resolveStopped } = Promise.withResolvers<void>();
   const requestStop = () => { stopping.abort(); resolveStopped(); };
   const reportError = (service: string, error: unknown) => onError(service + ": " + redactText(describeError(error), secrets));
-  const { runtimes, supervisor, dispatcher, hub, server, threads } = createChatRuntime(db, config, secrets, stopping.signal, reportError);
-  const harvester = new Harvester(db, { memoryDir: config.memoryDir, spaces: config.bot.spaces, secrets });
+  const { runtimes, supervisor, dispatcher, hub, server, threads, store, localAdapter } = createChatRuntime(db, config, secrets, stopping.signal, reportError);
+  const harvester = new Harvester(db, { memoryDir: config.memoryDir, spaces: config.bot.spaces, secrets, botId: config.botId,
+    allowedCanonicalRepoIds: (botId) => knownCanonicalRepoIds(reflectionContextForConfig(db, config, secrets, process.env).repositories(botId)) });
   let hookListener: Awaited<ReturnType<typeof startHookListener>> | undefined;
   let endpoint: StartedServerInfo | undefined;
+  let nextReflectionAt = 0;
+  let nextGcAt = Date.now() + DAY;
+
+  const notice = (chat_id: string, text: string) => store.appendEvent({ chat_id, kind: "system_notice", payload: { text } });
+  const reflectionBriefs = () => db.transaction(() => {
+    const pending = db.query<{ chat_id: string; item_id: string; rowid: number }>(
+      "SELECT chat_id, item_id, rowid FROM bot_items WHERE kind = 'skill_proposal' AND status = 'needs_you' AND mail_state = 'owed' "
+      + "AND chat_id IS NOT NULL AND json_extract(payload_json, '$.source') = 'reflection' ORDER BY rowid LIMIT 20").all();
+    const byChat = new Map<string, number[]>();
+    for (const item of pending) {
+      byChat.set(item.chat_id, [...byChat.get(item.chat_id) ?? [], item.rowid]);
+      db.run("UPDATE bot_items SET mail_state = 'sent' WHERE item_id = ?", item.item_id);
+    }
+    return Array.from(byChat, ([chatId, ids]) => notice(chatId, "记忆反思提案 " + ids.map((id) => "#" + id).join("、") + "，可在 /board 查看。"));
+  }).immediate();
 
   const services = new DaemonServiceRegistry([
     {
@@ -245,6 +267,32 @@ async function serveDaemon(db: Database, secrets: readonly string[], options: Da
         secrets, notify: (chatId, message) => threads.notify(chatId, message),
         onError: (error) => reportError("Worker reply", error),
       }),
+    },
+    {
+      name: "Memory reflection",
+      start() {},
+      stop() {},
+      async tick() {
+        const now = Date.now();
+        if (now < nextReflectionAt || db.query("SELECT 1 FROM chat_turns WHERE status = 'running' LIMIT 1").get()) return;
+        nextReflectionAt = now + 60_000;
+        const context = reflectionContextForConfig(db, config, secrets, process.env);
+        const result = runReflection(context, { now });
+        const briefs = reflectionBriefs();
+        if (result.commit) {
+          for (const { bot_id, count } of result.memory_changes_by_bot) {
+            const chat_id = homeChatIdForBot(bot_id);
+            store.ensureChat({ chat_id, bot_id, channel: localAdapter.id });
+            briefs.push(notice(chat_id, "记忆反思已写入 " + count + " 条变更（" + result.commit.slice(0, 12) + "）。"));
+          }
+        }
+        await Promise.all(briefs.map((event) => hub.deliver({ channel: localAdapter.id, chat_id: event.chat_id, event })));
+        if (now >= nextGcAt) {
+          nextGcAt = now + DAY;
+          const repositories = listBots(config.configDir).flatMap(({ botId }) => [...context.repositories(botId)?.directories() ?? []]);
+          commitMemoryGc(context, new Map(repositories));
+        }
+      },
     },
   ], reportError);
 

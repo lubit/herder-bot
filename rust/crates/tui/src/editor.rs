@@ -19,11 +19,15 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/stats", "Show evolution stats"),
     ("/backfill", "/backfill [days]"),
     ("/new", "/new [thread]"),
+    ("/clear", "Clear current session context (keeps memory & running jobs)"),
+    ("/home", "Switch back to this bot's Home Chat"),
     ("/model", "/model [agent|model|effort|reset]"),
     ("/agent", "/agent <id>"),
     ("/effort", "/effort <low|medium|high|xhigh|max|default>"),
     ("/dispatch", "/dispatch [agent] <repo_or_path> <task...>"),
     ("/thinking", "/thinking [summary|on|off]"),
+    ("/threads", "/threads [all] — List threads for this bot"),
+    ("/switch", "/switch <chat_id|#N> — Switch to another thread"),
     ("/copy", "/copy [reply|code] — Copy latest reply or last code block"),
     ("/stop", "Cancel the current reply"),
     ("/help", "Show available commands"),
@@ -46,6 +50,8 @@ const COMMANDS_WITH_ARGS: &[&str] = &[
     "/effort",
     "/dispatch",
     "/thinking",
+    "/threads",
+    "/switch",
     "/copy",
 ];
 
@@ -155,7 +161,6 @@ impl InputEditor {
         Self::default()
     }
 
-    #[cfg(test)]
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -684,6 +689,11 @@ fn compute_completion(
             ("close".to_string(), "关闭条目".to_string(), true),
             ("cancel".to_string(), "取消条目".to_string(), true),
         ],
+        "/threads" if arg_index == 0 => vec![(
+            "all".to_string(),
+            "包含已归档线程".to_string(),
+            false,
+        )],
         "/model" => model_arg_candidates(sources, arg_index, &prior_tokens),
         _ => return None,
     };
@@ -1225,5 +1235,38 @@ mod tests {
         assert_eq!(r_top.lines, vec!["L1", "L2", "L3", "L4"]);
         assert_eq!(r_top.cursor_row, 0);
         assert_eq!(r_top.cursor_abs_row, 1);
+    }
+
+    #[test]
+    fn completion_includes_stage12_session_commands_and_threads_arg() {
+        let sources = sample_sources();
+        let mut ed = InputEditor::new();
+
+        ed.insert_str("/cl");
+        let comp = ed.active_completion(&sources).unwrap();
+        assert_eq!(comp.items[0].label, "/clear");
+        assert!(ed.accept_completion(&sources));
+        assert_eq!(ed.text(), "/clear");
+
+        ed.clear();
+        ed.insert_str("/ho");
+        let comp = ed.active_completion(&sources).unwrap();
+        assert_eq!(comp.items[0].label, "/home");
+
+        ed.clear();
+        ed.insert_str("/sw");
+        let comp = ed.active_completion(&sources).unwrap();
+        assert_eq!(comp.items[0].label, "/switch");
+        assert!(ed.accept_completion(&sources));
+        assert_eq!(ed.text(), "/switch ");
+
+        ed.clear();
+        ed.insert_str("/thr");
+        let comp = ed.active_completion(&sources).unwrap();
+        assert_eq!(comp.items[0].label, "/threads");
+        assert!(ed.accept_completion(&sources));
+        assert_eq!(ed.text(), "/threads ");
+        let arg_comp = ed.active_completion(&sources).unwrap();
+        assert_eq!(arg_comp.items[0].label, "all");
     }
 }

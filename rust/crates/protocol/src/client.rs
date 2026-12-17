@@ -229,6 +229,32 @@ impl DaemonClient {
         self.post_json("/v1/chat/ensure", req, Duration::from_secs(5)).await
     }
 
+    pub async fn chat_clear(
+        &self,
+        chat_id: Option<&str>,
+    ) -> Result<ChatClearResponse, ProtocolError> {
+        let req = ChatClearRequest {
+            chat_id: chat_id.map(ToOwned::to_owned),
+        };
+        self.post_json("/v1/chat/clear", &req, Duration::from_secs(5)).await
+    }
+
+    pub async fn chat_threads(
+        &self,
+        bot_id: Option<&str>,
+        include_archived: bool,
+    ) -> Result<ChatThreadsResponse, ProtocolError> {
+        let mut q = vec![(
+            "include_archived",
+            if include_archived { "1" } else { "0" }.to_string(),
+        )];
+        if let Some(id) = bot_id.filter(|s| !s.is_empty()) {
+            q.push(("bot_id", id.to_string()));
+        }
+        self.get_json("/v1/chat/threads", &q, Duration::from_secs(5))
+            .await
+    }
+
     pub async fn orca_board(
         &self,
         repo_scope: Option<&str>,

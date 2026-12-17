@@ -13,8 +13,9 @@ import { ChatServer } from "../../src/chat/server.ts";
 import { createMarkdownStreamer, createSpinner, createStyler, formatTurnFooter } from "../../src/chat/tui-format.ts";
 import { formatOsc7501, runBotTui, type TuiOptions } from "../../src/chat/tui.ts";
 import { loadConfig, type BotConfig } from "../../src/core/config.ts";
-import { openDatabase, saveEpisode } from "../../src/core/db.ts";
+import { episodeScopeRecord, openDatabase, saveEpisode } from "../../src/core/db.ts";
 import { createOrcaItem } from "../../src/core/orca-board.ts";
+import { canonicalRepoId } from "../../src/core/repo-id.ts";
 
 const scratch = resolve(import.meta.dir, "../../.tmp-tests");
 
@@ -68,6 +69,11 @@ describe("Stage 6 native Bot REPL", () => {
     finally { db.close(); }
   }
 
+  function repoEpisodeScope() {
+    return JSON.stringify([episodeScopeRecord({ bot_id: "main", scope: "repo_shared",
+      canonical_repo_id: canonicalRepoId(root), source: "transcript" })]);
+  }
+
   it("prints the status header, lanes, workers and recall, then persists a named thread", async () => {
     const db = openDatabase(config.dbPath);
     const now = Date.now();
@@ -79,24 +85,27 @@ describe("Stage 6 native Bot REPL", () => {
     db.run("INSERT INTO autonomy_grants(skill_slug,repo_scope,level,active_version,updated_at) VALUES ('sqlite-guard','repo',3,1,1)");
     saveEpisode(db, { episode_id: "episode", host_id: "host", space_id: "space", repo_slug: "repo", harness: "claude-code",
       title: "SQLite write lock", goal: "", verified_level: "pitfall", summary_md: "Use WAL", pitfalls_md: "Avoid locks",
-      user_corrections_json: '["Enable WAL"]', git_commits_json: null, md_path: "episodes/episode.md", deleted_at: null, created_at: now });
+      user_corrections_json: '["Enable WAL"]', git_commits_json: repoEpisodeScope(), md_path: "episodes/episode.md", deleted_at: null, created_at: now });
     db.close();
 
-    const session = terminal(["", "/help", "/board", "/workers", "/recall SQLite", "/skills", "/stats", "/new Release notes", "Hello from the terminal", "/unknown", "/exit", "ignored"]);
-    expect(await session.done).toEqual({ chatId: "main:Release notes", turnsExecuted: 1, commandsExecuted: 9, usedDaemon: false });
+    const session = terminal(["", "/help", "/board", "/workers", "/recall SQLite", "/skills", "/stats",
+      "/new Release notes", "/new release-notes", "Hello from the terminal", "/unknown", "/exit", "ignored"]);
+    expect(await session.done).toEqual({ chatId: "main:release-notes", turnsExecuted: 1, commandsExecuted: 10, usedDaemon: false });
     const output = session.text();
     for (const value of ["Herdr Bot", "Thread default", "Needs you 1", "Workers 1", "记忆 1", "#1 Approve patch", "Needs you", "In progress", "Planned", "Closed",
       "Fix Safari tap", "bot/safari", "t9", "SQLite write lock", "Enable WAL", "sqlite-guard", "L3", "Evolution Stats", "Unknown command", "Hello from the terminal", "Bye."]) {
       expect(output).toContain(value);
     }
     expect(output).not.toContain("ignored");
+    expect(output).toContain("Invalid thread name");
     const frames = [...output.matchAll(/\x1b\]7501;([^\x07]+)\x07/g)].map((match) => JSON.parse(match[1]!));
     expect(frames[0]).toEqual({ app: "herdr-bot", state: "idle" });
     expect(frames.some(({ app, state }) => app === "herdr-bot" && state === "working")).toBe(true);
     expect(frames.at(-1)).toEqual({ app: "herdr-bot", state: "idle" });
     const verify = openDatabase(config.dbPath);
     try {
-      expect(verify.query("SELECT chat_id, status FROM chat_turns").all()).toEqual([{ chat_id: "main:Release notes", status: "succeeded" }]);
+      expect(verify.query("SELECT chat_id, status FROM chat_turns").all()).toEqual([{ chat_id: "main:release-notes", status: "succeeded" }]);
+      expect(verify.query("SELECT chat_id FROM chats WHERE chat_id = 'main:Release notes'").get()).toBeNull();
     } finally { verify.close(); }
   });
 
@@ -108,7 +117,7 @@ describe("Stage 6 native Bot REPL", () => {
       saveEpisode(db, { episode_id: "legacy", host_id: "host", space_id: "space", repo_slug: "repo", harness: "claude-code",
         title: "SQLite " + secrets[0], goal: "", verified_level: "pitfall", summary_md: "Summary " + secrets[3] + ", password=legacy-password",
         pitfalls_md: pitfallPrefix + secrets[1], user_corrections_json: JSON.stringify(["Correction " + secrets[2]]),
-        git_commits_json: null, md_path: "episodes/legacy.md", deleted_at: null, created_at: Date.now() });
+        git_commits_json: repoEpisodeScope(), md_path: "episodes/legacy.md", deleted_at: null, created_at: Date.now() });
     } finally { db.close(); }
     writeFileSync(join(config.botDir, "bot.toml"), "[dlp]\nsecrets = " + JSON.stringify(secrets) + "\n");
 
@@ -298,6 +307,58 @@ describe("Stage 6 native Bot REPL", () => {
     if (!predicate()) throw new Error("Timed out waiting for condition");
   }
 
+  it("restores per-thread scope, turns and WebSocket cursors on navigation", async () => {
+    const task = "main:review";
+    const scopes: Array<string | null | undefined> = [];
+    await withLiveServer({ id: "gateway", async *stream(request) {
+      scopes.push(request.scopeRepo);
+      yield { kind: "delta", text: "new reply" };
+    } }, async ({ store, hub, adapter }) => {
+      store.ensureChat({ chat_id: "default", scope_repo: "home-repo" });
+      store.ensureChat({ chat_id: task, scope_repo: null });
+      const { turn } = store.submitTurn({ chat_id: task, client_msg_id: "old", user_text: "prior task" });
+      store.updateTurnStatus(turn.turn_id, "succeeded", { reply_md: "prior task reply" });
+      const prior = store.appendEvent({ chat_id: task, kind: "system_notice", payload: { text: "old notice" } });
+      const subscriptions: Array<{ chat_id: string; after_seq: number }> = [];
+      let socket: WebSocket;
+      class TrackingSocket extends WebSocket {
+        constructor(url: string | URL) { super(url); socket = this; }
+        override send(data: Parameters<WebSocket["send"]>[0]): void {
+          const frame = typeof data === "string" ? JSON.parse(data) : null;
+          if (frame?.type === "auth" || frame?.type === "subscribe") subscriptions.push({ chat_id: frame.chat_id, after_seq: frame.after_seq });
+          super.send(data);
+        }
+      }
+      const input = new PassThrough();
+      let rendered = "";
+      const output = new Writable({ write(data, _, done) { rendered += data.toString(); done(); } });
+      const done = runBotTui({ env, cwd: root, input, output, terminal: true, provider: "gateway", webSocketImpl: TrackingSocket });
+      try {
+        await waitFor(() => rendered.includes("you> "));
+        input.write("/threads\n/switch #2\nreview this\n/clear\n");
+        await waitFor(() => rendered.includes("Context cleared: " + task));
+        expect(rendered).toContain("#2 · " + task);
+        expect(rendered).toContain("prior task reply");
+        expect(scopes).toEqual([null]);
+        expect(store.getChat(task)?.scope_repo).toBeNull();
+        const clearedSeq = store.latestEventSeq(task);
+        expect(subscriptions).toEqual([{ chat_id: "default", after_seq: 0 }, { chat_id: task, after_seq: prior.seq }, { chat_id: task, after_seq: clearedSeq }]);
+        for (const event of [prior, { ...prior, chat_id: "default", seq: clearedSeq + 100 }]) {
+          socket!.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ ...event, type: "event" }) }));
+        }
+        const event = store.appendEvent({ chat_id: task, kind: "system_notice", payload: { text: "post-clear notice" } });
+        await hub.deliver({ channel: adapter.id, chat_id: task, event });
+        await waitFor(() => rendered.includes("post-clear notice"));
+        expect(rendered).not.toContain("old notice");
+        expect(store.listTurns(task, 10)).toEqual([]);
+        input.write("/home\ncontinue at home\n");
+        await waitFor(() => scopes.length === 2);
+        expect(subscriptions.at(-1)).toEqual({ chat_id: "default", after_seq: 0 });
+        expect(scopes[1]).toBe("home-repo");
+      } finally { input.end("/exit\n"); await done; }
+    });
+  }, 10_000);
+
   it("resumes the same daemon from the consumed cursor and deduplicates HTTP and WS events", async () => {
     const produceMissed = Promise.withResolvers<void>();
     const produceLive = Promise.withResolvers<void>();
@@ -395,7 +456,7 @@ describe("Stage 6 native Bot REPL", () => {
       "exit 37", "",
     ].join("\n"), { mode: 0o700 });
     const cli = resolve(import.meta.dir, "../../bin/hc-bot.ts");
-    const flags = { chat: "main:test thread", repo: "test repo", cwd: root, provider: "gateway", model: "test/model",
+    const flags = { chat: "main:test-thread", repo: "test repo", cwd: root, provider: "gateway", model: "test/model",
       "state-dir": config.stateDir, "config-dir": config.configDir };
     const command = [process.execPath, "run", cli, "tui", ...Object.entries(flags).flatMap(([name, value]) => ["--" + name, value])];
     const childEnv = { ...env, HERDR_BOT_TUI_BIN: binary, HERDR_BOT_TUI_FIXTURE: "inherited value",
@@ -431,7 +492,7 @@ describe("Stage 6 native Bot REPL", () => {
       );
       const legacy = await runInPty({ ...childEnv, HERDR_BOT_LEGACY_TUI: "1" });
       expect(legacy.code).toBe(0);
-      expect(legacy.output).toContain("Thread main:test thread");
+      expect(legacy.output).toContain("Thread main:test-thread");
       expect(legacy.output).toContain("Bye.");
       expect(legacy.output).not.toContain("rust-tty=");
 
@@ -440,7 +501,7 @@ describe("Stage 6 native Bot REPL", () => {
       piped.stdout.setEncoding("utf8").on("data", (data: string) => { pipedOutput += data; });
       piped.stdin.end("/exit\n");
       expect((await once(piped, "close"))[0]).toBe(0);
-      expect(pipedOutput).toContain("Thread main:test thread");
+      expect(pipedOutput).toContain("Thread main:test-thread");
       expect(pipedOutput).not.toContain("rust-tty=");
     });
 

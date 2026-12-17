@@ -7,11 +7,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use herdr_bot_core::CoreError;
 use herdr_bot_protocol::{
-    CancelChatRequest, CancelChatResponse, ChatEnsureRequest, ChatEnsureResponse,
-    ChatTurnsResponse, ContextRef, CorrectionRequest, EventsPage, HealthResponse,
-    MemoryRecallResponse, ModelSelectionPatch, OrcaBoardResponse, OrcaItemActionInput,
-    OrcaItemActionResponse, SelectModelRequest, SelectModelResponse, SendChatInput,
-    SendChatResponse, StatsResponse, SummaryResponse,
+    CancelChatRequest, CancelChatResponse, ChatClearRequest, ChatClearResponse, ChatEnsureRequest,
+    ChatEnsureResponse, ChatThreadsResponse, ChatTurnsResponse, ContextRef, CorrectionRequest,
+    EventsPage, HealthResponse, MemoryRecallResponse, ModelSelectionPatch, OrcaBoardResponse,
+    OrcaItemActionInput, OrcaItemActionResponse, SelectModelRequest, SelectModelResponse,
+    SendChatInput, SendChatResponse, StatsResponse, SummaryResponse,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -53,6 +53,8 @@ pub(crate) fn router(state: ServerState) -> Router {
         .route("/v1/chat/events", get(chat_events))
         .route("/v1/chat/turns", get(chat_turns))
         .route("/v1/chat/ensure", post(chat_ensure))
+        .route("/v1/chat/clear", post(chat_clear))
+        .route("/v1/chat/threads", get(chat_threads))
         .route("/v1/models", get(models))
         .route("/v1/models/select", post(select_model))
         .route("/v1/orca/board", get(orca_board))
@@ -151,7 +153,16 @@ impl From<CoreError> for ApiError {
     fn from(error: CoreError) -> Self {
         match error {
             CoreError::InvalidInput(message) => {
-                Self::new(StatusCode::BAD_REQUEST, "invalid_payload").with_message(message)
+                let code = ["adopt_failed", "invalid_proposal_payload", "invalid_action"]
+                    .into_iter()
+                    .find(|code| {
+                        message == *code
+                            || message
+                                .strip_prefix(code)
+                                .is_some_and(|rest| rest.starts_with(':'))
+                    })
+                    .unwrap_or("invalid_payload");
+                Self::new(StatusCode::BAD_REQUEST, code).with_message(message)
             }
             CoreError::Unauthorized => Self::new(StatusCode::UNAUTHORIZED, "unauthorized"),
             CoreError::Forbidden(message) => {
@@ -222,12 +233,22 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Params<T> {
     }
 }
 
+fn compact_api_error(error: CoreError) -> ApiError {
+    let mut api = ApiError::from(error);
+    api.message = None;
+    api
+}
+
 pub(crate) fn valid_length(value: &str, min: usize, max: usize) -> bool {
     (min..=max).contains(&value.encode_utf16().count())
 }
 
 pub(crate) fn valid_chat(value: &str) -> bool {
     valid_length(value, 1, 128)
+}
+
+pub(crate) fn valid_strict_chat_id(value: &str) -> bool {
+    valid_chat(value) && !value.chars().any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
 pub(crate) fn valid_cursor(seq: u64) -> bool {
@@ -345,6 +366,26 @@ fn limit(value: Option<usize>, default: usize, max: usize) -> ApiResult<usize> {
     }
 }
 
+fn parse_strict_positive_limit(
+    raw: Option<&str>,
+    default: usize,
+    max: usize,
+) -> ApiResult<usize> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    let mut bytes = raw.bytes();
+    let first_ok = bytes.next().is_some_and(|b| (b'1'..=b'9').contains(&b));
+    let rest_ok = bytes.all(|b| b.is_ascii_digit());
+    if !first_ok || !rest_ok {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_query"));
+    }
+    match raw.parse::<usize>() {
+        Ok(value) if (1..=max).contains(&value) => Ok(value),
+        _ => Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_query")),
+    }
+}
+
 async fn health(State(state): State<ServerState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         ok: true,
@@ -407,22 +448,23 @@ async fn chat_events(
 #[derive(Deserialize)]
 struct TurnsQuery {
     chat_id: String,
-    limit: Option<usize>,
+    limit: Option<String>,
 }
 
 async fn chat_turns(
     State(state): State<ServerState>,
     Params(query): Params<TurnsQuery>,
 ) -> ApiResult<Json<ChatTurnsResponse>> {
-    if !valid_chat(&query.chat_id) {
-        return Err(ApiError::invalid_query("chat_id"));
+    if !valid_strict_chat_id(&query.chat_id) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_query"));
     }
-    let limit = limit(query.limit, 6, 100)?;
+    let limit = parse_strict_positive_limit(query.limit.as_deref(), 6, 100)?;
     Ok(Json(
         state
             .core()
             .read_turn_snapshot(&query.chat_id, limit)
-            .await?,
+            .await
+            .map_err(compact_api_error)?,
     ))
 }
 
@@ -430,7 +472,7 @@ async fn chat_ensure(
     State(state): State<ServerState>,
     Payload(input): Payload<ChatEnsureRequest>,
 ) -> ApiResult<Json<ChatEnsureResponse>> {
-    if !valid_chat(&input.chat_id)
+    if !valid_strict_chat_id(&input.chat_id)
         || !input.bot_id.as_deref().is_none_or(valid_bot)
         || !input
             .scope_repo
@@ -442,6 +484,67 @@ async fn chat_ensure(
     let response = state.core().ensure_chat(input).await?;
     state.warm_chat(response.chat_id.clone());
     Ok(Json(response))
+}
+
+async fn chat_clear(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> ApiResult<Json<ChatClearResponse>> {
+    let input: ChatClearRequest = if body
+        .iter()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+    {
+        ChatClearRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_payload"))?
+    };
+    if !input.chat_id.as_deref().is_none_or(valid_strict_chat_id) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_payload"));
+    }
+    let chat_id = input.chat_id.as_deref().unwrap_or(DEFAULT_CHAT);
+    let response = state
+        .core()
+        .clear_chat_context(chat_id)
+        .await
+        .map_err(compact_api_error)?;
+    Ok(Json(response))
+}
+
+#[derive(Deserialize)]
+struct ThreadsQuery {
+    chat_id: Option<String>,
+    bot_id: Option<String>,
+    include_archived: Option<String>,
+}
+
+async fn chat_threads(
+    State(state): State<ServerState>,
+    Params(query): Params<ThreadsQuery>,
+) -> ApiResult<Json<ChatThreadsResponse>> {
+    if !query.chat_id.as_deref().is_none_or(valid_strict_chat_id) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_query"));
+    }
+    let bot_id = query
+        .bot_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main");
+    if !valid_bot(bot_id) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_query"));
+    }
+    let include_archived = match query.include_archived.as_deref().map(str::trim) {
+        None | Some("") | Some("0") | Some("false") => false,
+        Some("1") | Some("true") => true,
+        Some(_) => return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_query")),
+    };
+    Ok(Json(
+        state
+            .core()
+            .list_chats(bot_id, include_archived)
+            .await
+            .map_err(compact_api_error)?,
+    ))
 }
 
 #[derive(Deserialize)]

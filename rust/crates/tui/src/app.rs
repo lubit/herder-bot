@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
 use herdr_bot_protocol::{
-    CancelChatRequest, ChatEventRecord, DaemonClient, DeltaPayload, EndpointFile, ModelSelection,
-    SendChatRequest, SeqDeduplicator, TurnDonePayload, WsConnectionState, WsHandle, WsMessage,
-    spawn_ws_client,
+    BoardBotEntry, CancelChatRequest, ChatEventRecord, DaemonClient, DeltaPayload, EndpointFile,
+    ModelSelection, SendChatRequest, SeqDeduplicator, TurnDonePayload, WsConnectionState, WsHandle,
+    WsMessage, spawn_ws_client,
 };
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -16,9 +16,10 @@ use tokio::time::{MissedTickBehavior, interval};
 use uuid::Uuid;
 
 use crate::commands::{
-    AsyncEventRoute, CommandContext, CommandOutcome, execute_slash_command,
-    extract_terminal_candidates, format_history_turns, format_status_header,
-    load_projects_candidates, normalize_provider, prepare_copy_command, route_async_event,
+    AsyncEventRoute, CLEAR_CONTEXT_NOTICE, CLEAR_IN_PROGRESS_MSG, CommandContext, CommandOutcome,
+    execute_slash_command, extract_terminal_candidates, format_history_turns, format_status_header,
+    last_reply_md_from_turns, load_projects_candidates, normalize_provider, prepare_copy_command,
+    route_async_event,
 };
 use crate::editor::{ActiveCompletion, CompletionSources, InputEditor};
 use crate::inline_term::InlineTerminal;
@@ -74,6 +75,112 @@ struct ActiveTurn {
 struct KeyAction {
     started_turn: bool,
     osc52_seq: Option<String>,
+    clear_screen_redraw_header: bool,
+}
+
+fn find_bot_entry<'a>(bots: &'a [BoardBotEntry], bot_id: &str) -> Option<&'a BoardBotEntry> {
+    bots.iter()
+        .find(|entry| entry.id == bot_id)
+        .or_else(|| bots.first())
+}
+
+fn normalize_thread_scope_repo(scope_repo: Option<&str>) -> Option<String> {
+    scope_repo
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn resolve_display_repo_slug(
+    thread_scope_repo: Option<&str>,
+    fallback_repo_slug: &str,
+) -> String {
+    normalize_thread_scope_repo(thread_scope_repo)
+        .unwrap_or_else(|| fallback_repo_slug.to_string())
+}
+
+fn build_send_chat_request(
+    chat_id: &str,
+    client_msg_id: String,
+    text: &str,
+    thread_scope_repo: Option<&str>,
+    explicit_provider: &Option<String>,
+    explicit_model: &Option<String>,
+) -> SendChatRequest {
+    SendChatRequest {
+        chat_id: chat_id.to_string(),
+        client_msg_id,
+        text: text.to_string(),
+        channel: "herdr_local".to_string(),
+        scope_repo: normalize_thread_scope_repo(thread_scope_repo),
+        provider: explicit_provider.clone(),
+        model: explicit_model.clone(),
+        effort: None,
+    }
+}
+
+fn is_thread_transition_command(trimmed: &str) -> bool {
+    matches!(
+        trimmed.split_whitespace().next(),
+        Some("/switch" | "/home" | "/new" | "/clear")
+    )
+}
+
+fn should_accept_ws_event(
+    event_gen: u64,
+    active_gen: u64,
+    event: &ChatEventRecord,
+    active_chat_id: &str,
+    min_event_seq: u64,
+) -> bool {
+    event_gen == active_gen
+        && (event.chat_id.is_empty() || event.chat_id == active_chat_id)
+        && event.seq > min_event_seq
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_stale_ws_messages(
+    ws_rx: &mut mpsc::UnboundedReceiver<WsMessage>,
+    ws_state: &mut WsConnectionState,
+    client: &mut DaemonClient,
+    active_model: &mut ModelSelection,
+    active_chat_id: &str,
+    active_gen: u64,
+    min_event_seq: u64,
+) -> Vec<ChatEventRecord> {
+    let mut kept_events = Vec::new();
+    while let Ok(msg) = ws_rx.try_recv() {
+        match msg {
+            WsMessage::State(st) => {
+                *ws_state = st;
+            }
+            WsMessage::EndpointUpdated(new_ep) => {
+                if let Ok(new_client) = DaemonClient::new(new_ep) {
+                    *client = new_client;
+                }
+            }
+            WsMessage::ModelSync {
+                chat_id: synced_chat,
+                active,
+            } => {
+                if synced_chat.as_deref() == Some(active_chat_id) {
+                    *active_model = active;
+                }
+            }
+            WsMessage::Event { generation, event } => {
+                if should_accept_ws_event(
+                    generation,
+                    active_gen,
+                    &event,
+                    active_chat_id,
+                    min_event_seq,
+                ) {
+                    kept_events.push(event);
+                }
+            }
+        }
+    }
+    kept_events
 }
 
 enum CmdTaskMsg {
@@ -101,9 +208,20 @@ pub async fn run_app<W: Write>(
             (inferred_bot, fallback_seq, Vec::new())
         }
     };
+    let initial_thread = client
+        .chat_threads(Some(&bot_id), true)
+        .await
+        .ok()
+        .and_then(|resp| resp.threads.into_iter().find(|t| t.chat_id == chat_id));
+    let mut thread_scope_repo: Option<String> = match initial_thread {
+        Some(thread) => normalize_thread_scope_repo(thread.scope_repo.as_deref()),
+        None => normalize_thread_scope_repo(Some(&config.repo_slug)),
+    };
+    let mut display_repo_slug =
+        resolve_display_repo_slug(thread_scope_repo.as_deref(), &config.repo_slug);
 
     // 2. Fetch board snapshot + active model catalog for status header and completion popup.
-    let board = client.orca_board(Some(&config.repo_slug)).await.ok();
+    let board = client.orca_board(Some(&display_repo_slug)).await.ok();
     let initial_catalog = client.models(Some(&bot_id)).await.ok();
     let mut active_model = board
         .as_ref()
@@ -128,21 +246,17 @@ pub async fn run_app<W: Write>(
         .map(ToOwned::to_owned);
 
     let (initial_repos, initial_spaces) =
-        load_projects_candidates(&config.config_dir, &bot_id, &config.repo_slug);
+        load_projects_candidates(&config.config_dir, &bot_id, &display_repo_slug);
     let initial_terminals = board
         .as_ref()
         .map(|b| extract_terminal_candidates(b, &bot_id))
         .unwrap_or_default();
-    let mut last_reply_md: Option<String> = history_turns
-        .iter()
-        .rev()
-        .find(|t| t.turn_kind == "user" && t.status == "succeeded")
-        .and_then(|t| t.reply_md.as_deref())
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+    let mut last_reply_md: Option<String> = last_reply_md_from_turns(&history_turns);
 
     // 3. Connect persistent WS with 30s ping heartbeat + cursor-preserving reconnect.
     let dedup = SeqDeduplicator::new(chat_id.clone(), initial_seq);
+    let mut sub_gen: u64 = dedup.generation();
+    let mut min_event_seq: u64 = initial_seq;
     let (ws_handle, mut ws_rx) =
         spawn_ws_client(config.state_dir.clone(), endpoint, dedup.clone());
     let mut ws_state = WsConnectionState::Connecting;
@@ -155,9 +269,10 @@ pub async fn run_app<W: Write>(
         term.resize(real_w, real_h, &[], None)?;
     }
     let (w, _) = term.size();
-    let bot_entry = board
+    let board_bots: Vec<BoardBotEntry> = board
         .as_ref()
-        .and_then(|b| b.bots.iter().find(|entry| entry.id == bot_id).or_else(|| b.bots.first()));
+        .map(|b| b.bots.clone())
+        .unwrap_or_default();
     let episodes_total = board.as_ref().map(|b| b.episodes_summary.total).unwrap_or(0);
     let display_model = effective_display_model(&active_model, &explicit_provider, &explicit_model);
 
@@ -170,7 +285,7 @@ pub async fn run_app<W: Write>(
     };
 
     let mut startup_lines = format_status_header(
-        bot_entry,
+        find_bot_entry(&board_bots, &bot_id),
         &chat_id,
         &display_model,
         episodes_total,
@@ -190,6 +305,8 @@ pub async fn run_app<W: Write>(
     let mut has_conversation_history = !history_turns.is_empty();
     let mut last_ctrl_c: Option<Instant> = None;
     let mut running_cmd = false;
+    let mut switching_thread = false;
+    let mut last_thread_list: Vec<String> = Vec::new();
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<CmdTaskMsg>();
     let mut pending_commit: Vec<Line<'static>> = startup_lines;
 
@@ -262,6 +379,7 @@ pub async fn run_app<W: Write>(
                             &mut editor,
                             &completion_sources,
                             last_reply_md.as_deref(),
+                            &last_thread_list,
                             &mut active_turn,
                             &mut last_ctrl_c,
                             &mut pending_commit,
@@ -270,6 +388,8 @@ pub async fn run_app<W: Write>(
                             &ws_handle,
                             &chat_id,
                             &bot_id,
+                            &display_repo_slug,
+                            thread_scope_repo.as_deref(),
                             &config,
                             &active_model,
                             &explicit_provider,
@@ -278,10 +398,29 @@ pub async fn run_app<W: Write>(
                             has_established_session,
                             has_conversation_history,
                             &mut running_cmd,
+                            &mut switching_thread,
                             &cmd_tx,
                             width,
                             now,
                         ).await;
+                        if action.clear_screen_redraw_header {
+                            term.clear_screen()?;
+                            let disp = effective_display_model(
+                                &active_model,
+                                &explicit_provider,
+                                &explicit_model,
+                            );
+                            let mut header = format_status_header(
+                                find_bot_entry(&board_bots, &bot_id),
+                                &chat_id,
+                                &disp,
+                                episodes_total,
+                                width,
+                                config.palette,
+                            );
+                            header.append(&mut pending_commit);
+                            pending_commit = header;
+                        }
                         if let Some(seq) = action.osc52_seq {
                             term.write_raw(seq.as_bytes())?;
                         }
@@ -310,11 +449,24 @@ pub async fn run_app<W: Write>(
                             active_model = active;
                         }
                     }
-                    WsMessage::Event(record) => {
+                    WsMessage::Event {
+                        generation,
+                        event: record,
+                    } => {
+                        if !should_accept_ws_event(
+                            generation,
+                            sub_gen,
+                            &record,
+                            &chat_id,
+                            min_event_seq,
+                        ) {
+                            continue;
+                        }
                         let finished = process_chat_event(
                             &record,
                             &chat_id,
                             &bot_id,
+                            min_event_seq,
                             &mut active_turn,
                             &mut last_reply_md,
                             &mut active_model,
@@ -374,6 +526,7 @@ pub async fn run_app<W: Write>(
                     }
                     CmdTaskMsg::Finished(result) => {
                 running_cmd = false;
+                switching_thread = false;
                 match result {
                     Ok(CommandOutcome::Print(lines)) => {
                         pending_commit.extend(lines);
@@ -400,27 +553,151 @@ pub async fn run_app<W: Write>(
                         let (repos, spaces) = load_projects_candidates(
                             &config.config_dir,
                             &bot_id,
-                            &config.repo_slug,
+                            &display_repo_slug,
                         );
                         completion_sources.repos = repos;
                         completion_sources.spaces = spaces;
                         pending_commit.extend(lines);
                     }
-                    Ok(CommandOutcome::SwitchThread { chat_id: next_chat, last_seq, lines }) => {
-                        chat_id = next_chat.clone();
-                        bot_id = infer_bot_id(&chat_id);
+                    Ok(CommandOutcome::ClearContext {
+                        chat_id: cleared_chat,
+                        last_seq,
+                    }) => {
+                        let width = live_width(&term, config.poll_tty_size);
+                        term.clear_screen()?;
+                        pending_commit.clear();
+                        chat_id = cleared_chat.clone();
                         has_established_session = false;
                         has_conversation_history = false;
                         last_reply_md = None;
+                        min_event_seq = last_seq;
+                        sub_gen = ws_handle.subscribe(cleared_chat, last_seq);
+                        let post_clear_events = drain_stale_ws_messages(
+                            &mut ws_rx,
+                            &mut ws_state,
+                            &mut client,
+                            &mut active_model,
+                            &chat_id,
+                            sub_gen,
+                            min_event_seq,
+                        );
+                        let disp = effective_display_model(
+                            &active_model,
+                            &explicit_provider,
+                            &explicit_model,
+                        );
+                        pending_commit.extend(format_status_header(
+                            find_bot_entry(&board_bots, &bot_id),
+                            &chat_id,
+                            &disp,
+                            episodes_total,
+                            width,
+                            config.palette,
+                        ));
+                        pending_commit.push(Line::from(Span::styled(
+                            CLEAR_CONTEXT_NOTICE.to_string(),
+                            config.palette.dim(),
+                        )));
+                        let now = Instant::now();
+                        for ev in post_clear_events {
+                            let finished = process_chat_event(
+                                &ev,
+                                &chat_id,
+                                &bot_id,
+                                min_event_seq,
+                                &mut active_turn,
+                                &mut last_reply_md,
+                                &mut active_model,
+                                &mut explicit_provider,
+                                &mut explicit_model,
+                                &mut has_established_session,
+                                &mut pending_commit,
+                                width,
+                                config.palette,
+                                now,
+                            );
+                            if finished {
+                                term.write_raw(osc_7501("idle").as_bytes())?;
+                            }
+                        }
+                    }
+                    Ok(CommandOutcome::ThreadsListed { thread_ids, lines }) => {
+                        last_thread_list = thread_ids;
+                        pending_commit.extend(lines);
+                    }
+                    Ok(CommandOutcome::SwitchThread {
+                        chat_id: next_chat,
+                        bot_id: next_bot,
+                        scope_repo,
+                        last_seq,
+                        turns,
+                        lines,
+                    }) => {
+                        let width = live_width(&term, config.poll_tty_size);
+                        let prev_bot = bot_id.clone();
+                        chat_id = next_chat.clone();
+                        bot_id = if next_bot.is_empty() {
+                            infer_bot_id(&chat_id)
+                        } else {
+                            next_bot
+                        };
+                        if bot_id != prev_bot {
+                            last_thread_list.clear();
+                        }
+                        thread_scope_repo = normalize_thread_scope_repo(scope_repo.as_deref());
+                        display_repo_slug = resolve_display_repo_slug(
+                            thread_scope_repo.as_deref(),
+                            &config.repo_slug,
+                        );
+                        has_established_session = false;
+                        has_conversation_history = !turns.is_empty();
+                        last_reply_md = last_reply_md_from_turns(&turns);
                         let (repos, spaces) = load_projects_candidates(
                             &config.config_dir,
                             &bot_id,
-                            &config.repo_slug,
+                            &display_repo_slug,
                         );
                         completion_sources.repos = repos;
                         completion_sources.spaces = spaces;
-                        ws_handle.subscribe(next_chat, last_seq);
+                        min_event_seq = last_seq;
+                        sub_gen = ws_handle.subscribe(next_chat, last_seq);
+                        let post_switch_events = drain_stale_ws_messages(
+                            &mut ws_rx,
+                            &mut ws_state,
+                            &mut client,
+                            &mut active_model,
+                            &chat_id,
+                            sub_gen,
+                            min_event_seq,
+                        );
                         pending_commit.extend(lines);
+                        let history_lines = format_history_turns(&turns, width, config.palette);
+                        if !history_lines.is_empty() {
+                            pending_commit.push(Line::default());
+                            pending_commit.extend(history_lines);
+                        }
+                        let now = Instant::now();
+                        for ev in post_switch_events {
+                            let finished = process_chat_event(
+                                &ev,
+                                &chat_id,
+                                &bot_id,
+                                min_event_seq,
+                                &mut active_turn,
+                                &mut last_reply_md,
+                                &mut active_model,
+                                &mut explicit_provider,
+                                &mut explicit_model,
+                                &mut has_established_session,
+                                &mut pending_commit,
+                                width,
+                                config.palette,
+                                now,
+                            );
+                            if finished {
+                                term.write_raw(osc_7501("idle").as_bytes())?;
+                            }
+                        }
                     }
                     Ok(CommandOutcome::SetThinking { mode, lines }) => {
                         thinking_mode = mode;
@@ -460,7 +737,7 @@ pub async fn run_app<W: Write>(
                 }
             }
             _ = poll_ticker.tick(), if needs_poll => {
-                let cursor = dedup.last_seq();
+                let cursor = dedup.last_seq().max(min_event_seq);
                 if let Ok(page) = client.list_events(&chat_id, cursor, 200).await {
                     let now = Instant::now();
                     let width = live_width(&term, config.poll_tty_size);
@@ -468,11 +745,12 @@ pub async fn run_app<W: Write>(
                         if ev.chat_id.is_empty() {
                             ev.chat_id = chat_id.clone();
                         }
-                        if dedup.accept(&ev.chat_id, ev.seq) {
+                        if dedup.accept_with_generation(&ev.chat_id, ev.seq) == Some(sub_gen) {
                             let finished = process_chat_event(
                                 &ev,
                                 &chat_id,
                                 &bot_id,
+                                min_event_seq,
                                 &mut active_turn,
                                 &mut last_reply_md,
                                 &mut active_model,
@@ -550,6 +828,7 @@ async fn handle_key_event(
     editor: &mut InputEditor,
     completion_sources: &CompletionSources,
     last_reply_md: Option<&str>,
+    cached_threads: &[String],
     active_turn: &mut Option<ActiveTurn>,
     last_ctrl_c: &mut Option<Instant>,
     pending_commit: &mut Vec<Line<'static>>,
@@ -558,6 +837,8 @@ async fn handle_key_event(
     ws_handle: &WsHandle,
     chat_id: &str,
     bot_id: &str,
+    display_repo_slug: &str,
+    thread_scope_repo: Option<&str>,
     config: &AppConfig,
     active_model: &ModelSelection,
     explicit_provider: &Option<String>,
@@ -566,6 +847,7 @@ async fn handle_key_event(
     has_established_session: bool,
     has_conversation_history: bool,
     running_cmd: &mut bool,
+    switching_thread: &mut bool,
     cmd_tx: &mpsc::UnboundedSender<CmdTaskMsg>,
     width: usize,
     now: Instant,
@@ -573,8 +855,16 @@ async fn handle_key_event(
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-    let popup_allowed = active_turn.is_none() && !*running_cmd;
+    let popup_allowed = active_turn.is_none() && !*running_cmd && !*switching_thread;
     let input_avail = width.saturating_sub(1).saturating_sub(5).max(4);
+
+    if ctrl && key.code == KeyCode::Char('l') {
+        *last_ctrl_c = None;
+        return KeyAction {
+            clear_screen_redraw_header: true,
+            ..KeyAction::default()
+        };
+    }
 
     if ctrl && key.code == KeyCode::Char('c') {
         if active_turn.is_some() {
@@ -631,6 +921,45 @@ async fn handle_key_event(
             if popup_allowed && editor.try_accept_completion_on_enter(completion_sources) {
                 return KeyAction::default();
             }
+            let preview_trimmed = editor.text().trim();
+            if preview_trimmed.is_empty() {
+                editor.submit();
+                return KeyAction::default();
+            }
+            if !preview_trimmed.starts_with('/') {
+                if *switching_thread {
+                    pending_commit.push(Line::from(Span::styled(
+                        "正在切换线程，请稍候再发送（草稿已保留）…".to_string(),
+                        config.palette.dim(),
+                    )));
+                    return KeyAction::default();
+                }
+                if *running_cmd {
+                    pending_commit.push(Line::from(Span::styled(
+                        "命令执行中，请稍候再发送（草稿已保留）…".to_string(),
+                        config.palette.dim(),
+                    )));
+                    return KeyAction::default();
+                }
+                if active_turn.is_some() {
+                    pending_commit.push(Line::from(Span::styled(
+                        "当前回复进行中，请先等待完成或按 Ctrl+C 取消（草稿已保留）。".to_string(),
+                        config.palette.dim(),
+                    )));
+                    return KeyAction::default();
+                }
+            } else {
+                let is_local_immediate = matches!(preview_trimmed, "/stop" | "/exit" | "/quit")
+                    || preview_trimmed == "/copy"
+                    || preview_trimmed.starts_with("/copy ");
+                if !is_local_immediate && (*switching_thread || *running_cmd) {
+                    pending_commit.push(Line::from(Span::styled(
+                        "上一条命令仍在执行中，请稍候（草稿已保留）…".to_string(),
+                        config.palette.dim(),
+                    )));
+                    return KeyAction::default();
+                }
+            }
             let raw = editor.submit();
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -656,17 +985,20 @@ async fn handle_key_event(
                 return KeyAction {
                     started_turn: false,
                     osc52_seq: outcome.osc52_seq,
+                    clear_screen_redraw_header: false,
                 };
             }
+            if (trimmed == "/clear" || trimmed.starts_with("/clear ")) && active_turn.is_some() {
+                pending_commit.push(Line::from(Span::styled(
+                    CLEAR_IN_PROGRESS_MSG.to_string(),
+                    config.palette.yellow(),
+                )));
+                return KeyAction::default();
+            }
             if trimmed.starts_with('/') {
-                if *running_cmd {
-                    pending_commit.push(Line::from(Span::styled(
-                        "上一条命令仍在执行中，请稍候…".to_string(),
-                        config.palette.dim(),
-                    )));
-                    return KeyAction::default();
-                }
-                if active_turn.is_some() && !matches!(trimmed.split_whitespace().next(), Some("/thinking" | "/help")) {
+                if active_turn.is_some()
+                    && !matches!(trimmed.split_whitespace().next(), Some("/thinking" | "/help"))
+                {
                     pending_commit.push(Line::from(Span::styled(
                         "当前回复进行中，请先等待完成或输入 /stop / 按 Ctrl+C 取消。".to_string(),
                         config.palette.dim(),
@@ -674,15 +1006,21 @@ async fn handle_key_event(
                     return KeyAction::default();
                 }
                 *running_cmd = true;
+                *switching_thread = is_thread_transition_command(trimmed);
                 let ctx = CommandContext {
                     client: client.clone(),
                     chat_id: chat_id.to_string(),
                     bot_id: bot_id.to_string(),
-                    repo_slug: config.repo_slug.clone(),
+                    repo_slug: display_repo_slug.to_string(),
                     cwd: config.cwd.clone(),
                     config_dir: config.config_dir.clone(),
                     thinking_mode,
-                    active_model: effective_display_model(active_model, explicit_provider, explicit_model),
+                    active_model: effective_display_model(
+                        active_model,
+                        explicit_provider,
+                        explicit_model,
+                    ),
+                    cached_threads: cached_threads.to_vec(),
                 };
                 let cmd_line = trimmed.to_string();
                 let tx = cmd_tx.clone();
@@ -691,15 +1029,6 @@ async fn handle_key_event(
                     let res = execute_slash_command(&ctx, &cmd_line, width, palette).await;
                     let _ = tx.send(CmdTaskMsg::Finished(res));
                 });
-                return KeyAction::default();
-            }
-
-            // Regular user chat message.
-            if active_turn.is_some() {
-                pending_commit.push(Line::from(Span::styled(
-                    "当前回复进行中，请先等待完成或按 Ctrl+C 取消。".to_string(),
-                    config.palette.dim(),
-                )));
                 return KeyAction::default();
             }
 
@@ -713,16 +1042,14 @@ async fn handle_key_event(
 
             let disp = effective_display_model(active_model, explicit_provider, explicit_model);
             let client_msg_id = format!("tui-{}", Uuid::new_v4());
-            let req = SendChatRequest {
-                chat_id: chat_id.to_string(),
-                client_msg_id: client_msg_id.clone(),
-                text: trimmed.to_string(),
-                channel: "herdr_local".to_string(),
-                scope_repo: Some(config.repo_slug.clone()),
-                provider: explicit_provider.clone(),
-                model: explicit_model.clone(),
-                effort: None,
-            };
+            let req = build_send_chat_request(
+                chat_id,
+                client_msg_id.clone(),
+                trimmed,
+                thread_scope_repo,
+                explicit_provider,
+                explicit_model,
+            );
 
             let renderer = ActiveTurnRenderer::new(
                 config.palette,
@@ -758,6 +1085,7 @@ async fn handle_key_event(
             return KeyAction {
                 started_turn: true,
                 osc52_seq: None,
+                clear_screen_redraw_header: false,
             };
         }
         KeyCode::Tab => {
@@ -861,6 +1189,7 @@ fn process_chat_event(
     event: &ChatEventRecord,
     chat_id: &str,
     bot_id: &str,
+    min_event_seq: u64,
     active_turn: &mut Option<ActiveTurn>,
     last_reply_md: &mut Option<String>,
     active_model: &mut ModelSelection,
@@ -872,6 +1201,9 @@ fn process_chat_event(
     palette: Palette,
     now: Instant,
 ) -> bool {
+    if event.seq <= min_event_seq {
+        return false;
+    }
     if !event.chat_id.is_empty() && event.chat_id != chat_id {
         return false;
     }
@@ -1574,6 +1906,7 @@ mod tests {
             &mk(1, "delta", json!({"text": "```rs\nfn ok() {}\n```"})),
             "default",
             "main",
+            0,
             &mut active_turn,
             &mut last_reply_md,
             &mut active_model,
@@ -1589,6 +1922,7 @@ mod tests {
             &mk(2, "turn_done", json!({"status": "succeeded"})),
             "default",
             "main",
+            0,
             &mut active_turn,
             &mut last_reply_md,
             &mut active_model,
@@ -1634,5 +1968,480 @@ mod tests {
                 ],
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ctrl_l_clears_screen_without_resetting_state_and_clear_blocks_active_turn() {
+        let now = Instant::now();
+        let palette = Palette::new(false);
+        let sources = CompletionSources::default();
+        let model = ModelSelection::default();
+        let endpoint = EndpointFile {
+            port: 1,
+            token: "test-token".into(),
+            pid: 1,
+            generation: 1,
+        };
+        let client = DaemonClient::new(endpoint.clone()).unwrap();
+        let dedup = SeqDeduplicator::new("default", 10);
+        let (ws_handle, _ws_rx) = spawn_ws_client(PathBuf::from("/tmp"), endpoint, dedup);
+        let cfg = AppConfig {
+            chat_id: "default".into(),
+            repo_slug: "herdr-bot".into(),
+            cwd: PathBuf::from("/tmp"),
+            state_dir: PathBuf::from("/tmp"),
+            config_dir: PathBuf::from("/tmp"),
+            explicit_provider: None,
+            explicit_model: None,
+            palette,
+            poll_tty_size: false,
+        };
+
+        let mut editor = InputEditor::new();
+        editor.insert_str("草稿保留");
+        let mut active_turn = Some(ActiveTurn {
+            client_msg_id: "m1".into(),
+            turn_id: Some("t1".into()),
+            renderer: ActiveTurnRenderer::new(
+                palette,
+                ThinkingMode::Summary,
+                "codex".into(),
+                "gpt-5.4".into(),
+                true,
+                now,
+            ),
+            cancelling: false,
+            reply_buf: String::new(),
+        });
+        let mut last_ctrl_c = Some(now);
+        let mut pending = Vec::new();
+        let mut exiting = false;
+        let mut running_cmd = false;
+        let mut switching_thread = false;
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+
+        // 1. Ctrl+L requests local clear screen + header redraw while keeping editor & active_turn intact.
+        let action = handle_key_event(
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            &mut editor,
+            &sources,
+            Some("prev reply"),
+            &[],
+            &mut active_turn,
+            &mut last_ctrl_c,
+            &mut pending,
+            &mut exiting,
+            &client,
+            &ws_handle,
+            "default",
+            "main",
+            "herdr-bot",
+            Some("herdr-bot"),
+            &cfg,
+            &model,
+            &None,
+            &None,
+            ThinkingMode::Summary,
+            true,
+            true,
+            &mut running_cmd,
+            &mut switching_thread,
+            &cmd_tx,
+            80,
+            now,
+        )
+        .await;
+        assert!(action.clear_screen_redraw_header);
+        assert!(!action.started_turn);
+        assert_eq!(editor.text(), "草稿保留");
+        assert!(active_turn.is_some());
+        assert!(!exiting);
+        assert!(!running_cmd);
+
+        // 2. Typing `/clear` + Enter while a turn is active warns immediately and does NOT spawn a command.
+        editor.clear();
+        editor.insert_str("/clear");
+        let action2 = handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut editor,
+            &sources,
+            Some("prev reply"),
+            &[],
+            &mut active_turn,
+            &mut last_ctrl_c,
+            &mut pending,
+            &mut exiting,
+            &client,
+            &ws_handle,
+            "default",
+            "main",
+            "herdr-bot",
+            Some("herdr-bot"),
+            &cfg,
+            &model,
+            &None,
+            &None,
+            ThinkingMode::Summary,
+            true,
+            true,
+            &mut running_cmd,
+            &mut switching_thread,
+            &cmd_tx,
+            80,
+            now,
+        )
+        .await;
+        assert!(!action2.clear_screen_redraw_header);
+        assert!(!running_cmd);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].to_string(),
+            "Turn in progress. Run /stop first, then /clear."
+        );
+
+        // 3. During async thread switching, Enter preserves user draft and blocks sending to old chat_id.
+        active_turn = None;
+        running_cmd = true;
+        switching_thread = true;
+        editor.clear();
+        editor.insert_str("切线程后才该发的消息");
+        let action3 = handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut editor,
+            &sources,
+            None,
+            &[],
+            &mut active_turn,
+            &mut last_ctrl_c,
+            &mut pending,
+            &mut exiting,
+            &client,
+            &ws_handle,
+            "default",
+            "main",
+            "repo-b",
+            Some("repo-b"),
+            &cfg,
+            &model,
+            &None,
+            &None,
+            ThinkingMode::Summary,
+            false,
+            false,
+            &mut running_cmd,
+            &mut switching_thread,
+            &cmd_tx,
+            80,
+            now,
+        )
+        .await;
+        assert!(!action3.started_turn);
+        assert!(active_turn.is_none());
+        assert_eq!(editor.text(), "切线程后才该发的消息");
+        assert!(pending.last().unwrap().to_string().contains("草稿已保留"));
+
+        // 4. Separate display_repo_slug vs persisted thread_scope_repo:
+        //    switching to a thread with scope_repo = None keeps thread_scope_repo = None
+        //    so POST /v1/chat/send omits scope_repo instead of overwriting DB with startup config.repo_slug!
+        assert_eq!(
+            resolve_display_repo_slug(Some("target-repo"), "startup-repo"),
+            "target-repo"
+        );
+        assert_eq!(
+            resolve_display_repo_slug(Some("  "), "startup-repo"),
+            "startup-repo"
+        );
+        assert_eq!(
+            resolve_display_repo_slug(None, "startup-repo"),
+            "startup-repo"
+        );
+        assert_eq!(normalize_thread_scope_repo(None), None);
+        assert_eq!(normalize_thread_scope_repo(Some("   ")), None);
+        assert_eq!(
+            normalize_thread_scope_repo(Some("target-repo")).as_deref(),
+            Some("target-repo")
+        );
+
+        let unscoped_req = build_send_chat_request(
+            "default",
+            "m-unscoped".into(),
+            "hello home",
+            None,
+            &None,
+            &None,
+        );
+        assert_eq!(unscoped_req.scope_repo, None);
+        let unscoped_json = serde_json::to_value(&unscoped_req).unwrap();
+        assert!(
+            unscoped_json.get("scope_repo").is_none(),
+            "unscoped thread must omit scope_repo on /v1/chat/send: {unscoped_json}"
+        );
+
+        let scoped_req = build_send_chat_request(
+            "main:topic-b",
+            "m-scoped".into(),
+            "hello repo-b",
+            Some("repo-b"),
+            &None,
+            &None,
+        );
+        assert_eq!(scoped_req.scope_repo.as_deref(), Some("repo-b"));
+
+        ws_handle.shutdown();
+    }
+
+    #[test]
+    fn clear_generation_and_watermark_drop_pre_clear_queued_notifications() {
+        let now = Instant::now();
+        let palette = Palette::new(false);
+        let endpoint = EndpointFile {
+            port: 1,
+            token: "test-token".into(),
+            pid: 1,
+            generation: 1,
+        };
+        let mut client = DaemonClient::new(endpoint).unwrap();
+        let mut ws_state = WsConnectionState::Connected;
+        let mut active_model = ModelSelection::default();
+        let mut explicit_provider = None;
+        let mut explicit_model = None;
+        let mut established = false;
+        let mut pending = Vec::new();
+        let mut last_reply_md = None;
+        let mut active_turn = None;
+
+        let mk_notice = |seq: u64, text: &str| ChatEventRecord {
+            seq,
+            chat_id: "default".into(),
+            turn_id: None,
+            kind: "system_notice".into(),
+            payload: json!({ "text": text }),
+            created_at: None,
+        };
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        // Queued BEFORE /clear under generation=1 (seq 10 and even a seq 12 from old sub).
+        tx.send(WsMessage::Event {
+            generation: 1,
+            event: mk_notice(10, "old pre-clear notice"),
+        })
+        .unwrap();
+        tx.send(WsMessage::Event {
+            generation: 1,
+            event: mk_notice(12, "old generation stale notice"),
+        })
+        .unwrap();
+        // Queued AFTER /clear under generation=2 with seq == min_event_seq (11) -> also dropped.
+        tx.send(WsMessage::Event {
+            generation: 2,
+            event: mk_notice(11, "boundary seq notice"),
+        })
+        .unwrap();
+        // Legitimate POST-clear notice under generation=2 with seq 13 -> kept!
+        tx.send(WsMessage::Event {
+            generation: 2,
+            event: mk_notice(13, "fresh post-clear notice"),
+        })
+        .unwrap();
+
+        let kept = drain_stale_ws_messages(
+            &mut rx,
+            &mut ws_state,
+            &mut client,
+            &mut active_model,
+            "default",
+            2,
+            11,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].seq, 13);
+
+        // process_chat_event also directly enforces min_event_seq watermark.
+        process_chat_event(
+            &mk_notice(11, "must ignore"),
+            "default",
+            "main",
+            11,
+            &mut active_turn,
+            &mut last_reply_md,
+            &mut active_model,
+            &mut explicit_provider,
+            &mut explicit_model,
+            &mut established,
+            &mut pending,
+            80,
+            palette,
+            now,
+        );
+        assert!(pending.is_empty());
+
+        process_chat_event(
+            &kept[0],
+            "default",
+            "main",
+            11,
+            &mut active_turn,
+            &mut last_reply_md,
+            &mut active_model,
+            &mut explicit_provider,
+            &mut explicit_model,
+            &mut established,
+            &mut pending,
+            80,
+            palette,
+            now,
+        );
+        assert!(
+            pending
+                .iter()
+                .any(|l| l.to_string().contains("fresh post-clear notice"))
+        );
+    }
+
+    #[tokio::test]
+    async fn send_on_unscoped_thread_omits_scope_repo_instead_of_leaking_startup_repo() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (body_tx, mut body_rx) = mpsc::unbounded_channel::<String>();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let body_tx = body_tx.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                    let content_len = header_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_len {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let first_line = header_str.lines().next().unwrap_or("");
+                    if first_line.starts_with("POST /v1/chat/send ") {
+                        let body =
+                            String::from_utf8_lossy(&raw[header_end..header_end + content_len])
+                                .into_owned();
+                        let _ = body_tx.send(body);
+                        let resp_body = r#"{"ok":true,"turn_id":"t-unscoped"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let now = Instant::now();
+        let palette = Palette::new(false);
+        let endpoint = EndpointFile {
+            port,
+            token: "test-token".into(),
+            pid: 1,
+            generation: 1,
+        };
+        let client = DaemonClient::new(endpoint.clone()).unwrap();
+        let dedup = SeqDeduplicator::new("default", 0);
+        let (ws_handle, _ws_rx) = spawn_ws_client(PathBuf::from("/tmp"), endpoint, dedup);
+        let cfg = AppConfig {
+            chat_id: "default".into(),
+            repo_slug: "startup-repo".into(),
+            cwd: PathBuf::from("/tmp"),
+            state_dir: PathBuf::from("/tmp"),
+            config_dir: PathBuf::from("/tmp"),
+            explicit_provider: None,
+            explicit_model: None,
+            palette,
+            poll_tty_size: false,
+        };
+
+        let mut editor = InputEditor::new();
+        editor.insert_str("hello unscoped thread");
+        let mut active_turn = None;
+        let mut last_ctrl_c = None;
+        let mut pending = Vec::new();
+        let mut exiting = false;
+        let mut running_cmd = false;
+        let mut switching_thread = false;
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+
+        let action = handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut editor,
+            &CompletionSources::default(),
+            None,
+            &[],
+            &mut active_turn,
+            &mut last_ctrl_c,
+            &mut pending,
+            &mut exiting,
+            &client,
+            &ws_handle,
+            "default",
+            "main",
+            "startup-repo",
+            None, // Target thread has NULL scope_repo!
+            &cfg,
+            &ModelSelection::default(),
+            &None,
+            &None,
+            ThinkingMode::Summary,
+            false,
+            false,
+            &mut running_cmd,
+            &mut switching_thread,
+            &cmd_tx,
+            80,
+            now,
+        )
+        .await;
+        assert!(action.started_turn);
+
+        let sent_raw = tokio::time::timeout(Duration::from_secs(3), body_rx.recv())
+            .await
+            .expect("timed out waiting for /v1/chat/send")
+            .expect("missing request body");
+        let sent_json: serde_json::Value = serde_json::from_str(&sent_raw).unwrap();
+        assert_eq!(sent_json["chat_id"], "default");
+        assert_eq!(sent_json["text"], "hello unscoped thread");
+        assert!(
+            sent_json.get("scope_repo").is_none(),
+            "sending on NULL scope_repo thread must NOT leak startup-repo: {sent_json}"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv()).await;
+
+        ws_handle.shutdown();
+        server.abort();
     }
 }

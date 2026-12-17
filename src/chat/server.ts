@@ -9,7 +9,6 @@ import { BotIdSchema, type BotId } from "../core/bot-registry.ts";
 import type { ModelSelection, ModelSelectionPatchInput } from "../core/config.ts";
 import { redactJson, redactText } from "../core/redact.ts";
 import { UnknownBotError, type BotRuntimeManager } from "../daemon/bot-runtime-manager.ts";
-import { adoptCandidate } from "../evolution/autonomy.ts";
 import { buildBotSummary, computeEvolutionStats } from "../evolution/stats.ts";
 import { MemoryMcpService } from "../memory/mcp-server.ts";
 import { OrchestrationForbiddenError, WorkerDispatchSchema, type ControlPlane } from "../worker/control-plane.ts";
@@ -18,9 +17,10 @@ import {
   CannotArchiveHomeChatError, ProjectsSyncSchema, ThreadBotMismatchError,
   ThreadCloseSchema, ThreadOpenSchema, ThreadStopSchema, type ThreadManager,
 } from "../worker/thread-manager.ts";
-import { buildOrcaBoardPayload, OrcaItemActionSchema, performOrcaItemAction } from "./board-routes.ts";
+import { buildOrcaBoardPayload, OrcaItemActionSchema, performOrcaItemAction, type BoardRoutesContext, type OrcaItemActionRequest } from "./board-routes.ts";
 import type { BrainEngine, ProviderRegistry } from "./brain.ts";
 import type { HerdrLocalChannelAdapter, InboundHub } from "./channel.ts";
+import { registerChatContextRoutes } from "./routes/chat-context.ts";
 import { registerModelRoutes, selectModelForServer, type ModelRoutesDeps } from "./routes/model-routes.ts";
 import { handleStrictWorkerKeep, registerOrcaRunRoutes } from "./routes/orca-runs.ts";
 import {
@@ -41,9 +41,6 @@ const EMPTY_SUMMARY = Object.freeze({
 const ChatEnsureSchema = ChatCancelRequestSchema.pick({ chat_id: true }).extend({
   bot_id: BotIdSchema.optional(),
   scope_repo: SendChatRequestSchema.shape.scope_repo,
-});
-const ChatTurnsQuerySchema = ChatEnsureSchema.pick({ chat_id: true }).extend({
-  limit: z.coerce.number().int().min(1).max(100).default(6),
 });
 const MemoryRecallQuerySchema = z.object({
   repo_slug: z.string().min(1).max(256),
@@ -75,6 +72,7 @@ export interface HttpRoute {
   readonly auth?: EndpointAuthorization;
   readonly handler: (context: HttpRouteContext) => Response | Promise<Response>;
   readonly allowLegacyToken?: boolean;
+  readonly rawBody?: boolean;
 }
 
 export interface ChatServerOptions {
@@ -92,6 +90,7 @@ export interface ChatServerOptions {
   readonly configDir?: string;
   readonly memoryDir?: string;
   readonly secrets?: readonly string[];
+  readonly reflectionRepositories?: BoardRoutesContext["reflectionRepositories"];
   readonly controlPlane?: Pick<ControlPlane, "dispatchWorker">;
   readonly workerActions?: WorkerActionHandler;
   readonly threads?: Pick<ThreadManager, "openThread" | "stopThread" | "syncProjects" | "notify">
@@ -147,6 +146,7 @@ export class ChatServer {
   private readonly secrets?: readonly string[];
   private readonly controlPlane?: ChatServerOptions["controlPlane"];
   private readonly workerActions?: WorkerActionHandler;
+  private readonly reflectionRepositories?: BoardRoutesContext["reflectionRepositories"];
   private readonly threads?: ChatServerOptions["threads"];
   private readonly endpointPath: string;
   private readonly host: string;
@@ -178,6 +178,7 @@ export class ChatServer {
     this.secrets = options.secrets;
     this.controlPlane = options.controlPlane;
     this.workerActions = options.workerActions;
+    this.reflectionRepositories = options.reflectionRepositories;
     this.threads = options.threads;
     this.endpointPath = options.endpointPath ?? join(homedir(), ".local", "state", "herdr-bot", "endpoint.json");
     this.host = options.host ?? "127.0.0.1";
@@ -188,6 +189,7 @@ export class ChatServer {
     this.registerReadRoutes();
     this.registerMutationRoutes();
     this.registerThreadRoutes();
+    registerChatContextRoutes(this, this.store, (botId) => this.runtimes?.get(botId).brain ?? this.brain!, jsonResponse);
     this.modelRoutes = {
       store: this.store, localAdapter: this.localAdapter, db: this.db, botDir: this.botDir,
       brain: this.brain, runtimes: this.runtimes, configDir: options.configDir,
@@ -330,7 +332,7 @@ export class ChatServer {
     if (!EndpointAuthorizationMatrix[route.auth ?? "human"][principal.kind]) {
       return jsonResponse({ ok: false, error: "forbidden" }, 403);
     }
-    const body = req.method === "POST" ? await req.json().catch(() => null) : undefined;
+    const body = req.method === "POST" ? await (route.rawBody ? req.text() : req.json()).catch(() => null) : undefined;
     return route.handler({ request: req, url, principal, body });
   }
 
@@ -339,7 +341,6 @@ export class ChatServer {
     this.registerRoute({ method: "GET", path: "/v1/summary", auth: "human", allowLegacyToken: true, handler: ({ url }) => this.handleSummary(url) });
     this.registerRoute({ method: "GET", path: "/v1/orca/board", auth: "human", allowLegacyToken: true, handler: ({ url }) => this.handleOrcaBoard(url) });
     this.registerRoute({ method: "GET", path: "/v1/chat/events", auth: "human", allowLegacyToken: true, handler: ({ url }) => this.handleEvents(url) });
-    this.registerRoute({ method: "GET", path: "/v1/chat/turns", auth: "human", handler: ({ url }) => this.handleChatTurns(url) });
     this.registerRoute({ method: "GET", path: "/v1/memory/recall", auth: "human", handler: ({ url }) => this.handleMemoryRecall(url) });
   }
 
@@ -404,17 +405,6 @@ export class ChatServer {
     const events = this.store.listEventsAfter(parsed.data.chat_id, parsed.data.after_seq, parsed.data.limit);
     const last = events[events.length - 1];
     return jsonResponse({ ok: true, events, last_seq: last ? last.seq : parsed.data.after_seq });
-  }
-
-  private handleChatTurns(url: URL): Response {
-    const parsed = ChatTurnsQuerySchema.safeParse(Object.fromEntries(url.searchParams));
-    if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_query", issues: parsed.error.issues }, 400);
-    const { chat_id, limit } = parsed.data;
-    const { bot_id, last_seq, turns } = this.store.readTurnSnapshot(chat_id, limit);
-    return jsonResponse({ ok: true, chat_id, bot_id, last_seq, turns: turns.map((turn) => ({
-      turn_id: turn.turn_id, chat_id: turn.chat_id, turn_kind: turn.turn_kind, status: turn.status,
-      user_text: turn.user_text, reply_md: turn.reply_md, started_at: turn.started_at, completed_at: turn.completed_at,
-    })) });
   }
 
   private handleChatEnsure(body: unknown): Response {
@@ -525,25 +515,30 @@ export class ChatServer {
   private async handleProposalAction(body: unknown): Promise<Response> {
     const parsed = ProposalActionRequestSchema.safeParse(body);
     if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
-    const result = await this.performProposalAction(parsed.data);
-    return jsonResponse({ ok: true, result }, 200);
+    const { result, failure } = await this.performProposalAction(parsed.data);
+    return failure ?? jsonResponse({ ok: true, result });
   }
 
   private handleOrcaItemAction(body: unknown): Response {
     const parsed = OrcaItemActionSchema.safeParse(body);
     if (!parsed.success) return jsonResponse({ ok: false, error: "invalid_payload", issues: parsed.error.issues }, 400);
+    const out = this.performItemAction(parsed.data);
+    return jsonResponse(out.body, out.statusCode);
+  }
+
+  private performItemAction(input: OrcaItemActionRequest) {
     const out = performOrcaItemAction(
       {
         db: this.db, store: this.store, localAdapter: this.localAdapter,
-        botDir: this.botDir, memoryDir: this.memoryDir, secrets: this.secrets,
+        botDir: this.botDir, memoryDir: this.memoryDir, secrets: this.secrets, reflectionRepositories: this.reflectionRepositories,
       },
-      parsed.data,
+      input,
     );
     if (this.threads && out.notification) {
       const { chatId, message } = out.notification;
       void this.threads.notify(chatId, message).catch(() => undefined);
     }
-    return jsonResponse(out.body, out.statusCode);
+    return out;
   }
 
   selectModel(selection: ModelSelectionPatchInput, sourceChatId?: string, explicitBotId?: BotId): ModelSelection {
@@ -573,25 +568,13 @@ export class ChatServer {
   }
 
   private async performProposalAction(input: ProposalActionRequest) {
-    if (this.workerActions?.handleProposalAction) return this.workerActions.handleProposalAction(input);
-    if (this.db && this.memoryDir) {
-      const item = this.db.query<{ payload_json: string }>("SELECT payload_json FROM bot_items WHERE item_id = ? AND kind = 'skill_proposal'").get(input.proposal_id);
-      if (item) {
-        const parsed = z.object({ skill_slug: z.string().min(1), version: z.number().int().positive(), repo_scope: z.string().min(1).default("*") })
-          .safeParse(JSON.parse(item.payload_json));
-        if (input.action === "adopt" && parsed.success) {
-          adoptCandidate(
-            { db: this.db, memoryDir: this.memoryDir, secrets: this.secrets },
-            { skillSlug: parsed.data.skill_slug, version: parsed.data.version, repoScope: parsed.data.repo_scope },
-          );
-          this.db.run("UPDATE bot_items SET status = 'done', updated_at = ? WHERE item_id = ?", Date.now(), input.proposal_id);
-          return { proposal_id: input.proposal_id, action: input.action, accepted: true };
-        }
-        const nextStatus = input.action === "ignore" ? "canceled" : "waiting";
-        this.db.run("UPDATE bot_items SET status = ?, updated_at = ? WHERE item_id = ?", nextStatus, Date.now(), input.proposal_id);
-      }
+    if (this.workerActions?.handleProposalAction) return { result: await this.workerActions.handleProposalAction(input) };
+    if (this.db?.query("SELECT 1 FROM bot_items WHERE item_id = ? AND kind = 'skill_proposal'").get(input.proposal_id)) {
+      const action = input.action === "ignore" ? "cancel" : input.action === "edit" ? "defer" : "adopt";
+      const { body, statusCode } = this.performItemAction({ item_id: input.proposal_id, action, note: input.edited_content?.slice(0, 1000) });
+      if (statusCode !== 200) return { failure: jsonResponse(body, statusCode) };
     }
-    return { proposal_id: input.proposal_id, action: input.action, accepted: input.action !== "ignore" };
+    return { result: { proposal_id: input.proposal_id, action: input.action, accepted: input.action !== "ignore" } };
   }
 
   private handleWsOpen(ws: Bun.ServerWebSocket<WsConnData>): void {
@@ -673,7 +656,7 @@ export class ChatServer {
       if (!canWarm() || !this.store.getChat(chatId)) return;
       const brain = this.brainForChat(chatId);
       const prefix = await brain.getFrozenPrefix(chatId);
-      if (canWarm()) brain.providers.warm({ chatId, frozenPrefix: prefix.content, prefixHash: prefix.hash }, true);
+      if (canWarm()) brain.warmChatPrefix(chatId, prefix);
     }).catch(() => undefined);
   }
 
@@ -777,8 +760,9 @@ export class ChatServer {
         break;
       }
       case "proposal_action": {
-        const result = await this.performProposalAction(msg.data);
-        ws.send(JSON.stringify({ type: "proposal_action_ok", ...result }));
+        const { result, failure } = await this.performProposalAction(msg.data);
+        ws.send(JSON.stringify(failure ? { type: "error", code: "proposal_action_failed", detail: await failure.json() }
+          : { type: "proposal_action_ok", ...result }));
         break;
       }
       case "correction": {

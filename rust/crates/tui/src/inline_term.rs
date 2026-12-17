@@ -177,6 +177,21 @@ impl<W: Write> InlineTerminal<W> {
         self.writer.flush()
     }
 
+    /// Clears the visible terminal screen, moves the cursor to home (1, 1), and resets
+    /// inline viewport tracking so the next draw starts cleanly from the top.
+    pub fn clear_screen(&mut self) -> io::Result<()> {
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(SYNC_BEGIN);
+        buf.extend_from_slice(b"\x1b[2J\x1b[H");
+        buf.extend_from_slice(SYNC_END);
+        self.viewport_height = 0;
+        self.cursor_row_offset = 0;
+        self.cursor_col = 0;
+        self.prev_line_widths.clear();
+        self.writer.write_all(&buf)?;
+        self.writer.flush()
+    }
+
     fn clear_viewport_for_resize(&mut self, next_w: u16, next_h: u16, buf: &mut Vec<u8>) {
         let old_w = self.width;
         if self.viewport_height > 0 {
@@ -594,6 +609,32 @@ impl VirtualTerminal {
                             self.screen[y][x] = ' ';
                         }
                     }
+                } else if n == 2 {
+                    for y in 0..self.height {
+                        for x in 0..self.width {
+                            self.screen[y][x] = ' ';
+                        }
+                    }
+                }
+            }
+            'H' => {
+                if params.is_empty() {
+                    self.cx = 0;
+                    self.cy = 0;
+                } else {
+                    let mut parts = params.split(';');
+                    let row = parts
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .saturating_sub(1);
+                    let col = parts
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .saturating_sub(1);
+                    self.cy = row.min(self.height.saturating_sub(1));
+                    self.cx = col.min(self.width.saturating_sub(1));
                 }
             }
             'm' => {}
@@ -603,6 +644,18 @@ impl VirtualTerminal {
 
     pub(crate) fn cursor_pos(&self) -> (usize, usize) {
         (self.cx, self.cy)
+    }
+
+    pub(crate) fn screen_text(&self) -> String {
+        let mut out = Vec::new();
+        for row in &self.screen {
+            let line: String = row.iter().copied().filter(|&c| c != '\0').collect();
+            let trimmed = line.trim_end();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+        out.join("\n")
     }
 
     pub(crate) fn all_visible_text(&self) -> String {
@@ -906,5 +959,35 @@ mod tests {
         assert!(text.contains("you> line1"));
         assert!(text.contains("line2"));
         assert!(text.contains("line3"));
+    }
+
+    #[test]
+    fn clear_screen_wipes_visible_screen_and_homes_cursor_cleanly() {
+        let mut vt = VirtualTerminal::new(80, 12);
+        let mut term = InlineTerminal::new(Vec::<u8>::new(), 80, 12, false);
+        let dock = vec![Line::from("you> ")];
+
+        term.commit_and_draw(&[Line::from("old conversation line")], &dock, Some((5, 0)))
+            .unwrap();
+        vt.feed(&std::mem::take(term.writer_mut()));
+        assert!(vt.screen_text().contains("old conversation line"));
+
+        term.clear_screen().unwrap();
+        term.commit_and_draw(
+            &[
+                Line::from("Herdr Bot · main"),
+                Line::from("── Context cleared · started a fresh session (memory & running jobs kept) ──"),
+            ],
+            &dock,
+            Some((5, 0)),
+        )
+        .unwrap();
+        vt.feed(&std::mem::take(term.writer_mut()));
+
+        let screen = vt.screen_text();
+        assert!(!screen.contains("old conversation line"), "stale line survived clear_screen:\n{screen}");
+        assert!(screen.contains("Herdr Bot · main"));
+        assert!(screen.contains("Context cleared"));
+        assert!(screen.contains("you>"));
     }
 }

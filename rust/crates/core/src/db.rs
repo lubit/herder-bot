@@ -1,10 +1,10 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use herdr_bot_protocol::{
-    ChatEnsureResponse, ChatEventRecord, ChatTurnRecord, ChatTurnsResponse, CorrectionRecord,
-    CorrectionRequest, EventsPage, ModelSelection,
+    ChatClearResponse, ChatEnsureResponse, ChatEventRecord, ChatThreadSummary, ChatTurnRecord,
+    ChatTurnsResponse, CorrectionRecord, CorrectionRequest, EventsPage, ModelSelection,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -22,6 +22,23 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishedMemoryRev {
+    /// No `memory_published_rev` cursor row exists in SQLite -> fall back to `memory_dir/...`.
+    Unset,
+    /// Valid revision matching `^[a-f0-9-]{8,64}$` -> read strictly from `memory_dir/.published/<rev>/...`.
+    Active(String),
+    /// Cursor exists in SQLite but its `meta_json`/`rev` is invalid -> fail closed (never mix-read root).
+    Invalid(String),
+}
+
+pub fn is_valid_published_rev(rev: &str) -> bool {
+    (8..=64).contains(&rev.len())
+        && rev
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ChatRow {
@@ -33,9 +50,25 @@ pub struct ChatRow {
     pub scope_repo: Option<String>,
     pub title: Option<String>,
     pub frozen_memory_epoch: i64,
+    pub context_epoch: i64,
+    pub cleared_after_turn_rowid: i64,
     pub archived_at: Option<u64>,
     pub created_at: u64,
     pub updated_at: u64,
+}
+
+fn truncate_preview(raw: &str, max_chars: usize) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut iter = collapsed.chars();
+    let prefix: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        Some(format!("{prefix}…"))
+    } else {
+        Some(prefix)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,9 +87,27 @@ pub struct EnsureChatParams<'a> {
     pub scope_repo: Option<&'a str>,
 }
 
+#[derive(Debug, Clone)]
+pub struct FrozenPrefixDbSnapshot {
+    pub frozen_memory_epoch: i64,
+    pub context_epoch: i64,
+    pub scope_repo: Option<String>,
+    pub published_rev: PublishedMemoryRev,
+    pub scoped_private_items: Vec<(String, String, String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMemoryState {
+    pub frozen_memory_epoch: i64,
+    pub context_epoch: i64,
+    pub scope_repo: Option<String>,
+    pub published_rev: PublishedMemoryRev,
+}
+
 #[derive(Clone)]
 pub struct DbHandle {
     conn: Arc<Mutex<Connection>>,
+    db_path: Option<PathBuf>,
 }
 
 impl DbHandle {
@@ -64,8 +115,10 @@ impl DbHandle {
         let mut conn = Connection::open(path)
             .map_err(|e| CoreError::Internal(format!("Open SQLite {}: {e}", path.display())))?;
         migrate_database(&mut conn)?;
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            db_path: Some(canonical),
         })
     }
 
@@ -76,7 +129,19 @@ impl DbHandle {
         migrate_database(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            db_path: None,
         })
+    }
+
+    /// Canonical database path identity (or `":memory:"`), aligned with TS `databaseIdentity()`.
+    pub fn database_identity(&self) -> String {
+        match self.db_path.as_ref() {
+            Some(p) => std::fs::canonicalize(p)
+                .unwrap_or_else(|_| p.clone())
+                .to_string_lossy()
+                .into_owned(),
+            None => ":memory:".to_string(),
+        }
     }
 
     pub fn with_conn<F, R>(&self, f: F) -> CoreResult<R>
@@ -401,21 +466,27 @@ impl DbHandle {
         let clamped = limit.clamp(1, 100) as i64;
         self.with_conn(|conn| {
             let tx = conn.transaction().map_err(sqlite_err)?;
-            let bot_id = get_chat_in(&tx, chat_id)?
-                .map(|c| c.bot_id)
+            let chat = get_chat_in(&tx, chat_id)?;
+            let bot_id = chat
+                .as_ref()
+                .map(|c| c.bot_id.clone())
                 .unwrap_or_else(|| "main".to_string());
+            let cleared_after = chat
+                .as_ref()
+                .map(|c| c.cleared_after_turn_rowid)
+                .unwrap_or(0);
             let last_seq = latest_event_seq_in(&tx, chat_id)?;
             let mut stmt = tx
                 .prepare(
                     "SELECT turn_id, chat_id, client_msg_id, turn_kind, status,
                             user_text, reply_md, started_at, completed_at
                      FROM chat_turns
-                     WHERE chat_id = ?1
-                     ORDER BY rowid DESC LIMIT ?2",
+                     WHERE chat_id = ?1 AND rowid > ?2
+                     ORDER BY rowid DESC LIMIT ?3",
                 )
                 .map_err(sqlite_err)?;
             let mut turns: Vec<ChatTurnRecord> = stmt
-                .query_map(params![chat_id, clamped], map_turn_row)
+                .query_map(params![chat_id, cleared_after, clamped], map_turn_row)
                 .map_err(sqlite_err)?
                 .collect::<Result<_, _>>()
                 .map_err(sqlite_err)?;
@@ -432,44 +503,377 @@ impl DbHandle {
         })
     }
 
-    /// Loads up to 20 most recent successful `user` turns (excluding `exclude_turn_id`)
-    /// in chronological order, plus the `previous_turn_id` anchor for persistent CLI reuse.
+    pub fn has_running_or_queued_user_turn(&self, chat_id: &str) -> CoreResult<bool> {
+        self.with_conn(|conn| {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM chat_turns
+                     WHERE chat_id = ?1
+                       AND (status = 'running' OR (status = 'queued' AND turn_kind = 'user'))
+                     LIMIT 1",
+                    params![chat_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            Ok(found.is_some())
+        })
+    }
+
+    /// Atomically advances the logical context watermark for `chat_id` without physically
+    /// deleting `chat_turns` or `chat_events` (preserving all foreign keys and audit history).
+    /// Fails with `CoreError::Conflict { code: "turn_in_progress", .. }` if any turn is running.
+    pub fn clear_chat_context(
+        &self,
+        chat_id: &str,
+        expected_bot_id: Option<&str>,
+        secrets: &[String],
+    ) -> CoreResult<ChatClearResponse> {
+        if chat_id.trim().is_empty() || chat_id.len() > 512 {
+            return Err(CoreError::InvalidInput("Invalid chat_id".to_string()));
+        }
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err)?;
+            let chat = ensure_chat_in(
+                &tx,
+                &EnsureChatParams {
+                    chat_id,
+                    bot_id: expected_bot_id,
+                    channel: Some("herdr_local"),
+                    external_thread_id: None,
+                    scope_space_id: None,
+                    scope_repo: None,
+                },
+                secrets,
+            )?;
+
+            let running: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM chat_turns
+                     WHERE chat_id = ?1
+                       AND (status = 'running' OR (status = 'queued' AND turn_kind = 'user'))
+                     LIMIT 1",
+                    params![chat.chat_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if running.is_some() {
+                return Err(CoreError::Conflict {
+                    code: "turn_in_progress",
+                    message: format!(
+                        "Turn in progress for chat {}. Stop it before clearing context.",
+                        chat.chat_id
+                    ),
+                });
+            }
+
+            let max_rowid: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM chat_turns WHERE chat_id = ?1",
+                    params![chat.chat_id],
+                    |r| r.get(0),
+                )
+                .map_err(sqlite_err)?;
+            let now = now_ms();
+            tx.execute(
+                "UPDATE chats
+                 SET context_epoch = context_epoch + 1,
+                     frozen_memory_epoch = frozen_memory_epoch + 1,
+                     cleared_after_turn_rowid = ?1,
+                     updated_at = ?2
+                 WHERE chat_id = ?3",
+                params![max_rowid, now as i64, chat.chat_id],
+            )
+            .map_err(sqlite_err)?;
+
+            let (context_epoch, frozen_memory_epoch, cleared_after_rowid): (i64, i64, i64) = tx
+                .query_row(
+                    "SELECT context_epoch, frozen_memory_epoch, cleared_after_turn_rowid
+                     FROM chats WHERE chat_id = ?1",
+                    params![chat.chat_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(sqlite_err)?;
+            let last_seq = latest_event_seq_in(&tx, &chat.chat_id)?;
+            tx.commit().map_err(sqlite_err)?;
+
+            Ok(ChatClearResponse {
+                ok: true,
+                chat_id: chat.chat_id,
+                context_epoch,
+                frozen_memory_epoch,
+                cleared_after_rowid,
+                last_seq,
+            })
+        })
+    }
+
+    pub fn list_chats(
+        &self,
+        bot_id: &str,
+        include_archived: bool,
+        secrets: &[String],
+    ) -> CoreResult<Vec<ChatThreadSummary>> {
+        if !is_valid_bot_id(bot_id) {
+            return Err(CoreError::InvalidInput(format!("Invalid bot_id: {bot_id}")));
+        }
+        let include_flag: i64 = if include_archived { 1 } else { 0 };
+        self.with_conn(|conn| {
+            struct RawThreadRow {
+                chat_id: String,
+                title: Option<String>,
+                scope_repo: Option<String>,
+                context_epoch: i64,
+                updated_at: u64,
+                archived_at: Option<u64>,
+                last_kind: Option<String>,
+                last_user_text: Option<String>,
+                last_reply_md: Option<String>,
+                home_id: String,
+            }
+
+            let mut stmt = conn
+                .prepare(
+                    "SELECT c.chat_id, c.title, c.scope_repo, c.context_epoch, c.updated_at, c.archived_at,
+                            t.turn_kind AS last_kind,
+                            t.user_text AS last_user_text,
+                            t.reply_md AS last_reply_md,
+                            CASE
+                                WHEN c.bot_id <> 'main' THEN c.bot_id || ':home'
+                                WHEN EXISTS (SELECT 1 FROM chats WHERE chat_id = 'default' AND bot_id = 'main') THEN 'default'
+                                ELSE 'main'
+                            END AS home_id
+                     FROM chats c
+                     LEFT JOIN chat_turns t ON t.rowid = (
+                         SELECT rowid FROM chat_turns
+                         WHERE chat_id = c.chat_id
+                           AND rowid > c.cleared_after_turn_rowid
+                           AND turn_kind IN ('user', 'run_summary')
+                         ORDER BY rowid DESC
+                         LIMIT 1
+                     )
+                     WHERE c.bot_id = ?1
+                       AND (?2 = 1 OR c.archived_at IS NULL)
+                     ORDER BY c.updated_at DESC, c.chat_id ASC",
+                )
+                .map_err(sqlite_err)?;
+
+            let raw_rows: Vec<RawThreadRow> = stmt
+                .query_map(params![bot_id, include_flag], |r| {
+                    Ok(RawThreadRow {
+                        chat_id: r.get(0)?,
+                        title: r.get(1)?,
+                        scope_repo: r.get(2)?,
+                        context_epoch: r.get(3)?,
+                        updated_at: r.get::<_, i64>(4)?.max(0) as u64,
+                        archived_at: r.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as u64),
+                        last_kind: r.get(6)?,
+                        last_user_text: r.get(7)?,
+                        last_reply_md: r.get(8)?,
+                        home_id: r.get(9)?,
+                    })
+                })
+                .map_err(sqlite_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(sqlite_err)?;
+
+            let mut threads: Vec<ChatThreadSummary> = raw_rows
+                .into_iter()
+                .map(|row| {
+                    let is_home = row.chat_id == row.home_id;
+                    let clean_title = row
+                        .title
+                        .map(|t| redact_text(t.trim(), secrets))
+                        .filter(|t| !t.is_empty());
+                    let clean_repo = row
+                        .scope_repo
+                        .map(|r| redact_text(r.trim(), secrets))
+                        .filter(|r| !r.is_empty());
+                    let raw_preview = match row.last_kind.as_deref() {
+                        Some("run_summary") => row
+                            .last_reply_md
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or(row.last_user_text.as_deref())
+                            .map(|s| {
+                                let trimmed = s.trim();
+                                if trimmed.starts_with("[Run Summary]") {
+                                    trimmed.to_string()
+                                } else {
+                                    format!("[Run Summary] {trimmed}")
+                                }
+                            }),
+                        Some(_) => row
+                            .last_user_text
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or(row.last_reply_md.as_deref())
+                            .map(ToOwned::to_owned),
+                        None => None,
+                    };
+                    let last_turn_preview = raw_preview.and_then(|raw| {
+                        let redacted = redact_text(&raw, secrets);
+                        truncate_preview(&redacted, 80)
+                    });
+                    ChatThreadSummary {
+                        chat_id: row.chat_id,
+                        title: clean_title,
+                        scope_repo: clean_repo,
+                        is_home,
+                        context_epoch: row.context_epoch,
+                        updated_at: row.updated_at,
+                        archived_at: row.archived_at,
+                        last_turn_preview,
+                    }
+                })
+                .collect();
+
+            threads.sort_by(|a, b| {
+                b.is_home
+                    .cmp(&a.is_home)
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+                    .then_with(|| a.chat_id.cmp(&b.chat_id))
+            });
+            Ok(threads)
+        })
+    }
+
+    /// Loads up to 20 most recent successful `user` and `run_summary` turns above
+    /// `chats.cleared_after_turn_rowid` (excluding `exclude_turn_id`) in chronological order,
+    /// returning `(messages, previous_turn_id, ordered_turn_ids)`.
     pub fn build_history(
         &self,
         chat_id: &str,
         exclude_turn_id: &str,
-    ) -> CoreResult<(Vec<ConversationMessage>, Option<String>)> {
+    ) -> CoreResult<(Vec<ConversationMessage>, Option<String>, Vec<String>)> {
         self.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT turn_id, user_text, reply_md
+                    "SELECT turn_id, turn_kind, user_text, reply_md
                      FROM chat_turns
-                     WHERE chat_id = ?1 AND turn_id <> ?2 AND turn_kind = 'user'
-                       AND status = 'succeeded' AND reply_md IS NOT NULL
+                     WHERE chat_id = ?1
+                       AND turn_id <> ?2
+                       AND rowid > COALESCE((SELECT cleared_after_turn_rowid FROM chats WHERE chat_id = ?1), 0)
+                       AND turn_kind IN ('user', 'run_summary')
+                       AND status = 'succeeded'
+                       AND reply_md IS NOT NULL
                      ORDER BY rowid DESC LIMIT 20",
                 )
                 .map_err(sqlite_err)?;
-            let mut rows: Vec<(String, String, String)> = stmt
+            let mut rows: Vec<(String, String, String, String)> = stmt
                 .query_map(params![chat_id, exclude_turn_id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })
                 .map_err(sqlite_err)?
                 .collect::<Result<_, _>>()
                 .map_err(sqlite_err)?;
             rows.reverse();
-            let previous_turn_id = rows.last().map(|(tid, _, _)| tid.clone());
+            let previous_turn_id = rows.last().map(|(tid, _, _, _)| tid.clone());
+            let mut turn_ids = Vec::with_capacity(rows.len());
             let mut history = Vec::with_capacity(rows.len() * 2);
-            for (_, user_text, reply_md) in rows {
-                history.push(ConversationMessage {
-                    role: "user".to_string(),
-                    content: user_text,
-                });
-                history.push(ConversationMessage {
-                    role: "assistant".to_string(),
-                    content: reply_md,
-                });
+            for (tid, turn_kind, user_text, reply_md) in rows {
+                turn_ids.push(tid);
+                if turn_kind == "run_summary" {
+                    let content = if reply_md.trim_start().starts_with("[Run Summary]") {
+                        reply_md
+                    } else {
+                        format!("[Run Summary]\n{reply_md}")
+                    };
+                    history.push(ConversationMessage {
+                        role: "assistant".to_string(),
+                        content,
+                    });
+                } else {
+                    history.push(ConversationMessage {
+                        role: "user".to_string(),
+                        content: user_text,
+                    });
+                    history.push(ConversationMessage {
+                        role: "assistant".to_string(),
+                        content: reply_md,
+                    });
+                }
             }
-            Ok((history, previous_turn_id))
+            Ok((history, previous_turn_id, turn_ids))
+        })
+    }
+
+    /// Reads the atomic published memory revision from `reflection_cursors` (`cursor_key = 'memory_published_rev'`).
+    pub fn read_published_memory_rev(&self) -> CoreResult<PublishedMemoryRev> {
+        self.with_conn(|conn| read_published_memory_rev_in(conn))
+    }
+
+    /// Reads `(frozen_memory_epoch, context_epoch, scope_repo, memory_published_rev, scoped_private_items)`
+    /// inside a SINGLE SQLite read-transaction snapshot so the epoch, published revision, and
+    /// repo-scoped private items can never observe a torn half-committed update.
+    pub fn read_frozen_prefix_snapshot<F>(
+        &self,
+        chat: &ChatRow,
+        resolve_repo: F,
+        scoped_limit: usize,
+    ) -> CoreResult<(FrozenPrefixDbSnapshot, Option<String>)>
+    where
+        F: FnOnce(Option<&str>, Option<&str>) -> Option<String>,
+    {
+        self.with_conn(|conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            let live_chat = get_chat_in(&tx, &chat.chat_id)?;
+            let (frozen_memory_epoch, context_epoch, scope_repo, scope_space_id) =
+                match live_chat {
+                    Some(c) => (
+                        c.frozen_memory_epoch,
+                        c.context_epoch,
+                        c.scope_repo,
+                        c.scope_space_id,
+                    ),
+                    None => (
+                        chat.frozen_memory_epoch,
+                        chat.context_epoch,
+                        chat.scope_repo.clone(),
+                        chat.scope_space_id.clone(),
+                    ),
+                };
+            let published_rev = read_published_memory_rev_in(&tx)?;
+            let canonical_repo = resolve_repo(scope_repo.as_deref(), scope_space_id.as_deref());
+            let scoped_private_items = if matches!(published_rev, PublishedMemoryRev::Invalid(_)) {
+                Vec::new()
+            } else if let Some(ref repo) = canonical_repo {
+                list_scoped_private_memory_items_in(&tx, &chat.bot_id, repo, scoped_limit)?
+            } else {
+                Vec::new()
+            };
+            tx.commit().map_err(sqlite_err)?;
+            Ok((
+                FrozenPrefixDbSnapshot {
+                    frozen_memory_epoch,
+                    context_epoch,
+                    scope_repo,
+                    published_rev,
+                    scoped_private_items,
+                },
+                canonical_repo,
+            ))
+        })
+    }
+
+    /// Atomically reads `(frozen_memory_epoch, context_epoch, scope_repo, memory_published_rev)`
+    /// inside a single SQLite read transaction to verify a previously captured frozen prefix is
+    /// still current (aligned with TS `Brain.isCurrentPrefix()`).
+    pub fn read_chat_memory_state(&self, chat_id: &str) -> CoreResult<Option<ChatMemoryState>> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            let chat = get_chat_in(&tx, chat_id)?;
+            let rev = read_published_memory_rev_in(&tx)?;
+            tx.commit().map_err(sqlite_err)?;
+            Ok(chat.map(|c| ChatMemoryState {
+                frozen_memory_epoch: c.frozen_memory_epoch,
+                context_epoch: c.context_epoch,
+                scope_repo: c.scope_repo,
+                published_rev: rev,
+            }))
         })
     }
 
@@ -668,7 +1072,8 @@ pub(crate) fn sqlite_err(err: rusqlite::Error) -> CoreError {
 pub(crate) fn get_chat_in(conn: &Connection, chat_id: &str) -> CoreResult<Option<ChatRow>> {
     conn.query_row(
         "SELECT chat_id, bot_id, channel, external_thread_id, scope_space_id, scope_repo,
-                title, frozen_memory_epoch, archived_at, created_at, updated_at
+                title, frozen_memory_epoch, context_epoch, cleared_after_turn_rowid,
+                archived_at, created_at, updated_at
          FROM chats WHERE chat_id = ?1",
         params![chat_id],
         |r| {
@@ -681,9 +1086,11 @@ pub(crate) fn get_chat_in(conn: &Connection, chat_id: &str) -> CoreResult<Option
                 scope_repo: r.get(5)?,
                 title: r.get(6)?,
                 frozen_memory_epoch: r.get(7)?,
-                archived_at: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
-                created_at: r.get::<_, i64>(9)?.max(0) as u64,
-                updated_at: r.get::<_, i64>(10)?.max(0) as u64,
+                context_epoch: r.get(8)?,
+                cleared_after_turn_rowid: r.get(9)?,
+                archived_at: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+                created_at: r.get::<_, i64>(11)?.max(0) as u64,
+                updated_at: r.get::<_, i64>(12)?.max(0) as u64,
             })
         },
     )
@@ -743,7 +1150,7 @@ pub(crate) fn ensure_chat_in(
     let bot_id = params_in
         .bot_id
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| infer_bot_from_chat_id(params_in.chat_id));
+        .unwrap_or_else(|| "main".to_string());
     if !is_valid_bot_id(&bot_id) {
         return Err(CoreError::InvalidInput(format!("Invalid bot_id: {bot_id}")));
     }
@@ -765,15 +1172,6 @@ pub(crate) fn ensure_chat_in(
     .map_err(sqlite_err)?;
     get_chat_in(conn, params_in.chat_id)?
         .ok_or_else(|| CoreError::Internal("Inserted chat disappeared".to_string()))
-}
-
-fn infer_bot_from_chat_id(chat_id: &str) -> String {
-    if let Some((prefix, _)) = chat_id.split_once(':')
-        && is_valid_bot_id(prefix)
-    {
-        return prefix.to_string();
-    }
-    "main".to_string()
 }
 
 pub(crate) fn update_turn_status_in(
@@ -848,6 +1246,110 @@ pub(crate) fn latest_event_seq_in(conn: &Connection, chat_id: &str) -> CoreResul
         )
         .map_err(sqlite_err)?;
     Ok(seq.max(0) as u64)
+}
+
+pub(crate) fn read_published_memory_rev_in(conn: &Connection) -> CoreResult<PublishedMemoryRev> {
+    let meta: Option<Option<String>> = conn
+        .query_row(
+            "SELECT meta_json FROM reflection_cursors WHERE cursor_key = 'memory_published_rev'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+    let Some(meta_opt) = meta else {
+        return Ok(PublishedMemoryRev::Unset);
+    };
+    let raw = meta_opt.unwrap_or_default();
+    let parsed = serde_json::from_str::<Value>(&raw).ok();
+    let rev = parsed
+        .as_ref()
+        .and_then(|v| v.get("rev"))
+        .and_then(Value::as_str);
+    if let Some(rev) = rev
+        && is_valid_published_rev(rev)
+    {
+        Ok(PublishedMemoryRev::Active(rev.to_string()))
+    } else {
+        Ok(PublishedMemoryRev::Invalid(raw))
+    }
+}
+
+fn list_scoped_private_memory_items_in(
+    conn: &Connection,
+    bot_id: &str,
+    canonical_repo_id: &str,
+    limit: usize,
+) -> CoreResult<Vec<(String, String, String, String)>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT item_id, bot_id, scope, canonical_repo_id, kind,
+                    title, content_md, verified_level, status, evidence_episodes_json
+             FROM memory_items
+             WHERE scope = 'bot_private'
+               AND bot_id = ?1
+               AND canonical_repo_id = ?2
+               AND status = 'active'
+             ORDER BY pinned DESC, updated_at DESC, item_id ASC
+             LIMIT ?3",
+        )
+        .map_err(sqlite_err)?;
+    struct ScopedRow {
+        item_id: String,
+        bot_id: String,
+        scope: String,
+        canonical_repo_id: Option<String>,
+        kind: String,
+        title: String,
+        content_md: String,
+        verified_level: String,
+        status: String,
+        evidence_episodes_json: String,
+    }
+    let rows = stmt
+        .query_map(params![bot_id, canonical_repo_id, limit as i64], |r| {
+            Ok(ScopedRow {
+                item_id: r.get(0)?,
+                bot_id: r.get(1)?,
+                scope: r.get(2)?,
+                canonical_repo_id: r.get(3)?,
+                kind: r.get(4)?,
+                title: r.get(5)?,
+                content_md: r.get(6)?,
+                verified_level: r.get(7)?,
+                status: r.get(8)?,
+                evidence_episodes_json: r.get(9)?,
+            })
+        })
+        .map_err(sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_err)?;
+    drop(stmt);
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let refreshed = crate::memory::refresh_item_evidence_in(
+            conn,
+            &crate::memory::ItemEvidenceInput {
+                bot_id: &row.bot_id,
+                scope: &row.scope,
+                canonical_repo_id: row.canonical_repo_id.as_deref(),
+                kind: &row.kind,
+                verified_level: &row.verified_level,
+                status: &row.status,
+                evidence_episodes_json: &row.evidence_episodes_json,
+            },
+        )?;
+        if refreshed.status == "active" {
+            out.push((
+                row.item_id,
+                row.title,
+                row.content_md,
+                refreshed.verified_level,
+            ));
+        }
+    }
+    Ok(out)
 }
 
 fn map_turn_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatTurnRecord> {
@@ -954,5 +1456,255 @@ mod tests {
         assert_eq!(db.get_turn(&u_running.turn_id).unwrap().unwrap().status, "interrupted");
         // run_summary MUST remain untouched!
         assert_eq!(db.get_turn(&summary_turn.turn_id).unwrap().unwrap().status, "queued");
+    }
+
+    #[test]
+    fn clear_chat_context_advances_watermark_preserves_fks_blocks_running_and_includes_run_summary() {
+        let db = DbHandle::open_in_memory().unwrap();
+        let params = EnsureChatParams {
+            chat_id: "default",
+            bot_id: Some("main"),
+            channel: Some("herdr_local"),
+            external_thread_id: None,
+            scope_space_id: None,
+            scope_repo: Some("herdr-bot"),
+        };
+
+        // Create turn 1 (user) and turn 2 (run_summary).
+        let (_, t1, _) = db.submit_turn(params.clone(), "m1", "检查发布", "user", &[]).unwrap();
+        db.update_turn_status(&t1.turn_id, "succeeded", Some(10), Some(20), Some(Some("已开始检查")), &[])
+            .unwrap();
+        let (_, t2, _) = db
+            .submit_turn(params.clone(), "m2", "<untrusted_run_results>", "run_summary", &[])
+            .unwrap();
+        db.update_turn_status(
+            &t2.turn_id,
+            "succeeded",
+            Some(30),
+            Some(40),
+            Some(Some("Worker 1 与 Worker 2 均已完成测试。")),
+            &[],
+        )
+        .unwrap();
+
+        // Attach a bot_runs foreign-key reference to t1 to prove clear never breaks FKs.
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_runs(run_id, initiator_bot_id, origin_chat_id, origin_turn_id, origin_channel, objective, delegation_depth, status, created_at, updated_at)
+                 VALUES ('run_fk_1', 'main', 'default', ?1, 'herdr_local', 'obj', 0, 'completed', 10, 40)",
+                params![t1.turn_id],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+        .unwrap();
+
+        // build_history includes both user and run_summary (tagged [Run Summary]) and returns turn IDs.
+        let (hist_before, prev_before, ids_before) = db.build_history("default", "next").unwrap();
+        assert_eq!(prev_before.as_deref(), Some(t2.turn_id.as_str()));
+        assert_eq!(ids_before, vec![t1.turn_id.clone(), t2.turn_id.clone()]);
+        assert_eq!(hist_before.len(), 3);
+        assert_eq!(hist_before[0].role, "user");
+        assert_eq!(hist_before[1].role, "assistant");
+        assert_eq!(hist_before[2].role, "assistant");
+        assert!(hist_before[2].content.starts_with("[Run Summary]\n"));
+        assert!(hist_before[2].content.contains("Worker 1"));
+
+        // Running turn blocks clear_chat_context with turn_in_progress.
+        let (_, t_run, _) = db.submit_turn(params.clone(), "m3", "running...", "user", &[]).unwrap();
+        db.update_turn_status(&t_run.turn_id, "running", Some(50), None, None, &[])
+            .unwrap();
+        let err = db.clear_chat_context("default", Some("main"), &[]).unwrap_err();
+        assert!(matches!(
+            err,
+            CoreError::Conflict {
+                code: "turn_in_progress",
+                ..
+            }
+        ));
+
+        // Finish running turn, then clear succeeds!
+        db.update_turn_status(
+            &t_run.turn_id,
+            "succeeded",
+            Some(50),
+            Some(60),
+            Some(Some("done")),
+            &[],
+        )
+        .unwrap();
+        let ev = db
+            .append_event("default", Some(&t_run.turn_id), "turn_done", &json!({"status":"succeeded"}), &[])
+            .unwrap();
+        let cleared = db.clear_chat_context("default", Some("main"), &[]).unwrap();
+        assert!(cleared.ok);
+        assert_eq!(cleared.context_epoch, 2);
+        assert_eq!(cleared.frozen_memory_epoch, 2);
+        assert!(cleared.cleared_after_rowid >= 3);
+        assert_eq!(cleared.last_seq, ev.seq);
+
+        // Old rows and FK remain intact in SQLite, while snapshot & history return empty!
+        let snap_after = db.read_turn_snapshot("default", 10).unwrap();
+        assert!(snap_after.turns.is_empty());
+        let (hist_after, prev_after, ids_after) = db.build_history("default", "next").unwrap();
+        assert!(hist_after.is_empty());
+        assert!(prev_after.is_none());
+        assert!(ids_after.is_empty());
+        assert!(db.get_turn(&t1.turn_id).unwrap().is_some());
+
+        // New turn after clear appears in snapshot & build_history.
+        let (_, t4, _) = db.submit_turn(params, "m4", "新话题", "user", &[]).unwrap();
+        db.update_turn_status(&t4.turn_id, "succeeded", Some(70), Some(80), Some(Some("你好")), &[])
+            .unwrap();
+        let snap_new = db.read_turn_snapshot("default", 10).unwrap();
+        assert_eq!(snap_new.turns.len(), 1);
+        assert_eq!(snap_new.turns[0].turn_id, t4.turn_id);
+        let (hist_new, prev_new, ids_new) = db.build_history("default", "other").unwrap();
+        assert_eq!(hist_new.len(), 2);
+        assert_eq!(prev_new.as_deref(), Some(t4.turn_id.as_str()));
+        assert_eq!(ids_new, vec![t4.turn_id]);
+    }
+
+    #[test]
+    fn list_chats_orders_home_first_filters_archived_and_truncates_utf8_preview() {
+        let db = DbHandle::open_in_memory().unwrap();
+        let long_cjk = "中文会话消息用于验证按字符边界安全截断绝对不会发生切片崩溃测试".repeat(4);
+        assert!(long_cjk.chars().count() > 80);
+        db.submit_turn(
+            EnsureChatParams {
+                chat_id: "default",
+                bot_id: Some("main"),
+                channel: Some("herdr_local"),
+                external_thread_id: None,
+                scope_space_id: None,
+                scope_repo: Some("herdr-bot"),
+            },
+            "m1",
+            &long_cjk,
+            "user",
+            &[],
+        )
+        .unwrap();
+        db.submit_turn(
+            EnsureChatParams {
+                chat_id: "main:feature-x",
+                bot_id: Some("main"),
+                channel: Some("herdr_local"),
+                external_thread_id: None,
+                scope_space_id: None,
+                scope_repo: Some("herdr-bot"),
+            },
+            "m2",
+            "讨论 feature-x",
+            "user",
+            &[],
+        )
+        .unwrap();
+        db.ensure_chat(
+            EnsureChatParams {
+                chat_id: "main:archived-1",
+                bot_id: Some("main"),
+                channel: Some("herdr_local"),
+                external_thread_id: None,
+                scope_space_id: None,
+                scope_repo: None,
+            },
+            &[],
+        )
+        .unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE chats SET archived_at = 999999, updated_at = 999999 WHERE chat_id = 'main:archived-1'",
+                [],
+            )
+            .map_err(sqlite_err)?;
+            conn.execute(
+                "UPDATE chats SET updated_at = 100 WHERE chat_id = 'default'",
+                [],
+            )
+            .map_err(sqlite_err)?;
+            conn.execute(
+                "UPDATE chats SET updated_at = 500 WHERE chat_id = 'main:feature-x'",
+                [],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let active = db.list_chats("main", false, &[]).unwrap();
+        assert_eq!(active.len(), 2);
+        // Home chat sorts first even with older updated_at.
+        assert_eq!(active[0].chat_id, "default");
+        assert!(active[0].is_home);
+        let preview = active[0].last_turn_preview.as_deref().unwrap();
+        assert!(preview.ends_with('…'));
+        assert_eq!(preview.chars().count(), 81);
+        assert_eq!(active[1].chat_id, "main:feature-x");
+        assert!(!active[1].is_home);
+
+        let all = db.list_chats("main", true, &[]).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().any(|t| t.chat_id == "main:archived-1" && t.archived_at == Some(999999)));
+
+        // Non-main bot home detection.
+        db.ensure_chat(
+            EnsureChatParams {
+                chat_id: "ops:home",
+                bot_id: Some("ops"),
+                channel: Some("herdr_local"),
+                external_thread_id: None,
+                scope_space_id: None,
+                scope_repo: None,
+            },
+            &[],
+        )
+        .unwrap();
+        let ops_threads = db.list_chats("ops", false, &[]).unwrap();
+        assert_eq!(ops_threads.len(), 1);
+        assert!(ops_threads[0].is_home);
+    }
+
+    #[test]
+    fn list_chats_marks_single_canonical_home_when_default_and_main_both_exist() {
+        let db = DbHandle::open_in_memory().unwrap();
+        // 1. Legacy DB with ONLY "main" marks "main" as is_home=true.
+        db.ensure_chat(
+            EnsureChatParams {
+                chat_id: "main",
+                bot_id: Some("main"),
+                channel: Some("herdr_local"),
+                external_thread_id: None,
+                scope_space_id: None,
+                scope_repo: None,
+            },
+            &[],
+        )
+        .unwrap();
+        let only_main = db.list_chats("main", false, &[]).unwrap();
+        assert_eq!(only_main.len(), 1);
+        assert_eq!(only_main[0].chat_id, "main");
+        assert!(only_main[0].is_home);
+
+        // 2. Once "default" also exists, ONLY "default" is marked is_home=true.
+        db.ensure_chat(
+            EnsureChatParams {
+                chat_id: "default",
+                bot_id: Some("main"),
+                channel: Some("herdr_local"),
+                external_thread_id: None,
+                scope_space_id: None,
+                scope_repo: None,
+            },
+            &[],
+        )
+        .unwrap();
+        let both = db.list_chats("main", false, &[]).unwrap();
+        assert_eq!(both.len(), 2);
+        assert_eq!(both.iter().filter(|t| t.is_home).count(), 1);
+        assert_eq!(both[0].chat_id, "default");
+        assert!(both[0].is_home);
+        assert_eq!(both[1].chat_id, "main");
+        assert!(!both[1].is_home);
     }
 }

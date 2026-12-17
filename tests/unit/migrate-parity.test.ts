@@ -9,6 +9,7 @@ import { HerdrLocalChannelAdapter, InboundHub } from "../../src/chat/channel.ts"
 import { InMemoryChatStore, SqliteChatStore } from "../../src/chat/contracts.ts";
 import { ChatServer } from "../../src/chat/server.ts";
 import { ChatLedger, openDatabase } from "../../src/core/db.ts";
+import { migrateDatabase } from "../../src/core/migrate.ts";
 import { acquireDaemonLock } from "../../src/daemon/lock.ts";
 
 function schemaSnapshot(db: Database) {
@@ -18,7 +19,10 @@ function schemaSnapshot(db: Database) {
   return tables.map(({ name }) => ({
     name,
     columns: db.query("SELECT * FROM pragma_table_info(?) ORDER BY cid").all(name),
-    indexes: db.query("SELECT * FROM pragma_index_list(?) ORDER BY name").all(name),
+    indexes: db.query<{ name: string }>("SELECT * FROM pragma_index_list(?) ORDER BY name").all(name).map((index) => ({
+      ...index, columns: db.query("SELECT * FROM pragma_index_info(?) ORDER BY seqno").all(index.name),
+    })),
+    foreignKeys: db.query("SELECT * FROM pragma_foreign_key_list(?) ORDER BY id, seq").all(name),
   }));
 }
 
@@ -98,6 +102,7 @@ test("migration backfills immutable Bot ownership and preserves legacy history",
         legacy: "main",
       });
       expect(store.getChat("prefix:home")?.archived_at).toBe(9);
+      expect(store.getChat("prefix:home")).toMatchObject({ context_epoch: 1, cleared_after_turn_rowid: 0 });
       expect(db.query("SELECT title FROM chats WHERE chat_id = 'prefix:home'").get()).toEqual({ title: "Legacy title" });
       expect(db.query(`
         SELECT provider, model, native_session_id, terminal_name, status, created_at, updated_at
@@ -131,6 +136,63 @@ test("migration backfills immutable Bot ownership and preserves legacy history",
       expect(store.listEventsAfter("prefix:home", 0)).toEqual([]);
     } finally { reopened.close(); }
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("Stage 12 upgrades Bot-owned chats in place and retains memory constraints on reopen", () => {
+  const db = new Database(":memory:");
+  try {
+    db.exec(
+      "CREATE TABLE chats (chat_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL DEFAULT 'main', channel TEXT NOT NULL, "
+      + "external_thread_id TEXT, scope_space_id TEXT, scope_repo TEXT, frozen_memory_epoch INTEGER NOT NULL DEFAULT 1, "
+      + "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(bot_id, channel, external_thread_id)); "
+      + "INSERT INTO chats(chat_id, bot_id, channel, frozen_memory_epoch, created_at, updated_at) "
+      + "VALUES ('review:home', 'review', 'herdr_local', 7, 10, 20);",
+    );
+    migrateDatabase(db);
+    const epochs = db.query("SELECT context_epoch, cleared_after_turn_rowid, frozen_memory_epoch FROM chats WHERE chat_id = 'review:home'");
+    expect(epochs.get()).toEqual({ context_epoch: 1, cleared_after_turn_rowid: 0, frozen_memory_epoch: 7 });
+    expect(db.query("SELECT name, type, [notnull], dflt_value FROM pragma_table_info('chats') "
+      + "WHERE cid >= 9 ORDER BY cid").all()).toEqual([
+      { name: "title", type: "TEXT", notnull: 0, dflt_value: null },
+      { name: "archived_at", type: "INTEGER", notnull: 0, dflt_value: null },
+      { name: "context_epoch", type: "INTEGER", notnull: 1, dflt_value: "1" },
+      { name: "cleared_after_turn_rowid", type: "INTEGER", notnull: 1, dflt_value: "0" },
+    ]);
+    db.run("UPDATE chats SET context_epoch = 3, cleared_after_turn_rowid = 12 WHERE chat_id = 'review:home'");
+    const insert = db.query("INSERT INTO memory_items(item_id, scope, kind, title, content_md, verified_level, "
+      + "supersedes_id, evidence_episodes_json, linked_files_json, pinned, created_at, updated_at) "
+      + "VALUES (?, ?, ?, 'Title', 'Content', ?, ?, ?, ?, ?, 1, 1)");
+    const memoryRow = ["bot_private", "decision", "verified", null, "[]", "[]", 0] as const;
+    insert.run("base", ...memoryRow);
+    expect(db.query("SELECT bot_id, status, recall_count, helpful_score FROM memory_items").get())
+      .toEqual({ bot_id: "main", status: "active", recall_count: 0, helpful_score: 0 });
+    for (const [column, value] of [[0, "open"], [1, "unknown"], [2, "unchecked"], [4, "invalid"], [5, "invalid"], [6, 2]] as const) {
+      expect(() => insert.run("invalid", ...memoryRow.map((part, index) => column === index ? value : part))).toThrow(/CHECK/u);
+    }
+    expect(() => insert.run("dangling", ...memoryRow.map((part, index) => index === 3 ? "absent" : part))).toThrow(/FOREIGN KEY/u);
+    expect(() => db.run("UPDATE memory_items SET status = 'unknown'")).toThrow(/CHECK/u);
+    const indexColumns = (name: string) => db.query<{ name: string }>("SELECT name FROM pragma_index_info(?) ORDER BY seqno").all(name)
+      .map((column) => column.name);
+    expect(indexColumns("idx_memory_items_scope")).toEqual(["scope", "bot_id", "canonical_repo_id", "status"]);
+    expect(indexColumns("idx_memory_items_repo")).toEqual(["repo_slug", "status", "kind"]);
+    db.run("INSERT INTO reflection_cursors(cursor_key, last_run_at) VALUES ('episodes', 7)");
+    expect(db.query("SELECT last_rowid, meta_json FROM reflection_cursors").get()).toEqual({ last_rowid: 0, meta_json: "{}" });
+    expect(() => db.run("UPDATE reflection_cursors SET meta_json = 'invalid'")).toThrow(/CHECK/u);
+    db.run("UPDATE reflection_cursors SET last_rowid = 5");
+    db.run("INSERT INTO evolution_rejections(fingerprint, kind, reason, cooldown_until, created_at) "
+      + "VALUES ('workflow', 'skill_proposal', 'already covered', 9, 7)");
+    expect(() => db.run("INSERT INTO evolution_rejections(fingerprint, kind, cooldown_until, created_at) "
+      + "VALUES ('workflow', 'skill_proposal', 10, 8)")).toThrow(/UNIQUE/u);
+
+    const before = schemaSnapshot(db);
+    migrateDatabase(db);
+    expect(schemaSnapshot(db)).toEqual(before);
+    expect(epochs.get()).toEqual({ context_epoch: 3, cleared_after_turn_rowid: 12, frozen_memory_epoch: 7 });
+    expect(db.query("SELECT item_id FROM memory_items").all()).toEqual([{ item_id: "base" }]);
+    expect(db.query("SELECT last_rowid FROM reflection_cursors").get()).toEqual({ last_rowid: 5 });
+    expect(db.query("SELECT bot_id, reason FROM evolution_rejections").get()).toEqual({ bot_id: "main", reason: "already covered" });
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally { db.close(); }
 });
 
 test("migrated chats allow the same external thread for different Bots", () => {

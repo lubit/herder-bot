@@ -1,10 +1,15 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { execFile, execFileSync } from "node:child_process";
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import type { Database } from "bun:sqlite";
+import { readEpisodeScope, type EpisodeRow } from "../../src/core/db.ts";
+import { canonicalRepoId } from "../../src/core/repo-id.ts";
+import { runReflection } from "../../src/evolution/reflection.ts";
+import { searchMemory } from "../../src/memory/search.ts";
+import { collectExecution, readExecution, readToolRecord, transcriptTools } from "../../src/memory/tool-evidence.ts";
 
 const exec = promisify(execFile);
 const line = (value: unknown) => JSON.stringify(value) + "\n";
@@ -172,10 +177,216 @@ test("skips opted-out spaces before storage and normalizes Antigravity structure
   const input = { harness: "antigravity" as const, path };
   const concurrent = await Promise.all([harvester.tail(input), harvester.tail(input)]);
   expect(concurrent.map(({ imported }) => imported).sort()).toEqual([0, 2]);
-  expect(records(ledger).map(({ kind, text }) => [kind, text])).toEqual([
-    ["assistant_message", "ag result"], ["user_correction", "别改接口"],
+  expect(records(ledger).map(({ kind, text }) => [kind, readToolRecord(text)])).toEqual([
+    ["assistant_message", { message: "ag result", events: [{ kind: "tool_use", id: "skip", tool: "skip", files: [], anonymous: true }] }],
+    ["user_correction", { message: "别改接口", events: [] }],
   ]);
 });
+
+test("downgrades a published transcript after a restart if it crosses repositories with the same slug", async () => {
+  const allowed = join(root, "first", "app");
+  const foreign = join(root, "second", "app");
+  for (const path of [allowed, foreign]) { mkdirSync(path, { recursive: true }); git(path, "init", "-q"); }
+  const canonical = canonicalRepoId(allowed);
+  expect(canonicalRepoId(foreign)).not.toBe(canonical);
+  const options = { botId: "review", hostId: "host-a", memoryDir: join(root, "memory"), allowedCanonicalRepoIds: new Set([canonical]) };
+  const { ledger, harvester, file, Harvester, openDatabase } = await setup(options);
+  const source = { harness: "claude" as const, path: join(root, "bound.jsonl") };
+  const episode = (db: Database) => db.query<{ git_commits_json: string; summary_md: string }>("SELECT * FROM episodes").get()!;
+  writeFileSync(source.path, line(claude("Citrine migration", { cwd: allowed })));
+  await harvester.tail(source, { finalize: true, trustedRepoId: canonical });
+  expect(readEpisodeScope(episode(ledger))).toMatchObject({ scope: "repo_shared", canonical_repo_id: canonical });
+  const outsider = { botId: "another", repoIds: new Set([canonical]) };
+  expect(searchMemory(ledger, { query: "citrine" }, outsider)).toHaveLength(1);
+
+  ledger.close();
+  const restarted = openDatabase(file);
+  db = restarted;
+  appendFileSync(source.path, line(claude("Citrine private follow-up", { cwd: foreign })));
+  const next = new Harvester(restarted, options);
+  expect((await next.tail(source)).imported).toBe(1);
+  expect(readEpisodeScope(episode(restarted))).toMatchObject({ bot_id: "review", scope: "bot_private", canonical_repo_id: null });
+  expect(episode(restarted).summary_md).toContain("private follow-up");
+  expect(searchMemory(restarted, { query: "citrine" }, outsider)).toEqual([]);
+
+  const singleRepo = { ...source, path: join(root, "foreign.jsonl") };
+  writeFileSync(singleRepo.path, line(claude("Jade migration", { cwd: foreign })));
+  await next.tail(singleRepo, { finalize: true });
+  expect(searchMemory(restarted, { query: "jade" }, { ...outsider, repoIds: new Set([canonicalRepoId(foreign)]) })).toEqual([]);
+  expect(searchMemory(restarted, { query: "jade" }, { botId: "review", repoIds: new Set() })).toHaveLength(1);
+});
+
+test("pairs failures, edits, and retries only in the same execution directory", async () => {
+  const memoryDir = join(root, "memory");
+  const { harvester, ledger } = await setup({ memoryDir });
+  const a = join(root, "checkout", "a");
+  const b = join(root, "checkout", "b");
+  for (const cwd of [a, b]) mkdirSync(cwd, { recursive: true });
+  git(dirname(a), "init", "-q");
+  const canonical = canonicalRepoId(a);
+  expect(canonicalRepoId(b)).toBe(canonical);
+  const source = { harness: "claude" as const, path: join(root, "execution.jsonl") };
+  const event = (part: unknown) => line({ message: { content: [part] } });
+  const use = (id: string, name: string, input: object) => event({ type: "tool_use", id, name, input });
+  const result = (id: string, payload: object) => event({ type: "tool_result", tool_use_id: id, ...payload });
+  writeFileSync(source.path, line(claude("Repair the example tests", { cwd: a }))
+    + use("failure", "Bash", { command: "bun test", workdir: a }) + result("failure", { exit_code: 1 })
+    + use("edit", "Edit", { file_path: "test.ts", cwd: a }) + result("edit", { is_error: false })
+    + use("other-dir", "Bash", { command: "bun test", workdir: b }) + result("other-dir", { exit_code: 0 }));
+  await harvester.tail(source, { finalize: true, trustedRepoId: canonical });
+  const episode = () => ledger.query<EpisodeRow>("SELECT * FROM episodes").get()!;
+  expect(episode().verified_level).toBe("unverified");
+  expect(readExecution(episode())?.fixes).toEqual([]);
+  const calls = records(ledger).flatMap(({ text }) => readToolRecord(text).events).filter(({ kind }) => kind === "tool_use");
+  expect(calls.map(({ id, cwd, repoId }) => ({ id, cwd, repoId }))).toEqual([
+    { id: "failure", cwd: realpathSync(a), repoId: canonical }, { id: "edit", cwd: realpathSync(a), repoId: canonical },
+    { id: "other-dir", cwd: realpathSync(b), repoId: canonical },
+  ]);
+
+  appendFileSync(source.path, use("same-dir", "Bash", { command: "bun test", workdir: a }) + result("same-dir", { exit_code: 0 }));
+  await harvester.tail(source, { finalize: true });
+  expect(episode().verified_level).toBe("verified");
+  expect(readExecution(episode())?.fixes).toEqual([
+    { command: "bun test", failed: 1, files: ["test.ts"], cwd: realpathSync(a), repoId: canonical },
+  ]);
+}, 10_000);
+
+test("publishes shared Level A facts only from a server-bound repository", async () => {
+  const cwd = join(root, "checkout");
+  mkdirSync(cwd);
+  git(cwd, "init", "-q");
+  const canonical = canonicalRepoId(cwd);
+  const memoryDir = join(root, "memory");
+  const { harvester, ledger } = await setup({ memoryDir, allowedCanonicalRepoIds: new Set([canonical]) });
+  const transcript = (name: string, tool: string, version: string) => {
+    const path = join(root, name + ".jsonl");
+    writeFileSync(path, line(claude(name, { cwd })) + line({ message: { content: [
+      { type: "tool_use", id: "version", name: "Bash", input: { command: tool + " --version" } },
+      { type: "tool_result", tool_use_id: "version", exit_code: 0, content: version },
+    ] } }));
+    return path;
+  };
+  const selfReported = transcript("Self reported checkout", "node", "v20.0.1");
+  await harvester.handleHook({ harness: "claude", payload: { transcript_path: selfReported, cwd, hook_event_name: "Stop" } });
+  await harvester.tail({ harness: "claude", path: transcript("Server bound checkout", "bun", "1.3.10") },
+    { finalize: true, trustedRepoId: canonical });
+  const episodes = ledger.query<EpisodeRow>("SELECT * FROM episodes ORDER BY title").all();
+  expect(episodes.map((episode) => [episode.title, readEpisodeScope(episode)?.scope, episode.verified_level])).toEqual([
+    ["Self reported checkout", "bot_private", "verified"], ["Server bound checkout", "repo_shared", "verified"],
+  ]);
+  expect(runReflection({ db: ledger, memoryDir }).memory_changes).toBe(2);
+  expect(ledger.query("SELECT title, scope, canonical_repo_id, verified_level FROM memory_items ORDER BY title").all()).toEqual([
+    { title: "Observed environment: bun --version", scope: "repo_shared", canonical_repo_id: canonical, verified_level: "verified" },
+    { title: "Observed environment: node --version", scope: "bot_private", canonical_repo_id: null, verified_level: "verified" },
+  ]);
+  expect(searchMemory(ledger, { query: "node" }, { botId: "review", repoIds: new Set([canonical]) })).toEqual([]);
+}, 10_000);
+
+const geminiUse = (command: string, id?: string) => ({ functionCall: { id, name: "run_shell_command", args: { command } } });
+const geminiResult = (output: string, id?: string) => ({ functionResponse: { id, name: "run_shell_command", response: { exit_code: 0, output } } });
+
+test("overlapping Gemini calls without IDs never become Level A facts, including across checkpoints", async () => {
+  const cwd = join(root, "checkout");
+  mkdirSync(cwd);
+  git(cwd, "init", "-q");
+  const canonical = canonicalRepoId(cwd);
+  const memoryDir = join(root, "memory");
+  const { harvester, ledger } = await setup({ memoryDir, allowedCanonicalRepoIds: new Set([canonical]) });
+  const source = { harness: "antigravity" as const, path: join(root, "gemini.jsonl") };
+  const event = (part: unknown) => line({ parts: [part] });
+  writeFileSync(source.path, line({ role: "user", parts: [{ text: "Check the platform versions" }], cwd }) + event(geminiUse("node --version")));
+  await harvester.tail(source, { trustedRepoId: canonical });
+  appendFileSync(source.path, event(geminiUse("bun --version")) + event(geminiResult("v20.0.1"))
+    + event(geminiUse("node --version")) + event(geminiResult("1.3.10")) + event(geminiResult("v20.0.1")));
+  await harvester.tail(source, { finalize: true });
+  const tools = records(ledger).flatMap(({ text }) => readToolRecord(text).events);
+  expect(tools).toHaveLength(6);
+  expect(tools.every(({ anonymous }) => anonymous === true)).toBe(true);
+  const episode = ledger.query<EpisodeRow>("SELECT * FROM episodes").get()!;
+  expect(readEpisodeScope(episode)).toMatchObject({ scope: "repo_shared", canonical_repo_id: canonical });
+  expect(episode.verified_level).toBe("unverified");
+  expect(readExecution(episode)).toMatchObject({ fixes: [], observations: [] });
+  const head = git(memoryDir, "rev-parse", "HEAD");
+  expect(runReflection({ db: ledger, memoryDir })).toMatchObject({ episodes: 1, memory_changes: 0, commit: null });
+  expect(ledger.query("SELECT * FROM memory_items").all()).toEqual([]);
+  expect(git(memoryDir, "rev-parse", "HEAD")).toBe(head);
+}, 10_000);
+
+test("Gemini evidence pairs serial calls by name and concurrent calls by their explicit IDs", () => {
+  const collect = (parts: readonly unknown[], completeHistory = true) =>
+    collectExecution(transcriptTools({ parts }, (value) => value).events, { completeHistory }).observations;
+  const expected = [{ command: "node --version", output: "v20.0.1" }, { command: "bun --version", output: "1.3.10" }];
+  expect(collect([geminiUse("node --version"), geminiResult("v20.0.1"), geminiUse("bun --version"), geminiResult("1.3.10")])).toEqual(expected);
+  expect(collect([geminiUse("node --version", "a"), geminiUse("bun --version", "b"),
+    geminiResult("v20.0.1", "a"), geminiResult("1.3.10", "b")])).toEqual(expected);
+  const shell = "run_shell_command";
+  const mixed = [geminiUse("node --version"), geminiUse("bun --version", shell),
+    geminiResult("v20.0.1"), geminiResult("1.3.10", shell)];
+  expect(collect(mixed)).toEqual(expected);
+  expect(collect(mixed, false)).toEqual([expected[1]]);
+  const legacy = transcriptTools({ parts: [geminiUse("node --version")] }, (value) => value).events
+    .map(({ anonymous: _anonymous, ...event }) => event);
+  const overlap = transcriptTools({ parts: [geminiUse("bun --version"), geminiResult("v20.0.1")] }, (value) => value).events;
+  expect(collectExecution([...legacy, ...overlap]).observations).toEqual([]);
+});
+
+test("Harvester cannot verify a Gemini response if an earlier invocation was outside the tool window", async () => {
+  const memoryDir = join(root, "memory");
+  const { harvester, ledger } = await setup({ memoryDir });
+  const source = { harness: "antigravity" as const, path: join(root, "long-gemini.jsonl") };
+  const event = (part: unknown) => line({ parts: [part] });
+  writeFileSync(source.path, line({ role: "user", parts: [{ text: "Check the platform versions" }], cwd: root })
+    + event(geminiUse("node --version")) + event(geminiResult("ignored", "unpaired-id")).repeat(4000)
+    + event(geminiUse("bun --version")) + event(geminiResult("v20.0.1")) + event(geminiResult("1.3.10")));
+  await harvester.tail(source, { finalize: true });
+  const episode = ledger.query<EpisodeRow>("SELECT * FROM episodes").get()!;
+  expect(episode.verified_level).toBe("unverified");
+  expect(readExecution(episode)).toMatchObject({ fixes: [], observations: [] });
+  expect(runReflection({ db: ledger, memoryDir })).toMatchObject({ episodes: 1, memory_changes: 0, commit: null });
+}, 10_000);
+
+for (const gap of ["inline truncation", "an oversized line", "a legacy checkpoint"] as const) {
+  test("Gemini calls cannot become Level A facts after resuming from " + gap, async () => {
+    const cwd = join(root, "checkout");
+    mkdirSync(cwd);
+    git(cwd, "init", "-q");
+    const canonical = canonicalRepoId(cwd);
+    const memoryDir = join(root, "memory");
+    const options = { memoryDir, allowedCanonicalRepoIds: new Set([canonical]) };
+    const { harvester, ledger, file, openDatabase, Harvester } = await setup(options);
+    const source = { harness: "antigravity" as const, path: join(root, "incomplete.jsonl") };
+    const event = (part: unknown) => line({ parts: [part] });
+    const firstCall = geminiUse("node --version");
+    const dropped = gap === "an oversized line"
+      ? line({ parts: [firstCall], padding: "x".repeat(2 * 1024 * 1024) })
+      : line({ parts: [...Array.from({ length: 32 }, () => ({ text: "Leading part" })), firstCall] });
+    const prefix = line({ role: "user", parts: [{ text: "Check the platform versions" }], cwd }) + dropped;
+    writeFileSync(source.path, prefix);
+    expect(await harvester.tail(source, { trustedRepoId: canonical })).toMatchObject({ byteOffset: Buffer.byteLength(prefix), imported: 1 });
+    const truncation = "SELECT json_extract(git_evidence_json, '$.inlineTruncated') AS truncated FROM ingest_checkpoints";
+    if (gap === "a legacy checkpoint") {
+      ledger.run("UPDATE ingest_checkpoints SET git_evidence_json = json_remove(git_evidence_json, '$.inlineTruncated')");
+      expect(ledger.query(truncation).get()).toEqual({ truncated: null });
+    } else {
+      expect(ledger.query(truncation).get()).toEqual({ truncated: 1 });
+    }
+    ledger.close();
+    const restarted = openDatabase(file);
+    db = restarted;
+
+    appendFileSync(source.path, event(geminiUse("bun --version")) + event(geminiResult("v20.0.1")) + event(geminiResult("1.3.10")));
+    await new Harvester(restarted, { hostId: "host-a", ...options }).tail(source, { finalize: true });
+    const episode = restarted.query<EpisodeRow>("SELECT * FROM episodes").get()!;
+    expect(readEpisodeScope(episode)).toMatchObject({ scope: "repo_shared", canonical_repo_id: canonical });
+    expect(episode.verified_level).toBe("unverified");
+    expect(readExecution(episode)).toMatchObject({ fixes: [], observations: [] });
+    expect(restarted.query(truncation).get()).toEqual({ truncated: 1 });
+    const head = git(memoryDir, "rev-parse", "HEAD");
+    expect(runReflection({ db: restarted, memoryDir })).toMatchObject({ episodes: 1, memory_changes: 0, commit: null });
+    expect(restarted.query("SELECT * FROM memory_items").all()).toEqual([]);
+    expect(git(memoryDir, "rev-parse", "HEAD")).toBe(head);
+  }, 10_000);
+}
 
 function put(path: string, data: string): void {
   mkdirSync(dirname(path), { recursive: true });

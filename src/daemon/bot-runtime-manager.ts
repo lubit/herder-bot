@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import {
   BrainEngine,
   createProviderRegistry,
@@ -26,6 +26,7 @@ import {
   type BotConfig,
 } from "../core/config.ts";
 import { MemoryMcpService } from "../memory/mcp-server.ts";
+import { repositoryScopeForBot } from "../memory/context.ts";
 import type { ControlPlane } from "../worker/control-plane.ts";
 
 export class UnknownBotError extends Error {
@@ -73,22 +74,13 @@ type ExtendedProviderRegistryOptions = CreateProviderRegistryOptions & {
   readonly db?: Database;
 };
 
-export function resolveBotIdForChat(db: Database | undefined, chatId: string | undefined): BotId {
-  if (!db || !chatId) return "main";
-  const row = db.query<{ bot_id: string }>("SELECT bot_id FROM chats WHERE chat_id = ?").get(chatId);
-  if (!row) return "main";
-  const parsed = BotIdSchema.safeParse(row.bot_id);
-  return parsed.success ? parsed.data : "main";
-}
-
-function deriveScopedRepoSlugs(allowedRepos: readonly string[] | undefined): ReadonlySet<string> | undefined {
-  if (allowedRepos === undefined) return undefined;
-  const slugs = new Set<string>();
-  for (const repoPath of allowedRepos) {
-    const slug = basename(repoPath).trim();
-    if (slug) slugs.add(slug);
-  }
-  return slugs;
+export function resolveBotIdForChat(db: Database | undefined, chatId: string | undefined, configDir?: string): BotId {
+  if (!chatId) return "main";
+  const row = db?.query<{ bot_id: string }>("SELECT bot_id FROM chats WHERE chat_id = ?").get(chatId);
+  if (row) return row.bot_id;
+  const colon = chatId.indexOf(":");
+  const prefix = colon > 0 ? chatId.slice(0, colon) : "main";
+  return configDir && findBotDirectory(configDir, prefix) ? prefix : "main";
 }
 
 function buildConfigEnv(baseEnv: NodeJS.ProcessEnv, baseConfig?: BotConfig): NodeJS.ProcessEnv {
@@ -146,7 +138,7 @@ export class BotRuntimeManager {
   }
 
   forChat(chatId: string): BotRuntime {
-    return this.get(resolveBotIdForChat(this.options.db, chatId));
+    return this.get(resolveBotIdForChat(this.options.db, chatId, this.configDir));
   }
 
   listBots(): readonly BotDescriptor[] {
@@ -163,7 +155,7 @@ export class BotRuntimeManager {
   }
 
   cancelTurn(chatId: string, turnId?: string): string | null {
-    const botId = resolveBotIdForChat(this.options.db, chatId);
+    const botId = resolveBotIdForChat(this.options.db, chatId, this.configDir);
     const loaded = this.runtimes.get(botId);
     return loaded ? loaded.cancelTurn(chatId, turnId) : null;
   }
@@ -203,13 +195,13 @@ export class BotRuntimeManager {
 
     const secrets = collectRuntimeSecrets(botConfig, this.rawEnv);
     const isolatedEnv = buildIsolatedBotEnv(botConfig, this.rawEnv);
-    const repoSlugs = deriveScopedRepoSlugs(descriptor.allowedRepos);
+    const repositories = repositoryScopeForBot(botConfig);
     const toolAuthorizer = createToolAuthorizer(this.options.db, descriptor);
     const memoryService = new MemoryMcpService({
       db: this.options.db,
       memoryDir: botConfig.memoryDir,
       secrets,
-      allowedRepoSlugs: repoSlugs,
+      botId, repositories,
     });
     const modelProvider = this.options.createModelProvider?.(botId, botConfig, descriptor)
       ?? this.options.modelProvider;
@@ -242,8 +234,8 @@ export class BotRuntimeManager {
         soulPath: join(botConfig.botDir, "SOUL.md"),
         memoryPath: join(botConfig.botDir, "MEMORY.md"),
         userPath: join(botConfig.memoryDir, "USER.md"),
-      }),
-      memoryRecall: new FtsMemoryRecallProvider(this.options.db, repoSlugs),
+      }, { db: this.options.db, botId, memoryDir: botConfig.memoryDir, repositories }),
+      memoryRecall: new FtsMemoryRecallProvider(this.options.db, botId, repositories),
     });
 
     return Object.freeze({

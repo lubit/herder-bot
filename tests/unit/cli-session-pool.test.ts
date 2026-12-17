@@ -264,7 +264,7 @@ it("does not replay input after a CLI process exits after receiving it", async (
   expect(String(turns[2]?.text)).not.toContain("world");
 });
 
-it("runs a summary in a short-lived slot without evicting the only warm user session", async () => {
+it("rebuilds a warm user session after an older summary succeeds on retry", async () => {
   const { binary, logPath } = makeMockBinary("claude", `
     for await (const msg of readLines()) {
       log({ event: "turn", text: msg.message.content[0].text });
@@ -274,7 +274,7 @@ it("runs a summary in a short-lived slot without evicting the only warm user ses
   const db = openDatabase(":memory:");
   try {
     const chat_id = "summary-isolation";
-    const { brain, store } = makeRegistry("claude", binary, { maxSessions: 1 }, db);
+    const { brain, store } = makeRegistry("claude", binary, { maxSessions: 2 }, db);
     const first = await brain.runTurn({ chat_id, client_msg_id: "first", text: "dispatch the task" });
     expect(first.status).toBe("succeeded");
     const runs = new SqliteRunStore(db);
@@ -283,25 +283,42 @@ it("runs a summary in a short-lived slot without evicting the only warm user ses
       objective: "Review tasks", delegationDepth: 0,
       dispatches: [{ target_kind: "worker", target_agent: "codex", repo_path: root, title: "Fixture", task_spec: "Review" }],
     });
-    const summary = store.submitTurn({ chat_id, client_msg_id: "summary", user_text: "summarize", turn_kind: "run_summary" }).turn;
-    db.run("UPDATE bot_runs SET status = 'synthesizing', summary_turn_id = ? WHERE run_id = ?", summary.turn_id, run.run_id);
+    db.run("UPDATE bot_run_dispatches SET status = 'done' WHERE run_id = ?", run.run_id);
+    const summary = runs.ensureSummaryTurn(run.run_id)!;
+    store.updateTurnStatus(summary.turn_id, "failed", { reply_md: "incomplete summary" });
+    const later = await brain.runTurn({ chat_id, client_msg_id: "later", text: "finish the next user turn first" });
+    expect(later).toMatchObject({ status: "succeeded", reply_md: first.reply_md });
+    const rowId = (id: string) => db.query<{ rowid: number }>("SELECT rowid FROM chat_turns WHERE turn_id = ?").get(id)!.rowid;
+    const summaryRowId = rowId(summary.turn_id);
+    expect(summaryRowId).toBeLessThan(rowId(later.turn_id));
+    expect(runs.ensureSummaryTurn(run.run_id)).toMatchObject({ turn_id: summary.turn_id, status: "queued" });
 
     const summaryDone = brain.adoptQueuedTurn(summary.turn_id);
     const followUp = brain.runTurn({ chat_id, client_msg_id: "second", text: "follow up" });
     const result = await summaryDone;
-    expect(result?.status).toBe("succeeded");
-    expect(result?.reply_md).not.toBe(first.reply_md);
-    expect((await followUp).reply_md).toBe(first.reply_md);
+    if (!result) throw new Error("Expected a completed summary turn");
+    expect(result.status).toBe("succeeded");
+    expect(result.reply_md).not.toBe(first.reply_md);
+    expect(rowId(result.turn_id)).toBe(summaryRowId);
+    const next = await followUp;
+    expect(next.status).toBe("succeeded");
+    expect(next.reply_md).not.toBe(first.reply_md);
+    expect(next.reply_md).not.toBe(result.reply_md);
 
     const log = readLog(logPath);
     const turns = log.filter(({ event }) => event === "turn");
-    expect(log.filter(({ event }) => event === "spawn")).toHaveLength(2);
-    expect(turns).toHaveLength(3);
-    expect(turns[1]?.text).toContain("<untrusted_run_results>");
-    expect(turns[2]?.text).toBe("follow up");
-    expect(turns[2]?.pid).toBe(turns[0]?.pid);
-    await waitExited(Number(turns[1]?.pid));
-    expect(isAlive(Number(turns[0]?.pid))).toBe(true);
+    expect(log.filter(({ event }) => event === "spawn")).toHaveLength(3);
+    expect(turns).toHaveLength(4);
+    expect(turns[1]?.pid).toBe(turns[0]?.pid);
+    expect(turns[2]?.text).toContain("<untrusted_run_results>");
+    expect(turns[3]?.text).toContain("[Run Summary] " + result.reply_md);
+    expect(turns[3]?.text).toContain("finish the next user turn first");
+    expect(turns[3]?.text).toContain("follow up");
+    expect(turns[3]?.text).not.toContain("<untrusted_run_results>");
+    expect(turns[3]?.pid).not.toBe(turns[0]?.pid);
+    await waitExited(Number(turns[2]?.pid));
+    await waitExited(Number(turns[0]?.pid));
+    expect(isAlive(Number(turns[3]?.pid))).toBe(true);
   } finally { db.close(); }
 });
 

@@ -45,11 +45,53 @@ const chatColumns = `(
   scope_repo TEXT,
   title TEXT,
   frozen_memory_epoch INTEGER NOT NULL DEFAULT 1,
+  context_epoch INTEGER NOT NULL DEFAULT 1,
+  cleared_after_turn_rowid INTEGER NOT NULL DEFAULT 0,
   archived_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   UNIQUE(bot_id, channel, external_thread_id)
 )`;
+
+const memoryV2Schema = `
+CREATE TABLE IF NOT EXISTS memory_items (
+  item_id TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL DEFAULT 'main',
+  scope TEXT NOT NULL CHECK(scope IN ('bot_private', 'repo_shared', 'user_global')),
+  canonical_repo_id TEXT,
+  repo_slug TEXT,
+  kind TEXT NOT NULL CHECK(kind IN ('preference', 'arch_invariant', 'pitfall', 'decision', 'workflow')),
+  title TEXT NOT NULL,
+  content_md TEXT NOT NULL,
+  verified_level TEXT NOT NULL CHECK(verified_level IN ('verified', 'pitfall', 'unverified')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'superseded', 'stale', 'archived', 'forgotten')),
+  supersedes_id TEXT REFERENCES memory_items(item_id),
+  evidence_episodes_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(evidence_episodes_json)),
+  linked_files_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(linked_files_json)),
+  pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0, 1)),
+  recall_count INTEGER NOT NULL DEFAULT 0,
+  helpful_score REAL NOT NULL DEFAULT 0,
+  last_recalled_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_items_scope ON memory_items(scope, bot_id, canonical_repo_id, status);
+CREATE INDEX IF NOT EXISTS idx_memory_items_repo ON memory_items(repo_slug, status, kind);
+CREATE TABLE IF NOT EXISTS reflection_cursors (
+  cursor_key TEXT PRIMARY KEY,
+  last_rowid INTEGER NOT NULL DEFAULT 0,
+  last_run_at INTEGER NOT NULL,
+  meta_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(meta_json))
+);
+CREATE TABLE IF NOT EXISTS evolution_rejections (
+  fingerprint TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL DEFAULT 'main',
+  kind TEXT NOT NULL,
+  reason TEXT,
+  cooldown_until INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+`;
 
 const schema = `
 CREATE TABLE IF NOT EXISTS chats ${chatColumns};
@@ -330,9 +372,10 @@ function rebuildChats(db: Database, columns: ReadonlySet<string>): void {
   db.exec(`
     INSERT INTO chats_new (
       rowid, chat_id, bot_id, channel, external_thread_id, scope_space_id, scope_repo,
-      title, frozen_memory_epoch, archived_at, created_at, updated_at
+      title, frozen_memory_epoch, context_epoch, cleared_after_turn_rowid, archived_at, created_at, updated_at
     ) SELECT rowid, chat_id, ${existingBot}, channel, external_thread_id, scope_space_id, scope_repo,
-      ${copyColumn("title", columns)}, frozen_memory_epoch, ${copyColumn("archived_at", columns)}, created_at, updated_at
+      ${copyColumn("title", columns)}, frozen_memory_epoch, ${copyColumn("context_epoch", columns, "1")},
+      ${copyColumn("cleared_after_turn_rowid", columns, "0")}, ${copyColumn("archived_at", columns)}, created_at, updated_at
       FROM chats;
   `);
   if (!columns.has("bot_id")) {
@@ -362,6 +405,8 @@ function migrateSchema(db: Database): void {
   } else {
     if (!chats.has("title")) db.exec("ALTER TABLE chats ADD COLUMN title TEXT");
     if (!chats.has("archived_at")) db.exec("ALTER TABLE chats ADD COLUMN archived_at INTEGER");
+    if (!chats.has("context_epoch")) db.exec("ALTER TABLE chats ADD COLUMN context_epoch INTEGER NOT NULL DEFAULT 1");
+    if (!chats.has("cleared_after_turn_rowid")) db.exec("ALTER TABLE chats ADD COLUMN cleared_after_turn_rowid INTEGER NOT NULL DEFAULT 0");
   }
   if (!tableColumns(db, "chat_turns").has("turn_kind")) {
     db.exec("ALTER TABLE chat_turns ADD COLUMN turn_kind TEXT NOT NULL DEFAULT 'user' CHECK(turn_kind IN ('user', 'run_summary', 'bot_delegate'))");
@@ -372,6 +417,7 @@ function migrateSchema(db: Database): void {
       SELECT RAISE(ABORT, 'chats.bot_id is immutable');
     END;
     ${runSchema}
+    ${memoryV2Schema}
   `);
 }
 

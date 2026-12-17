@@ -140,6 +140,7 @@ export class ChatLedger {
     const chatId = id.parse(input);
     return this.db.transaction(() => {
       const turn = this.db.query<ChatTurn>(`SELECT * FROM chat_turns WHERE chat_id = ? AND status = 'queued'
+        AND rowid > (SELECT cleared_after_turn_rowid FROM chats WHERE chat_id = chat_turns.chat_id)
         AND NOT EXISTS (SELECT 1 FROM chat_turns WHERE chat_id = ? AND status IN ('running','needs_you'))
         ORDER BY rowid LIMIT 1`).get(chatId, chatId);
       return turn ? this.updateTurn(turn, "running") : null;
@@ -212,6 +213,34 @@ export interface EpisodeRow {
   readonly created_at: number;
 }
 
+export const EPISODE_SCOPE_PREFIX = "herdr-bot-scope ";
+const episodeScopeSchema = z.object({
+  bot_id: BotIdSchema, scope: z.enum(["bot_private", "repo_shared"]),
+  canonical_repo_id: z.string().regex(/^[a-f0-9]{16}$/u).nullable(),
+  source: z.enum(["transcript", "lesson"]),
+}).refine((value) => value.scope !== "repo_shared" || value.canonical_repo_id !== null);
+export type EpisodeScope = Readonly<z.infer<typeof episodeScopeSchema>>;
+
+export function episodeScopeRecord(value: EpisodeScope): string {
+  return EPISODE_SCOPE_PREFIX + JSON.stringify(episodeScopeSchema.parse(value));
+}
+
+export function readEpisodeScope(row: Pick<EpisodeRow, "git_commits_json">): EpisodeScope | null {
+  try {
+    const first: unknown = JSON.parse(row.git_commits_json ?? "[]")?.[0];
+    if (typeof first !== "string" || !first.startsWith(EPISODE_SCOPE_PREFIX)) return null;
+    const result = episodeScopeSchema.safeParse(JSON.parse(first.slice(EPISODE_SCOPE_PREFIX.length)));
+    return result.success ? result.data : null;
+  } catch { return null; }
+}
+
+const scopeRecord = "CASE WHEN json_valid(e.git_commits_json) THEN json_extract(e.git_commits_json, '$[0]') END";
+const scopeBody = "substr(" + scopeRecord + ", " + (EPISODE_SCOPE_PREFIX.length + 1) + ")";
+const scopeJson = "CASE WHEN substr(" + scopeRecord + ", 1, " + EPISODE_SCOPE_PREFIX.length + ") = '" + EPISODE_SCOPE_PREFIX
+  + "' AND json_valid(" + scopeBody + ") THEN " + scopeBody + " END";
+export const episodeScopesCte = "episode_scopes AS (SELECT e.*, json_extract(" + scopeJson + ", '$.scope') AS memory_scope,"
+  + " json_extract(" + scopeJson + ", '$.bot_id') AS owner, json_extract(" + scopeJson + ", '$.canonical_repo_id') AS canonical FROM episodes e)";
+
 const cjk = "[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}]";
 const word = "(?:(?!" + cjk + ")[\\p{L}\\p{N}\\p{M}])";
 const memoryWords = new RegExp("(" + cjk + "+)|" + word + "+(?:[-_.:/]+" + word + "+)*(?:\\+{1,2}|#)?", "gu");
@@ -229,15 +258,21 @@ export function memoryTokens(text: string, forIndex = false): readonly string[] 
 }
 
 export function saveEpisode(db: Database, row: EpisodeRow): void {
-  db.run(`INSERT INTO episodes(episode_id, host_id, space_id, repo_slug, harness, title, goal, verified_level,
+  db.run(`INSERT INTO episodes(rowid, episode_id, host_id, space_id, repo_slug, harness, title, goal, verified_level,
       summary_md, pitfalls_md, user_corrections_json, git_commits_json, md_path, deleted_at, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(episode_id) DO UPDATE SET host_id=excluded.host_id, space_id=excluded.space_id, repo_slug=excluded.repo_slug,
+    VALUES (max((SELECT coalesce(max(rowid), 0) FROM episodes),
+      coalesce((SELECT max(last_rowid) FROM reflection_cursors WHERE cursor_key IN ('episodes', 'episode_proposals')), 0)) + 1,
+      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(episode_id) DO UPDATE SET rowid=excluded.rowid, host_id=excluded.host_id, space_id=excluded.space_id, repo_slug=excluded.repo_slug,
       harness=excluded.harness, title=excluded.title, goal=excluded.goal, verified_level=excluded.verified_level,
       summary_md=excluded.summary_md, pitfalls_md=excluded.pitfalls_md, user_corrections_json=excluded.user_corrections_json,
       git_commits_json=excluded.git_commits_json, md_path=excluded.md_path, deleted_at=excluded.deleted_at, created_at=excluded.created_at`,
     row.episode_id, row.host_id, row.space_id, row.repo_slug, row.harness, row.title, row.goal, row.verified_level,
     row.summary_md, row.pitfalls_md, row.user_corrections_json, row.git_commits_json, row.md_path, row.deleted_at, row.created_at);
+  indexEpisode(db, row);
+}
+
+export function indexEpisode(db: Database, row: EpisodeRow): void {
   db.run("DELETE FROM episodes_fts WHERE episode_id = ?", row.episode_id);
   if (row.deleted_at !== null) return;
   const index = (text: string | null) => memoryTokens(text ?? "", true).join(" ");

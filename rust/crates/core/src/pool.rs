@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,6 +101,7 @@ pub struct PersistentSessionSpec {
     pub secrets: Vec<String>,
     pub model: String,
     pub effort: String,
+    pub context_epoch: i64,
     pub prefix_hash: String,
     pub mcp_config_hash: String,
     pub permission_scope_hash: String,
@@ -126,6 +127,7 @@ impl PersistentSessionSpec {
             self.provider,
             self.model,
             cwd_str,
+            self.context_epoch,
             self.prefix_hash,
             self.mcp_config_hash,
             self.permission_scope_hash,
@@ -628,6 +630,7 @@ struct PoolEntry {
     turns_completed: usize,
     expected_history_len: usize,
     last_turn_id: Option<String>,
+    seen_turn_ids: HashSet<String>,
     last_used_at: Instant,
     last_model: String,
     codex_thread_id: Option<String>,
@@ -699,34 +702,62 @@ impl PersistentCliPool {
         }
     }
 
+    #[cfg(test)]
     pub async fn warm(
         &self,
         chat_id: &str,
         spec: PersistentSessionSpec,
         only_if_missing: bool,
     ) {
+        self.warm_checked(chat_id, spec, only_if_missing, || true)
+            .await;
+    }
+
+    /// Warms a persistent CLI slot for `chat_id`, running `is_still_current` immediately before
+    /// publishing the newly spawned process into `entries`. If the epoch became stale while
+    /// spawning (e.g. concurrent `/clear`), the process is disposed immediately and never published.
+    pub async fn warm_checked<F>(
+        &self,
+        chat_id: &str,
+        spec: PersistentSessionSpec,
+        _only_if_missing: bool,
+        is_still_current: F,
+    ) -> bool
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        if !is_still_current() {
+            return false;
+        }
         let slot = slot_key(&spec.bot_id, chat_id, None);
         let key = spec.session_key();
         let existing_arc = self.inner.lock().await.entries.get(&slot).cloned();
         if let Some(arc) = existing_arc {
             let mut guard = arc.lock().await;
-            if guard.proc.is_alive() && (only_if_missing || guard.session_key == key) {
-                guard.last_used_at = Instant::now();
-                let generation = guard.generation;
-                drop(guard);
-                self.arm_idle_timer(&slot, generation).await;
-                return;
+            // Only reuse an alive slot when its session_key still matches the current config/prefix.
+            // Never reuse a stale-config process even when `only_if_missing` is true.
+            if guard.proc.is_alive() && guard.session_key == key {
+                if !guard.busy {
+                    guard.last_used_at = Instant::now();
+                    let generation = guard.generation;
+                    drop(guard);
+                    self.arm_idle_timer(&slot, generation).await;
+                }
+                return true;
             }
             if guard.busy {
-                return;
+                return false;
             }
             let generation = guard.generation;
             drop(guard);
             self.evict_matching(&slot, generation).await;
         }
 
-        let Ok(entry_arc) = self.create_entry(&slot, &spec, false).await else {
-            return;
+        let Ok(Some(entry_arc)) = self
+            .create_entry_checked(&slot, &spec, false, &is_still_current)
+            .await
+        else {
+            return false;
         };
 
         // For Codex app-server, proactively perform initialize + thread/start in background.
@@ -739,15 +770,15 @@ impl PersistentCliPool {
                     return;
                 }
                 let generation = guard.generation;
-                if init_codex_entry(&mut guard, &spec, None).await.is_err() {
+                if init_codex_entry(&mut guard, &spec, None).await.is_err() || !is_still_current() {
                     drop(guard);
                     pool.evict_matching(&slot_clone, generation).await;
                 }
             });
         }
+        true
     }
 
-    #[cfg(test)]
     pub async fn invalidate(&self, chat_id: &str, bot_id: &str) {
         let slot = slot_key(bot_id, chat_id, None);
         if let Some(arc) = self.inner.lock().await.entries.remove(&slot) {
@@ -834,11 +865,30 @@ impl PersistentCliPool {
         spec: &PersistentSessionSpec,
         transient: bool,
     ) -> Result<Arc<Mutex<PoolEntry>>, String> {
+        self.create_entry_checked(slot, spec, transient, &|| true)
+            .await?
+            .ok_or_else(|| "session invalidated before publish".to_string())
+    }
+
+    async fn create_entry_checked<F>(
+        &self,
+        slot: &str,
+        spec: &PersistentSessionSpec,
+        transient: bool,
+        is_still_current: &F,
+    ) -> Result<Option<Arc<Mutex<PoolEntry>>>, String>
+    where
+        F: Fn() -> bool,
+    {
         if !transient {
             self.evict_lru_if_needed().await;
         }
         let args = spec.spawn_args();
         let proc = JsonLineProcess::spawn(&spec.binary, &args, &spec.cwd, &spec.bot_id, &spec.env)?;
+        if !is_still_current() {
+            proc.dispose().await;
+            return Ok(None);
+        }
         let generation = {
             let mut inner = self.inner.lock().await;
             inner.next_generation += 1;
@@ -849,11 +899,12 @@ impl PersistentCliPool {
             generation,
             session_key: spec.session_key(),
             transient,
-            proc,
+            proc: Arc::clone(&proc),
             busy: false,
             turns_completed: 0,
             expected_history_len: 0,
             last_turn_id: None,
+            seen_turn_ids: HashSet::new(),
             last_used_at: Instant::now(),
             last_model: spec.model.clone(),
             codex_thread_id: None,
@@ -864,6 +915,11 @@ impl PersistentCliPool {
 
         let prev = {
             let mut inner = self.inner.lock().await;
+            if !is_still_current() {
+                drop(inner);
+                proc.dispose().await;
+                return Ok(None);
+            }
             inner.entries.insert(slot.to_string(), Arc::clone(&entry))
         };
         if let Some(old_arc) = prev {
@@ -876,7 +932,7 @@ impl PersistentCliPool {
         if !transient {
             self.arm_idle_timer(slot, generation).await;
         }
-        Ok(entry)
+        Ok(Some(entry))
     }
 
     async fn arm_idle_timer(&self, slot: &str, generation: u64) {
@@ -965,12 +1021,17 @@ impl PersistentCliPool {
                 }
                 let alive = guard.proc.is_alive();
                 let key_ok = guard.session_key == key;
+                let all_history_seen = request
+                    .history_turn_ids
+                    .iter()
+                    .all(|tid| guard.seen_turn_ids.contains(tid));
                 let history_ok = guard.turns_completed == 0
-                    || request
-                        .previous_turn_id
-                        .as_deref()
-                        .map(|prev| guard.last_turn_id.as_deref() == Some(prev))
-                        .unwrap_or_else(|| request.history.len() == guard.expected_history_len);
+                    || (all_history_seen
+                        && request
+                            .previous_turn_id
+                            .as_deref()
+                            .map(|prev| guard.last_turn_id.as_deref() == Some(prev))
+                            .unwrap_or_else(|| request.history.len() == guard.expected_history_len));
                 let effort_ok = !matches!(spec.kind, PersistentSpecKind::CodexAppServer { .. })
                     || !codex_effort.is_empty()
                     || !guard.codex_effort_sent;
@@ -1064,6 +1125,12 @@ impl PersistentCliPool {
 
             match turn_result {
                 Ok(()) => {
+                    if guard.turns_completed == 0 {
+                        for tid in &request.history_turn_ids {
+                            guard.seen_turn_ids.insert(tid.clone());
+                        }
+                    }
+                    guard.seen_turn_ids.insert(request.turn_id.clone());
                     guard.turns_completed += 1;
                     guard.expected_history_len = request.history.len() + 2;
                     guard.last_turn_id = Some(request.turn_id.clone());
@@ -1968,6 +2035,7 @@ for raw in sys.stdin:
             secrets: vec![],
             model: "mock-codex-1".to_string(),
             effort: String::new(),
+            context_epoch: 1,
             prefix_hash: "p1".to_string(),
             mcp_config_hash: String::new(),
             permission_scope_hash: String::new(),
@@ -2003,6 +2071,7 @@ for raw in sys.stdin:
                 frozen_prefix_hash: "p1".to_string(),
                 dynamic_context: String::new(),
                 history: windowed_history,
+                history_turn_ids: Vec::new(),
                 previous_turn_id: prev_turn_id.clone(),
                 user_text: format!("turn {i}"),
                 effort: None,
@@ -2069,6 +2138,7 @@ for raw in sys.stdin:
             frozen_prefix_hash: "p1".to_string(),
             dynamic_context: String::new(),
             history: vec![],
+            history_turn_ids: vec![],
             previous_turn_id: None,
             user_text: "summarize".to_string(),
             effort: None,
@@ -2104,6 +2174,7 @@ for raw in sys.stdin:
             frozen_prefix_hash: "p1".to_string(),
             dynamic_context: String::new(),
             history: vec![],
+            history_turn_ids: vec![],
             previous_turn_id: None,
             user_text: "SLOW_TURN".to_string(),
             effort: None,
@@ -2131,6 +2202,7 @@ for raw in sys.stdin:
             frozen_prefix_hash: "p1".to_string(),
             dynamic_context: String::new(),
             history: vec![],
+            history_turn_ids: vec![],
             previous_turn_id: None,
             user_text: "hello after cancel".to_string(),
             effort: None,
@@ -2195,5 +2267,172 @@ wait "$grandchild"
             (-1, Some(libc::ESRCH)),
             "grandchild process {gpid} must be gone"
         );
+    }
+
+    #[tokio::test]
+    async fn warm_with_only_if_missing_replaces_stale_session_key() {
+        let bin = mock_codex_script();
+        let spec_v1 = make_codex_spec(&bin);
+        let mut spec_v2 = make_codex_spec(&bin);
+        spec_v2.prefix_hash = "p2_after_clear".to_string();
+        spec_v2.model = "mock-codex-2".to_string();
+
+        let pool = PersistentCliPool::default();
+        pool.warm("chat-warm", spec_v1.clone(), true).await;
+        let pid_v1 = pool
+            .active_pid_for_chat("main", "chat-warm")
+            .await
+            .expect("warm should spawn v1 pid");
+
+        // Same session_key with only_if_missing=true reuses PID.
+        pool.warm("chat-warm", spec_v1, true).await;
+        assert_eq!(pool.active_pid_for_chat("main", "chat-warm").await, Some(pid_v1));
+
+        // Stale session_key with only_if_missing=true MUST evict and respawn a new PID.
+        pool.warm("chat-warm", spec_v2, true).await;
+        let pid_v2 = pool
+            .active_pid_for_chat("main", "chat-warm")
+            .await
+            .expect("warm should respawn v2 pid");
+        assert_ne!(pid_v1, pid_v2, "stale session_key must not reuse old process");
+
+        pool.invalidate("chat-warm", "main").await;
+        assert!(pool.active_pid_for_chat("main", "chat-warm").await.is_none());
+
+        // warm_checked with stale predicate MUST dispose process and NOT publish into entries.
+        let published = pool
+            .warm_checked("chat-warm", make_codex_spec(&bin), true, || false)
+            .await;
+        assert!(!published);
+        assert!(pool.active_pid_for_chat("main", "chat-warm").await.is_none());
+
+        pool.dispose_all().await;
+        let _ = fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn late_run_summary_with_older_rowid_forces_hot_slot_restart() {
+        let bin = mock_codex_script();
+        let spec = make_codex_spec(&bin);
+        let pool = PersistentCliPool::default();
+
+        // Turn 1 (`t1`) then Turn 2 (`t3`) run cleanly on the same warm PID.
+        let req1 = ModelStreamRequest {
+            chat_id: "chat-late-summary".into(),
+            turn_id: "t1".into(),
+            turn_kind: "user".into(),
+            frozen_prefix: "p".into(),
+            frozen_prefix_hash: "p1".into(),
+            dynamic_context: String::new(),
+            history: vec![],
+            history_turn_ids: vec![],
+            previous_turn_id: None,
+            user_text: "first".into(),
+            effort: None,
+        };
+        pool.stream(&spec, &req1, &CancelToken::new(), |_| {})
+            .await
+            .unwrap();
+        let pid1 = pool
+            .active_pid_for_chat("main", "chat-late-summary")
+            .await
+            .unwrap();
+
+        let req2 = ModelStreamRequest {
+            chat_id: "chat-late-summary".into(),
+            turn_id: "t3".into(),
+            turn_kind: "user".into(),
+            frozen_prefix: "p".into(),
+            frozen_prefix_hash: "p1".into(),
+            dynamic_context: String::new(),
+            history: vec![
+                crate::db::ConversationMessage {
+                    role: "user".into(),
+                    content: "first".into(),
+                },
+                crate::db::ConversationMessage {
+                    role: "assistant".into(),
+                    content: "reply1".into(),
+                },
+            ],
+            history_turn_ids: vec!["t1".into()],
+            previous_turn_id: Some("t1".into()),
+            user_text: "second".into(),
+            effort: None,
+        };
+        let mut reused2 = None;
+        pool.stream(&spec, &req2, &CancelToken::new(), |c| {
+            if let ModelStreamChunk::SessionStatus { reused: Some(r), .. } = c {
+                reused2 = Some(r);
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(reused2, Some(true));
+        assert_eq!(
+            pool.active_pid_for_chat("main", "chat-late-summary").await,
+            Some(pid1)
+        );
+
+        // Now a late `run_summary` (`t2`, older rowid between `t1` and `t3`) finishes!
+        // `previous_turn_id` is STILL `Some("t3")`, but `history_turn_ids` now contains `"t2"`.
+        let req3 = ModelStreamRequest {
+            chat_id: "chat-late-summary".into(),
+            turn_id: "t4".into(),
+            turn_kind: "user".into(),
+            frozen_prefix: "p".into(),
+            frozen_prefix_hash: "p1".into(),
+            dynamic_context: String::new(),
+            history: vec![
+                crate::db::ConversationMessage {
+                    role: "user".into(),
+                    content: "first".into(),
+                },
+                crate::db::ConversationMessage {
+                    role: "assistant".into(),
+                    content: "reply1".into(),
+                },
+                crate::db::ConversationMessage {
+                    role: "assistant".into(),
+                    content: "[Run Summary]\nlate worker done".into(),
+                },
+                crate::db::ConversationMessage {
+                    role: "user".into(),
+                    content: "second".into(),
+                },
+                crate::db::ConversationMessage {
+                    role: "assistant".into(),
+                    content: "reply2".into(),
+                },
+            ],
+            history_turn_ids: vec!["t1".into(), "t2".into(), "t3".into()],
+            previous_turn_id: Some("t3".into()),
+            user_text: "third".into(),
+            effort: None,
+        };
+        let mut reused3 = None;
+        let mut reason3 = None;
+        pool.stream(&spec, &req3, &CancelToken::new(), |c| {
+            if let ModelStreamChunk::SessionStatus { reused, reason, .. } = c {
+                if reused.is_some() {
+                    reused3 = reused;
+                }
+                if reason.is_some() {
+                    reason3 = reason;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(reused3, Some(false), "late run_summary must force session restart");
+        assert_eq!(reason3.as_deref(), Some("history_diverged"));
+        let pid3 = pool
+            .active_pid_for_chat("main", "chat-late-summary")
+            .await
+            .unwrap();
+        assert_ne!(pid3, pid1);
+
+        pool.dispose_all().await;
+        let _ = fs::remove_dir_all(bin.parent().unwrap());
     }
 }

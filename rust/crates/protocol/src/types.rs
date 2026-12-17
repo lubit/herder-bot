@@ -486,6 +486,57 @@ pub struct ChatEnsureResponse {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatClearRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatClearResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub chat_id: String,
+    #[serde(default)]
+    pub context_epoch: i64,
+    #[serde(default)]
+    pub frozen_memory_epoch: i64,
+    #[serde(default)]
+    pub cleared_after_rowid: i64,
+    #[serde(default)]
+    pub last_seq: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatThreadSummary {
+    pub chat_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub scope_repo: Option<String>,
+    #[serde(default)]
+    pub is_home: bool,
+    #[serde(default)]
+    pub context_epoch: i64,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub archived_at: Option<u64>,
+    #[serde(default)]
+    pub last_turn_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatThreadsResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default = "default_bot_id")]
+    pub bot_id: String,
+    #[serde(default)]
+    pub threads: Vec<ChatThreadSummary>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecallPitfall {
     #[serde(default)]
     pub episode_id: String,
@@ -1306,5 +1357,41 @@ mod tests {
         .unwrap();
         assert_eq!(recall.pitfalls[0].title, "WAL lock");
         assert_eq!(recall.user_corrections, vec!["Enable WAL"]);
+
+        let clear: ChatClearResponse = serde_json::from_value(json!({
+            "ok": true,
+            "chat_id": "default",
+            "context_epoch": 2,
+            "frozen_memory_epoch": 2,
+            "cleared_after_rowid": 14,
+            "last_seq": 42
+        }))
+        .unwrap();
+        assert!(clear.ok);
+        assert_eq!(clear.context_epoch, 2);
+        assert_eq!(clear.frozen_memory_epoch, 2);
+        assert_eq!(clear.cleared_after_rowid, 14);
+        assert_eq!(clear.last_seq, 42);
+
+        let threads: ChatThreadsResponse = serde_json::from_value(json!({
+            "ok": true,
+            "bot_id": "main",
+            "threads": [{
+                "chat_id": "default",
+                "title": "Home",
+                "scope_repo": "herdr-bot",
+                "is_home": true,
+                "context_epoch": 2,
+                "updated_at": 1700000000000u64,
+                "archived_at": null,
+                "last_turn_preview": "你好"
+            }]
+        }))
+        .unwrap();
+        assert!(threads.ok);
+        assert_eq!(threads.bot_id, "main");
+        assert_eq!(threads.threads.len(), 1);
+        assert!(threads.threads[0].is_home);
+        assert_eq!(threads.threads[0].last_turn_preview.as_deref(), Some("你好"));
     }
 }

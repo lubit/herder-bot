@@ -45,7 +45,7 @@ export function assertCanOrchestrate(
 export const BoardUpsertSchema = z.object({
   item_id: id.optional(),
   chat_id: id.optional(),
-  kind: z.enum(["task", "approval", "skill_proposal", "promotion_gate"]),
+  kind: z.enum(["task", "approval", "promotion_gate"]),
   status: z.enum(["working", "waiting", "needs_you", "done", "canceled"]),
   title,
   summary: z.string().max(32_000).optional(),
@@ -98,8 +98,10 @@ export class ControlPlane {
           kind = excluded.kind, status = excluded.status, title = excluded.title,
           payload_json = json_patch(bot_items.payload_json, excluded.payload_json),
           version = bot_items.version + 1, updated_at = excluded.updated_at
+        WHERE bot_items.kind <> 'skill_proposal'
         RETURNING item_id, chat_id, status, version`)
-        .get(itemId, item.chat_id ?? null, item.kind, item.status, this.clean(item.title), payload, now, now)!;
+        .get(itemId, item.chat_id ?? null, item.kind, item.status, this.clean(item.title), payload, now, now);
+      if (!row) throw new Error("Skill proposals require a Board approval action");
       return { ok: true, ...row };
     }).immediate();
   }

@@ -1,14 +1,16 @@
 import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
+import { readBotFile } from "../core/config.ts";
 import { redactText } from "../core/redact.ts";
+import { publishWithLock } from "../memory/distiller.ts";
+import { readMemoryFile } from "../memory/git-publication.ts";
 import { addHoldoutSample, ensureEvolutionTables } from "./evaluator.ts";
 import {
   CandidateManifestSchema,
-  nextCandidateVersion,
   writeCandidatePackage,
   type SkillRegistryRow,
 } from "./proposer.ts";
@@ -41,43 +43,6 @@ const SAFE_GIT_ENV = {
   GIT_TERMINAL_PROMPT: "0",
 };
 
-function runMemoryGit(directory: string, args: readonly string[], allowFailure = false): string | undefined {
-  const res = spawnSync(
-    "git",
-    [
-      "--literal-pathspecs", "-C", directory,
-      "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false",
-      "-c", "user.name=Herdr Bot", "-c", "user.email=herdr-bot@localhost",
-      ...args,
-    ],
-    { encoding: "utf8", env: SAFE_GIT_ENV, timeout: 5_000, maxBuffer: 4 * 1024 * 1024 },
-  );
-  if (res.error) throw res.error;
-  if (res.status === 0) return res.stdout;
-  if (allowFailure) return undefined;
-  throw new Error(`Memory git ${args[0]} failed: ${redactText(res.stderr.trim())}`);
-}
-
-function commitAdoptedSkillInMemoryRepo(memoryDir: string, relSkillDir: string, subject: string): void {
-  mkdirSync(memoryDir, { recursive: true, mode: 0o700 });
-  const root = realpathSync(resolve(memoryDir));
-  const checkout = runMemoryGit(process.cwd(), ["rev-parse", "--show-toplevel"], true)?.trimEnd();
-  if (root === checkout) {
-    throw new Error("Memory must use a separate Git repository");
-  }
-  const gitDirPath = join(root, ".git");
-  if (!existsSync(gitDirPath)) {
-    runMemoryGit(root, ["init", "-q"]);
-  } else if (!lstatSync(gitDirPath).isDirectory()) {
-    throw new Error("Memory requires a standalone Git repository");
-  }
-  if (runMemoryGit(root, ["rev-parse", "--show-toplevel"])?.trimEnd() !== root) {
-    throw new Error("Invalid memory Git root");
-  }
-  runMemoryGit(root, ["add", "-f", "--", relSkillDir]);
-  runMemoryGit(root, ["commit", "-q", "--only", "--allow-empty", "-m", subject, "--", relSkillDir]);
-}
-
 export function getAutonomyLevel(db: Database, skillSlug: string, repoScope: string): AutonomyGrantRow {
   const row = db
     .query<AutonomyGrantRow>("SELECT * FROM autonomy_grants WHERE skill_slug = ? AND repo_scope = ?")
@@ -98,26 +63,25 @@ export function adoptCandidate(
   context: AutonomyContext,
   input: { readonly skillSlug: string; readonly version: number; readonly repoScope: string },
 ): AutonomyGrantRow {
-  ensureEvolutionTables(context.db);
-  const reg = context.db
-    .query<SkillRegistryRow>("SELECT * FROM skills_registry WHERE skill_slug = ? AND version = ?")
-    .get(input.skillSlug, input.version);
-  if (!reg) throw new Error(`Candidate not found: ${input.skillSlug} v${input.version}`);
-  if (reg.status !== "shadow") {
-    throw new Error(`Candidate must pass holdout evaluation (shadow) before adoption; current status=${reg.status}`);
-  }
-
-  const candidateDir = resolve(context.memoryDir, "skills", "_candidates", input.skillSlug, `v${input.version}`);
   const relOfficialDir = `skills/${input.skillSlug}/v${input.version}`;
-  const officialDir = resolve(context.memoryDir, relOfficialDir);
-  if (!existsSync(candidateDir)) throw new Error(`Candidate directory missing: ${candidateDir}`);
-
-  mkdirSync(officialDir, { recursive: true, mode: 0o700 });
-  cpSync(candidateDir, officialDir, { recursive: true });
-  commitAdoptedSkillInMemoryRepo(context.memoryDir, relOfficialDir, `memory: adopt ${input.skillSlug} v${input.version}`);
-
-  const now = Date.now();
-  return context.db.transaction(() => {
+  return publishWithLock(context, `memory: adopt ${input.skillSlug} v${input.version}`, ({ root }) => {
+    const reg = context.db.query<SkillRegistryRow>("SELECT * FROM skills_registry WHERE skill_slug = ? AND version = ?")
+      .get(input.skillSlug, input.version);
+    if (!reg) throw new Error(`Candidate not found: ${input.skillSlug} v${input.version}`);
+    if (reg.status !== "shadow") {
+      throw new Error(`Candidate must pass holdout evaluation (shadow) before adoption; current status=${reg.status}`);
+    }
+    const candidateDir = join(root, "skills", "_candidates", input.skillSlug, `v${input.version}`);
+    const edits = ["manifest.json", "SKILL.md", "oracle.sh"].flatMap((name) => {
+      const after = readBotFile(join(candidateDir, name), root);
+      if (after === undefined) {
+        if (name === "manifest.json") throw new Error("Candidate file missing: " + name);
+        return [];
+      }
+      const path = relOfficialDir + "/" + name;
+      return [{ path, before: readMemoryFile(root, path), after }];
+    });
+    const now = Date.now();
     context.db.run(
       "UPDATE skills_registry SET status = 'archived' WHERE skill_slug = ? AND status = 'active' AND version != ?",
       input.skillSlug, input.version,
@@ -144,8 +108,8 @@ export function adoptCandidate(
          updated_at = excluded.updated_at`,
       input.skillSlug, input.repoScope, nextLevel, input.version, now,
     );
-    return getAutonomyLevel(context.db, input.skillSlug, input.repoScope);
-  }).immediate();
+    return { value: getAutonomyLevel(context.db, input.skillSlug, input.repoScope), edits };
+  }).value;
 }
 
 function rollbackAndDemote(
@@ -425,10 +389,9 @@ export function extractCorrectionDelta(
     }
   }
 
-  const nextVer = nextCandidateVersion(context.db, input.skillSlug);
-  writeCandidatePackage(context, {
-    skillSlug: input.skillSlug, version: nextVer, artifactKind: latest?.artifact_kind ?? "skill",
-    repoScope: input.repoScope, title: `${input.skillSlug} v${nextVer} (correction patch)`,
+  const candidate = writeCandidatePackage(context, {
+    skillSlug: input.skillSlug, artifactKind: latest?.artifact_kind ?? "skill",
+    repoScope: input.repoScope, title: `${input.skillSlug} (correction patch)`,
     summary: `Auto-generated patch from correction delta ${range} (rewriteRatio=${rewriteRatio.toFixed(2)})`,
     oracleCmd: input.oracleCmd ?? latest?.oracle_cmd ?? "true",
     triggerKeywords: keywords, sourceEpisodes: [sample.sample_id],
@@ -437,6 +400,6 @@ export function extractCorrectionDelta(
 
   return {
     changedFiles, changedLines, rewriteRatio, diffSummary,
-    regressionSampleId: sample.sample_id, demoted: runRes.demoted, patchCandidateVersion: nextVer,
+    regressionSampleId: sample.sample_id, demoted: runRes.demoted, patchCandidateVersion: candidate.version,
   };
 }

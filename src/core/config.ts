@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { BotIdSchema, findBotDirectory } from "./bot-registry.ts";
@@ -147,7 +147,36 @@ export interface BotConfig {
   readonly bot: BotSettings;
 }
 
-export function readBotFile(path: string): string | undefined {
+export function assertContainedPath(root: string, path: string): void {
+  const base = resolve(root);
+  const target = resolve(path);
+  const remainder = relative(base, target);
+  if (isAbsolute(remainder) || remainder === ".." || remainder.startsWith(".." + sep)) {
+    throw new Error("Path escapes configuration root: " + path);
+  }
+  const parts = target.split(sep).filter(Boolean);
+  let entry: string = sep;
+  let physical: string = sep;
+  for (const part of parts) {
+    entry = join(entry, part);
+    physical = join(physical, part);
+    const info = lstatSync(entry, { throwIfNoEntry: false });
+    if (!info) return;
+    const actual = realpathSync(entry);
+    // macOS exposes these system directories through fixed aliases at the filesystem root.
+    if (process.platform === "darwin" && info.isSymbolicLink() && ["/tmp", "/var", "/etc"].includes(entry)
+      && actual === "/private" + entry) {
+      physical = actual;
+      continue;
+    }
+    if (info.isSymbolicLink() || actual !== physical || ((entry === base || entry !== target) && !info.isDirectory())) {
+      throw new Error("Unsafe path under configuration root: " + entry);
+    }
+  }
+}
+
+export function readBotFileBytes(path: string, root = dirname(path)): Buffer | undefined {
+  assertContainedPath(root, path);
   const expected = lstatSync(path, { throwIfNoEntry: false });
   if (!expected) return undefined;
   if (!expected.isFile()) throw new Error("Expected a regular Bot file: " + path);
@@ -157,8 +186,13 @@ export function readBotFile(path: string): string | undefined {
     if (!actual.isFile() || actual.dev !== expected.dev || actual.ino !== expected.ino) {
       throw new Error("Bot file changed while opening: " + path);
     }
-    return readFileSync(fd, "utf8");
+    assertContainedPath(root, path);
+    return readFileSync(fd);
   } finally { closeSync(fd); }
+}
+
+export function readBotFile(path: string, root = dirname(path)): string | undefined {
+  return readBotFileBytes(path, root)?.toString("utf8");
 }
 
 export function readBotSettings(botDir: string): BotSettings {
@@ -166,6 +200,8 @@ export function readBotSettings(botDir: string): BotSettings {
 }
 
 export function ensurePrivateDirectory(directory: string): void {
+  try { assertContainedPath(directory, directory); }
+  catch (cause) { throw new Error("Expected an owned state directory: " + directory, { cause }); }
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const info = lstatSync(directory);
   if (!info.isDirectory() || (process.getuid && info.uid !== process.getuid())) {
@@ -423,20 +459,25 @@ export function loadBotConfig(botId: string, env: NodeJS.ProcessEnv = process.en
   const configDir = resolve(overrides.HERDR_BOT_CONFIG_DIR ?? join(homedir(), ".config", "herdr-core"));
   const stateDir = resolve(overrides.HERDR_BOT_STATE_DIR ?? join(homedir(), ".local", "state", "herdr-bot"));
   const memoryDir = join(configDir, "memory");
+  assertContainedPath(configDir, configDir);
   ensurePrivateDirectory(stateDir);
   if (botId === "main") {
     for (const directory of [configDir, join(configDir, "bots"), join(configDir, "bots", "main"), memoryDir]) {
+      assertContainedPath(configDir, directory);
       mkdirSync(directory, { recursive: true, mode: 0o700 });
       if (!lstatSync(directory).isDirectory()) throw new Error("Expected a Bot directory: " + directory);
     }
   }
+  assertContainedPath(configDir, memoryDir);
   const botDir = findBotDirectory(configDir, botId);
   if (!botDir) throw new Error("Unknown or unsafe Bot: " + botId);
   if (botId === "main") {
     seed(join(botDir, "bot.toml"), '[model]\nprovider = "auto"\nmodel = ""\nstrict_mcp = true\ntimeout_ms = 180000\n\n[spaces]\n\n[dlp]\nsecrets = []\n');
     seed(join(botDir, "SOUL.md"), "# Herdr Bot\n\nPrefer verified evidence and respect the memory policy of each Space.\n");
     seed(join(botDir, "MEMORY.md"), "# Memory index\n\nThe frozen index is refreshed between sessions.\n");
-    seed(join(memoryDir, "USER.md"), "# User preferences\n");
+    const userFile = join(memoryDir, "USER.md");
+    assertContainedPath(configDir, userFile);
+    seed(userFile, "# User preferences\n");
   }
   const bot = readBotSettings(botDir);
   return {

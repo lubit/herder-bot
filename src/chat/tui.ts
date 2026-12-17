@@ -12,6 +12,7 @@ import { redactText } from "../core/redact.ts";
 import type { SkillRegistryRow } from "../evolution/proposer.ts";
 import { computeEvolutionStats } from "../evolution/stats.ts";
 import { backfill } from "../memory/backfill.ts";
+import { repositoryScopeForBot } from "../memory/context.ts";
 import { MemoryMcpService } from "../memory/mcp-server.ts";
 import { ControlPlane } from "../worker/control-plane.ts";
 import { WorkerDispatcher } from "../worker/dispatcher.ts";
@@ -19,6 +20,7 @@ import { workerAgent } from "../worker/instance-guard.ts";
 import {
   BrainEngine, createProviderRegistry, FileSystemPromptFilesProvider, FtsMemoryRecallProvider,
 } from "./brain.ts";
+import { performOrcaItemAction } from "./board-routes.ts";
 import { HerdrLocalChannelAdapter, InboundHub } from "./channel.ts";
 import {
   EndpointFileSchema, SendChatRequestSchema, SqliteChatStore,
@@ -29,6 +31,7 @@ import {
   formatToolEvent, formatTurnFooter, formatUserPrompt, terminalText,
 } from "./tui-format.ts";
 import { connectTuiEvents, createTuiModelCommands, createTuiModelState, engineLabel, TUI_MODEL_HELP } from "./tui-model.ts";
+import { createTuiContextCommands, readTuiHistory, TUI_CONTEXT_HELP, type HistoryTurn } from "./tui-context.ts";
 import { createTuiRunCommands, formatHistoryTurnForTui, routeTuiRunEvent, TUI_RUN_HELP } from "./tui-runs.ts";
 
 export interface TuiOptions {
@@ -262,7 +265,7 @@ const HELP = [
   "  /skills            List skills and their autonomy levels",
   "  /stats             Show evolution stats",
   "  /backfill [days]   Import local agent history (default 14 days)",
-  "  /new [thread]      Open a new thread",
+  TUI_CONTEXT_HELP,
   TUI_MODEL_HELP,
   "  " + DISPATCH_USAGE,
   "  /thinking [on|off] Show or toggle thinking previews",
@@ -532,7 +535,10 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
 
     const snapshot = () => buildOrcaBoardSnapshot(db, baseConfig, { botId: bot.botId });
     const store = new SqliteChatStore(db, { secrets });
-    const recall = new MemoryMcpService({ db, memoryDir: config.memoryDir, secrets });
+    const startingThread = store.getChat(chatId);
+    let scopeRepo = startingThread ? startingThread.scope_repo : repoSlug;
+    const repositories = repositoryScopeForBot(config, cwd, repoSlug);
+    const recall = new MemoryMcpService({ db, memoryDir: config.memoryDir, botId: bot.botId, repositories, secrets });
     const dispatcher = new WorkerDispatcher(db, new HcClient(), { stateDir: config.stateDir, secrets });
     const controlPlane = new ControlPlane(db, dispatcher, secrets);
     const botEnv = bot.botId === "main" ? env : botCliEnvironment(config, env);
@@ -549,11 +555,30 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
         soulPath: join(bot.botDir, "SOUL.md"),
         memoryPath: join(bot.botDir, "MEMORY.md"),
         userPath: join(config.memoryDir, "USER.md"),
-      }),
-      memoryRecall: new FtsMemoryRecallProvider(db),
+      }, { db, botId: bot.botId, memoryDir: config.memoryDir, repositories }),
+      memoryRecall: new FtsMemoryRecallProvider(db, bot.botId, repositories),
     });
 
+    const replay = (turns: readonly HistoryTurn[]) => {
+      let hasReplayedTurn = false;
+      for (const turn of turns) {
+        if (turn.status !== "succeeded" || turn.reply_md === null) continue;
+        if (hasReplayedTurn) output.write("\n");
+        hasReplayedTurn = true;
+        if (turn.turn_kind !== "user") {
+          output.write(formatHistoryTurnForTui({ ...turn, client_msg_id: turn.client_msg_id ?? "" }, styler, secrets) + "\n");
+        } else {
+          output.write(
+            styler.yellow("you> " + clean(turn.user_text).slice(0, 200)) + "\n"
+            + styler.dim("assistant> " + clean(turn.reply_md).slice(0, 400)) + "\n",
+          );
+        }
+      }
+    };
     const initialDaemon = await refreshDaemon();
+    const initialHistory = terminal && initialDaemon
+      ? await readTuiHistory(store, chatId, initialDaemon).catch(() => undefined) : undefined;
+    if (initialHistory?.bot_id === bot.botId) chatCursor.seq = initialHistory.last_seq;
     if (initialDaemon && terminal) {
       await subscribe(initialDaemon);
       if (!initialDaemon.events?.isOpen()) scheduleReconnect();
@@ -563,27 +588,12 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
       "Needs you " + bot.needsYouCount,
       "Workers " + bot.homeChat.workers.filter((worker) => worker.status === "working").length,
       "记忆 " + initial.skillsAndStats.episodes.total, "/model · /runs · /dispatch · /help"].join(" · "));
-    if (terminal) {
-      let hasReplayedTurn = false;
-      for (const turn of store.listTurns(chatId, 6)) {
-        if (turn.status !== "succeeded" || turn.reply_md === null) continue;
-        if (hasReplayedTurn) output.write("\n");
-        hasReplayedTurn = true;
-        if (turn.turn_kind !== "user") {
-          output.write(formatHistoryTurnForTui(turn, styler, secrets) + "\n");
-        } else {
-          output.write(
-            styler.yellow("you> " + clean(turn.user_text).slice(0, 200)) + "\n"
-            + styler.dim("assistant> " + clean(turn.reply_md).slice(0, 400)) + "\n",
-          );
-        }
-      }
-    }
+    if (terminal) replay(initialHistory?.bot_id === bot.botId ? initialHistory.turns : store.listTurns(chatId, 6));
 
     const sendTurn = async (line: string) => {
       const override = models.turnOverride();
       const request = SendChatRequestSchema.parse({
-        chat_id: chatId, client_msg_id: "tui-" + randomUUID(), text: line, channel: "herdr_local", scope_repo: repoSlug, ...override,
+        chat_id: chatId, client_msg_id: "tui-" + randomUUID(), text: line, channel: "herdr_local", scope_repo: scopeRepo ?? undefined, ...override,
       });
       if (terminal && turnsExecuted > 1) output.write("\n");
       const renderer = createTurnRenderer(output, terminal, styler, spinner, models.current(), showThinking);
@@ -620,6 +630,18 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
     const handlers: Readonly<Record<string, (arg: string) => string | Promise<string>>> = {
       ...createTuiRunCommands({ ...daemonCommands, secrets }),
       ...createTuiModelCommands({ ...daemonCommands, botDir: config.botDir, registry, state: models, getChatId: () => chatId }),
+      ...createTuiContextCommands({ store, botId: bot.botId, homeId: bot.homeChat.chatId, repoSlug,
+        currentChat: () => chatId, getDaemon: refreshDaemon, onUsedDaemon: daemonCommands.onUsedDaemon,
+        clearLocal: (id) => local.clearChatContext(id),
+        async select(id, repo, seq, turns) {
+          chatId = id;
+          scopeRepo = repo;
+          chatCursor = { seq };
+          if (terminal) output.write("\x1b[2J\x1b[H");
+          replay(turns);
+          if (remote && terminal) await subscribe(remote);
+        },
+      }),
       "/help": () => HELP,
       "/board": () => formatBoard(snapshot().board),
       "/act": async (arg) => {
@@ -631,29 +653,26 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
           : target;
         if (!itemId) throw new Error("Item not found: " + target);
         const daemon = await refreshDaemon();
+        const offlineAction = () => {
+          if (!db.query("SELECT 1 FROM bot_items WHERE item_id = ? AND kind = 'skill_proposal' AND json_extract(payload_json, '$.source') = 'reflection'").get(itemId)) {
+            return { ok: true, ...actOnOrcaItem(db, { itemId, action, choice }) };
+          }
+          const { body, statusCode } = performOrcaItemAction({ db, store, localAdapter: adapter, memoryDir: config.memoryDir, secrets,
+            reflectionRepositories: (botId) => botId === bot.botId ? repositories : undefined }, { item_id: itemId, action, choice });
+          if (statusCode !== 200) throw new Error(String(body.message ?? body.error));
+          return body;
+        };
         const result = daemon
           ? await daemon.api<{ ok?: boolean; status?: string }>("/v1/orca/items/action", 5_000, { item_id: itemId, action, choice })
-          : { ok: true, ...actOnOrcaItem(db, { itemId, action, choice }) };
+          : offlineAction();
         if (result?.ok !== true || typeof result.status !== "string") throw new Error("Invalid botd action response");
         usedDaemon ||= daemon !== undefined;
         return "Updated " + itemId + " -> " + result.status;
       },
       "/workers": () => formatWorkers(snapshot().bots.find(({ botId }) => botId === bot.botId)!.homeChat.workers),
-      "/recall": (query) => formatRecall(recall, repoSlug, query, secrets),
+      "/recall": (query) => formatRecall(recall, scopeRepo ?? repoSlug, query, secrets),
       "/skills": () => formatSkills(db, snapshot().skillsAndStats.skills),
       "/stats": () => formatStats(db),
-      "/new": async (name) => {
-        const thread = name || "chat-" + Date.now() + "-" + randomUUID().slice(0, 8);
-        const next = name || bot.botId !== "main" ? bot.botId + ":" + thread : thread;
-        if (next === bot.homeChat.chatId || next.length > 128 || /\p{Cc}/u.test(next)) throw new Error("Invalid thread name");
-        db.transaction(() => store.ensureChat({ chat_id: next, bot_id: bot.botId, scope_repo: repoSlug })).immediate();
-        if (chatId !== next) {
-          chatId = next;
-          chatCursor = { seq: null };
-          if (remote) await subscribe(remote);
-        }
-        return "Switched to new thread: " + chatId;
-      },
       "/dispatch": async (arg) => {
         const worker = await controlPlane.dispatchWorker({ chat_id: chatId, ...dispatchArgs(arg, bot.botDir, cwd) });
         return ["Worker dispatched", "  work_id: " + worker.work_id, "  terminal_id: " + worker.terminal_id,

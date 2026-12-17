@@ -263,3 +263,50 @@ herdr-bot/
 **Goal**: 搭建仓库 `rust/` Cargo workspace，将最受益的沙箱包装器（`bin/hc-bot-wrap.ts`）和 3 个 `python3` Hook 脚本（`hooks/*-hook.sh`）迁移为原生单文件 Rust 二进制，消除沙箱暴露 Bun 运行时和 Hook 冷启动延迟。
 
 **Status**: Not Started
+
+---
+
+## Stage 12 (v2.0 P0): 会话治理（`/clear` 与导航）、记忆体系 v2（原子记忆与编译物化）与 Sleep-Time 反思闭环
+
+**Goal**: 落地 `TECHNICAL_DESIGN.md` 第 5 章 P0 核心能力，彻底解决 Home Chat 无法清理上下文、`run_summary` 失忆断层、L0-L3 记忆投毒与自进化无闭环问题；保持 TS/Rust 双端 SQLite Schema 与 HTTP 契约 100% 一致，由 Antigravity（Track A: Rust 全栈）与 Codex（Track B: TS 全栈）零文件冲突并行落地，最后由 **Codex 对全量改动执行最终对抗 Review**。
+
+### 冻结共享契约（双端对齐）
+- **SQLite Schema**：`chats` 新增 `context_epoch INTEGER NOT NULL DEFAULT 1`、`cleared_after_turn_rowid INTEGER NOT NULL DEFAULT 0`；新增 `memory_items`、`reflection_cursors`、`evolution_rejections` 三表（定义见 `TECHNICAL_DESIGN.md §5.4`）。
+- **HTTP API**：
+  - `POST /v1/chat/clear`：入参 `{ chat_id?: string }`（默认 `"default"`）；若有 `running` 回合返回 `409 { ok: false, error: "turn_in_progress" }`；成功则单事务推进 `context_epoch += 1`、`frozen_memory_epoch += 1`、`cleared_after_turn_rowid = MAX(rowid)`、回收常驻 CLI 槽位并失效前缀缓存，返回 `{ ok: true, chat_id, context_epoch, frozen_memory_epoch, cleared_after_rowid, last_seq }`。
+  - `GET /v1/chat/threads?bot_id=<id>&include_archived=<0|1>`：返回 `{ ok: true, bot_id, threads: [{ chat_id, title, scope_repo, is_home, context_epoch, updated_at, archived_at, last_turn_preview }] }`。
+  - `GET /v1/chat/turns?chat_id=<id>&limit=<n>`：只返回 `rowid > chats.cleared_after_turn_rowid` 的回合。
+
+### 并行分工（零文件重叠）
+| 轨道 | 执行 Agent | 独占文件范围 | 核心交付 |
+|---|---|---|---|
+| **Track A** | **Antigravity (`agy-arch`)** | `rust/crates/core/src/{migrate,db,brain,pool,memory}.rs`, `rust/crates/protocol/src/{types,client}.rs`, `rust/crates/daemon/src/{http,tests}.rs`, `rust/crates/tui/src/{commands,app,editor}.rs` | 1. Rust SQLite Schema Parity（`chats` 水位线列 + `memory_items`/`reflection_cursors`/`evolution_rejections`）；<br>2. `clear_chat_context` + `list_chats` + `list_recent_turns`/`build_history` 水位线过滤 + `run_summary` 纳入上下文 + 回收 CLI 槽位与前缀缓存；<br>3. 修复 `brain.rs` `.mcp.json` 检测路径与 `pool.rs` `warm()` session_key 校验；<br>4. 修复 `memory.rs` FTS5 强 AND、可信度加权与 `brain.rs` 动态记忆 ≤6000 chars 预算截断；<br>5. Rust Protocol + Daemon `/v1/chat/clear` & `/v1/chat/threads`；<br>6. Rust TUI `/clear`、`Ctrl+L` 纯清屏、`/home`、`/threads`、`/switch`（拉历史回显 + 游标续订）与 `/` 补全 + 全量 `cargo test`。 |
+| **Track B** | **Codex (`codex-arch`)** | `src/core/{migrate,db,repo-id}.ts`, `src/chat/{contracts,brain,server,tui}.ts`, `src/memory/{harvester,memory-items,compiler,search,mcp-server,distiller}.ts`, `src/evolution/reflection.ts`, `bin/hc-bot.ts`, `tests/**` | 1. TS SQLite Schema Parity + `canonicalRepoId`（规范化 git remote / realpath 哈希）；<br>2. TS Daemon `POST /v1/chat/clear` & `GET /v1/chat/threads` + `brain.ts` 水位线/`run_summary`/≤6000 chars 记忆预算 + TS TUI `/clear`/`/home`/`/threads`/`/switch`；<br>3. `harvester.ts` 补采 `tool_use`/`tool_result` 摘要与 Failure-to-Fix 轨迹；<br>4. 新增 `memory-items.ts`（原子 CRUD + `ADD/UPDATE/SUPERSEDE/NOOP` 冲突消解 + 代谢 GC 含 `pinned/arch_invariant` 豁免 & Git 变更 `stale` 标记）与 `compiler.ts`（编译物化 `USER.md` / `knowledge/<repo>.md` / `MEMORY.md` + `content_hash`）；<br>5. 修复 `search.ts` & `mcp-server.ts` SQL 前置三层作用域过滤 + FTS5 加权匹配与可信度排序；<br>6. 新增 `src/evolution/reflection.ts`（增量游标消费 + Level A Verified 自动提交 + Level B 每日限流提案 + Reject 30 天冷却 + 禁自动改 `SOUL.md`）及 CLI `hc-bot mem reflect|gc|rollback <commit>`（`git revert` + 重建索引 + 刷新 epoch）+ 全量 `tsc --noEmit` & `bun test`。 |
+
+**Success Criteria**:
+- Rust：`cargo test --manifest-path rust/Cargo.toml` 全绿，无编译警告。
+- TypeScript：`./node_modules/.bin/tsc --noEmit` 0 error，`bun test` 100% 全绿，新增文件 `< 800` 行，零 `console.log`。
+- 双端 Schema 校验通过（TS 与 Rust 建库表结构/列/约束完全一致），`/v1/chat/clear` 与 `/v1/chat/threads` 契约一致。
+- **Codex 最终对抗 Review** 通过，所有阻断/高危问题清零后验收。
+
+**Tests**:
+- Rust：`rust/crates/daemon/src/tests.rs`、core/tui 单元测试覆盖 `/v1/chat/clear`（含 409 拦截、外键保留、水位线生效、pool 回收）、`/v1/chat/threads`、`/clear`、`Ctrl+L`、`/switch`、FTS5 召回与预算截断。
+- TS：`tests/unit/migrate-parity.test.ts`、`tests/unit/chat-clear.test.ts`、`tests/unit/memory-items-compiler.test.ts`、`tests/unit/reflection-rollback.test.ts`。
+
+**Status**: Complete
+
+---
+
+## Stage 13 (v2.0 P1): 仓库验证契约、异构多模型 Review、长对话压缩与 Holdout A/B 评测
+
+**Goal**: 将 `Verify Contract` + 沙箱自修循环与 L2 Skill 热路径注入并入 `RunSupervisor`；上线 `chat_checkpoints` 滚动压缩、真实 `Correction Delta` 管道与基于历史 Commit 的离线回放评测。
+
+**Status**: Not Started
+
+---
+
+## Stage 14 (v2.0 P2): 记忆/Skill 因果归因淘汰、数据驱动路由与分域 L3→L4 自治
+
+**Goal**: 按挂载效用自动淘汰负收益记忆/Skill；基于 `(任务 × 仓库)` 遥测驱动智能路由；按 `Bot × 仓库 × 技能版本` 开放窄域 L3→L4 独立交付与一票熔断。
+
+**Status**: Not Started
