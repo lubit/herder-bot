@@ -1,13 +1,21 @@
 use std::cell::Cell;
+use std::ops::Range;
 
 use herdr_bot_protocol::ModelCatalog;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::files::{FileIndex, escape_file_ref_path, unescape_file_ref_path};
 use crate::text::display_width;
+
+const FILE_REF_PREFIX: &str = "@file:";
+const PATH_COMMANDS: &[&str] = &["/edit", "/files"];
 
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/board", "Show Needs you, In progress, Planned and Closed"),
-    ("/act", "/act <approve|start|defer|close|cancel> <#shortId|itemId> [choice]"),
+    (
+        "/act",
+        "/act <approve|start|defer|close|cancel> <#shortId|itemId> [choice]",
+    ),
     ("/workers", "List active and recent Workers"),
     ("/runs", "/runs [open|all]"),
     ("/run", "/run <run_id>"),
@@ -19,7 +27,10 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/stats", "Show evolution stats"),
     ("/backfill", "/backfill [days]"),
     ("/new", "/new [thread]"),
-    ("/clear", "Clear current session context (keeps memory & running jobs)"),
+    (
+        "/clear",
+        "Clear current session context (keeps memory & running jobs)",
+    ),
     ("/home", "Switch back to this bot's Home Chat"),
     ("/model", "/model [agent|model|effort|reset]"),
     ("/agent", "/agent <id>"),
@@ -28,7 +39,18 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/thinking", "/thinking [summary|on|off]"),
     ("/threads", "/threads [all] — List threads for this bot"),
     ("/switch", "/switch <chat_id|#N> — Switch to another thread"),
-    ("/copy", "/copy [reply|code] — Copy latest reply or last code block"),
+    (
+        "/copy",
+        "/copy [reply|code] — Copy latest reply or last code block",
+    ),
+    (
+        "/files",
+        "/files [path] — Browse files with yazi (or press Ctrl+O)",
+    ),
+    (
+        "/edit",
+        "/edit [path] — Edit a file or draft in an external editor (or press Ctrl+G)",
+    ),
     ("/stop", "Cancel the current reply"),
     ("/help", "Show available commands"),
     ("/exit", "Exit Herdr Bot TUI"),
@@ -53,6 +75,8 @@ const COMMANDS_WITH_ARGS: &[&str] = &[
     "/threads",
     "/switch",
     "/copy",
+    "/files",
+    "/edit",
 ];
 
 const FALLBACK_PROVIDERS: &[(&str, &str)] = &[
@@ -99,6 +123,7 @@ pub struct CompletionSources {
     pub repos: Vec<RepoCandidate>,
     pub spaces: Vec<SpaceCandidate>,
     pub terminals: Vec<TerminalCandidate>,
+    pub files: FileIndex,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +234,39 @@ impl InputEditor {
         self.history_idx = None;
         self.text.insert_str(self.cursor, &cleaned);
         self.cursor += cleaned.len();
+        self.reset_popup_state();
+    }
+
+    pub fn replace_draft(&mut self, draft: &str) {
+        self.clear();
+        self.insert_str(draft);
+    }
+
+    pub fn insert_file_refs(&mut self, paths: &[String]) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut range =
+            file_ref_at_cursor(&self.text, self.cursor).unwrap_or(self.cursor..self.cursor);
+        if self.text[range.end..].starts_with(' ') {
+            range.end += 1;
+        }
+        let mut replacement = String::new();
+        if self.text[..range.start]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| !ch.is_whitespace())
+        {
+            replacement.push(' ');
+        }
+        for path in paths {
+            replacement.push_str(FILE_REF_PREFIX);
+            replacement.push_str(&escape_file_ref_path(path));
+            replacement.push(' ');
+        }
+        self.cursor = range.start + replacement.len();
+        self.text.replace_range(range, &replacement);
+        self.history_idx = None;
         self.reset_popup_state();
     }
 
@@ -430,6 +488,10 @@ impl InputEditor {
     /// has not yet typed an exact match (or picked a mention prefix like `@repo:`); returns
     /// `false` when already complete so the caller proceeds to submit the input.
     pub fn try_accept_completion_on_enter(&mut self, sources: &CompletionSources) -> bool {
+        // Keep Enter available for opening a new path or editing an empty draft.
+        if path_command(&self.text).is_some() {
+            return false;
+        }
         let Some(comp) = self.active_completion(sources) else {
             return false;
         };
@@ -450,16 +512,20 @@ impl InputEditor {
             return false;
         }
         let mut replacement = item.insert.clone();
-        let suffix_starts_with_space = self.text[comp.replace_end..]
-            .chars()
-            .next()
-            .is_some_and(|c| c == ' ');
+        let suffix_starts_with_space = self.text[comp.replace_end..].starts_with(' ');
+        let reuse_file_separator = item.append_space
+            && suffix_starts_with_space
+            && item.insert.starts_with(FILE_REF_PREFIX);
+        let extend_quoted_directory = item.label.ends_with('/')
+            && item.insert.starts_with(['\'', '"'])
+            && path_command(&self.text).is_some();
         if item.append_space && !suffix_starts_with_space {
             replacement.push(' ');
         }
         self.text
             .replace_range(comp.replace_start..comp.replace_end, &replacement);
-        self.cursor = comp.replace_start + replacement.len();
+        self.cursor = comp.replace_start + replacement.len() + usize::from(reuse_file_separator)
+            - usize::from(extend_quoted_directory);
         self.history_idx = None;
         self.reset_popup_state();
         true
@@ -602,6 +668,12 @@ fn compute_completion(
 ) -> Option<ActiveCompletion> {
     let before = &text[..cursor];
 
+    if let Some((command, end)) = path_command(text)
+        && cursor > end
+    {
+        return compute_path_completion(text, cursor, end, command == "/edit", sources);
+    }
+
     // 1. Check `@repo:` / `@terminal:` / `@space:` (or `@` prefix) at cursor anywhere in text.
     if let Some(mention) = compute_mention_completion(text, cursor, sources) {
         return Some(mention);
@@ -668,19 +740,43 @@ fn compute_completion(
 
     let candidates = match cmd {
         "/thinking" if arg_index == 0 => vec![
-            ("summary".to_string(), "临时摘要，回复时自动清除（默认）".to_string(), false),
+            (
+                "summary".to_string(),
+                "临时摘要，回复时自动清除（默认）".to_string(),
+                false,
+            ),
             ("on".to_string(), "永久输出完整思考过程".to_string(), false),
-            ("off".to_string(), "隐藏思考预览，仅保留进度".to_string(), false),
+            (
+                "off".to_string(),
+                "隐藏思考预览，仅保留进度".to_string(),
+                false,
+            ),
         ],
         "/copy" if arg_index == 0 => vec![
-            ("reply".to_string(), "复制最近一条完整回复（默认）".to_string(), false),
-            ("code".to_string(), "复制最近一条回复中的最后一个代码块".to_string(), false),
+            (
+                "reply".to_string(),
+                "复制最近一条完整回复（默认）".to_string(),
+                false,
+            ),
+            (
+                "code".to_string(),
+                "复制最近一条回复中的最后一个代码块".to_string(),
+                false,
+            ),
         ],
         "/agent" if arg_index == 0 => provider_candidates(sources, false),
         "/effort" if arg_index == 0 => effort_candidates(sources, &sources.active_provider),
         "/runs" if arg_index == 0 => vec![
-            ("open".to_string(), "仅显示进行中/等待回答的 Runs".to_string(), false),
-            ("all".to_string(), "显示全部 Runs（含已完成）".to_string(), false),
+            (
+                "open".to_string(),
+                "仅显示进行中/等待回答的 Runs".to_string(),
+                false,
+            ),
+            (
+                "all".to_string(),
+                "显示全部 Runs（含已完成）".to_string(),
+                false,
+            ),
         ],
         "/act" if arg_index == 0 => vec![
             ("approve".to_string(), "批准待确认条目".to_string(), true),
@@ -689,11 +785,9 @@ fn compute_completion(
             ("close".to_string(), "关闭条目".to_string(), true),
             ("cancel".to_string(), "取消条目".to_string(), true),
         ],
-        "/threads" if arg_index == 0 => vec![(
-            "all".to_string(),
-            "包含已归档线程".to_string(),
-            false,
-        )],
+        "/threads" if arg_index == 0 => {
+            vec![("all".to_string(), "包含已归档线程".to_string(), false)]
+        }
         "/model" => model_arg_candidates(sources, arg_index, &prior_tokens),
         _ => return None,
     };
@@ -708,25 +802,189 @@ fn compute_completion(
     })
 }
 
+fn path_command(text: &str) -> Option<(&str, usize)> {
+    let input = text.trim_start();
+    if !input.starts_with('/') {
+        return None;
+    }
+    let end = input.find(char::is_whitespace).unwrap_or(input.len());
+    let command = &input[..end];
+    (PATH_COMMANDS.contains(&command) && !text.contains(['\n', '\r']))
+        .then_some((command, text.len() - input.len() + end))
+}
+
+fn compute_path_completion(
+    text: &str,
+    cursor: usize,
+    command_end: usize,
+    edit: bool,
+    sources: &CompletionSources,
+) -> Option<ActiveCompletion> {
+    let args = &text[command_end..];
+    let path = args.trim_start();
+    let replace_start = text.len() - path.len();
+    if cursor < replace_start {
+        return None;
+    }
+    let mut query = &text[replace_start..cursor];
+    let quote = query.chars().next().filter(|&ch| matches!(ch, '\'' | '"'));
+    if let Some(quote) = quote {
+        query = &query[quote.len_utf8()..];
+        // Recognize an optional closing quote, including after accepting a directory.
+        query = query.trim_end().strip_suffix(quote).unwrap_or(query);
+    }
+    let file_ref = edit && query.starts_with(FILE_REF_PREFIX);
+    let decoded;
+    if file_ref {
+        decoded = unescape_file_ref_path(&query[FILE_REF_PREFIX.len()..]);
+        query = &decoded;
+    }
+    if query == "~" || query.starts_with("~/") || std::path::Path::new(query).is_absolute() {
+        return None;
+    }
+    let items = sources
+        .files
+        .matches(query, 12)
+        .into_iter()
+        .map(|entry| {
+            let mut path = entry.path.clone();
+            if path == "~" || path.starts_with("~/") || (edit && path.starts_with(FILE_REF_PREFIX))
+            {
+                // Keep a literal workspace name from being interpreted as a prefix.
+                path.insert_str(0, "./");
+            }
+            if file_ref {
+                path = format!("{FILE_REF_PREFIX}{}", escape_file_ref_path(&path));
+            }
+            let insert = match quote {
+                Some(quote) => format!("{quote}{path}{quote}"),
+                None if path.trim() != path || path.starts_with(['\'', '"']) => {
+                    format!("\"{path}\"")
+                }
+                None => path,
+            };
+            CompletionItem {
+                label: entry.path.clone(),
+                detail: if entry.is_dir {
+                    "dir · Tab 继续浏览"
+                } else {
+                    "file"
+                }
+                .to_owned(),
+                insert,
+                append_space: false,
+                hint_only: false,
+            }
+        })
+        .collect();
+    Some(ActiveCompletion {
+        replace_start,
+        replace_end: text.len(),
+        typed: path.to_owned(),
+        items,
+        selected: 0,
+    })
+}
+
+fn file_ref_at_cursor(text: &str, cursor: usize) -> Option<Range<usize>> {
+    let mut start = text[..cursor].rfind('\n').map_or(0, |pos| pos + 1);
+    while start <= cursor {
+        let rest = &text[start..];
+        let (end, is_file_ref) = if let Some(path) = rest.strip_prefix(FILE_REF_PREFIX) {
+            (
+                start + FILE_REF_PREFIX.len() + file_ref_path_end(path),
+                true,
+            )
+        } else {
+            (
+                start + rest.find(char::is_whitespace).unwrap_or(rest.len()),
+                false,
+            )
+        };
+        if cursor <= end {
+            return (is_file_ref && cursor > start).then_some(start..end);
+        }
+        start = end + text[end..].chars().next()?.len_utf8();
+    }
+    None
+}
+
+fn file_ref_path_end(path: &str) -> usize {
+    let mut chars = path.char_indices().peekable();
+    while let Some((offset, ch)) = chars.next() {
+        if ch == '\\'
+            && chars
+                .peek()
+                .is_some_and(|&(_, next)| matches!(next, '\\' | ' '))
+        {
+            chars.next();
+        } else if ch.is_ascii_whitespace() {
+            // Non-ASCII spaces can occur in file names without an escape.
+            return offset;
+        }
+    }
+    path.len()
+}
+
 fn compute_mention_completion(
     text: &str,
     cursor: usize,
     sources: &CompletionSources,
 ) -> Option<ActiveCompletion> {
     let before = &text[..cursor];
-    let token_start = before
-        .rfind(char::is_whitespace)
-        .map(|i| i + before[i..].chars().next().map_or(1, char::len_utf8))
-        .unwrap_or(0);
+    let (token_start, token_end) = match file_ref_at_cursor(text, cursor) {
+        Some(range) => (range.start, range.end),
+        None => (
+            before.rfind(char::is_whitespace).map_or(0, |i| {
+                i + before[i..].chars().next().map_or(1, char::len_utf8)
+            }),
+            cursor
+                + text[cursor..]
+                    .find(char::is_whitespace)
+                    .unwrap_or(text.len() - cursor),
+        ),
+    };
     let token_before = &before[token_start..cursor];
     if !token_before.starts_with('@') {
         return None;
     }
-    let token_end = text[cursor..]
-        .find(char::is_whitespace)
-        .map(|rel| cursor + rel)
-        .unwrap_or(text.len());
     let typed_full = &text[token_start..token_end];
+
+    if let Some(query) = token_before.strip_prefix(FILE_REF_PREFIX) {
+        let decoded = unescape_file_ref_path(query);
+        let mut items: Vec<_> = sources
+            .files
+            .matches(&decoded, 12)
+            .into_iter()
+            .map(|entry| CompletionItem {
+                label: entry.path.clone(),
+                detail: if entry.is_dir {
+                    "dir · Enter/Tab 继续浏览".to_owned()
+                } else {
+                    "file".to_owned()
+                },
+                insert: format!("{FILE_REF_PREFIX}{}", escape_file_ref_path(&entry.path)),
+                append_space: !entry.is_dir,
+                hint_only: false,
+            })
+            .collect();
+        if sources.files.is_empty() && decoded.is_empty() {
+            items.push(CompletionItem {
+                label: "@file:<path>".to_owned(),
+                detail: "输入文件路径，或按 Ctrl+O 打开 yazi".to_owned(),
+                insert: FILE_REF_PREFIX.to_owned(),
+                append_space: false,
+                hint_only: true,
+            });
+        }
+        return Some(ActiveCompletion {
+            replace_start: token_start,
+            replace_end: token_end,
+            typed: typed_full.to_owned(),
+            items,
+            selected: 0,
+        });
+    }
 
     if let Some(query) = token_before.strip_prefix("@repo:") {
         let mut items = filter_mention_candidates(
@@ -828,6 +1086,10 @@ fn compute_mention_completion(
                 format!("引用 Space 空间（{} 个候选）", sources.spaces.len())
             },
         ),
+        (
+            FILE_REF_PREFIX,
+            format!("引用工作区路径（{} 个候选）", sources.files.len()),
+        ),
     ];
     let items: Vec<CompletionItem> = prefixes
         .into_iter()
@@ -907,7 +1169,10 @@ fn filter_and_rank_items(
     prefix_hits
 }
 
-fn provider_candidates(sources: &CompletionSources, append_space: bool) -> Vec<(String, String, bool)> {
+fn provider_candidates(
+    sources: &CompletionSources,
+    append_space: bool,
+) -> Vec<(String, String, bool)> {
     if let Some(catalog) = &sources.model_catalog
         && !catalog.providers.is_empty()
     {
@@ -961,7 +1226,10 @@ fn model_candidates_for_provider(
     out
 }
 
-fn effort_candidates(sources: &CompletionSources, provider_id: &str) -> Vec<(String, String, bool)> {
+fn effort_candidates(
+    sources: &CompletionSources,
+    provider_id: &str,
+) -> Vec<(String, String, bool)> {
     if let Some(catalog) = &sources.model_catalog
         && let Some(entry) = catalog.providers.iter().find(|p| p.id == provider_id)
         && !entry.supported_efforts.is_empty()
@@ -978,7 +1246,11 @@ fn effort_candidates(sources: &CompletionSources, provider_id: &str) -> Vec<(Str
                 (e.clone(), desc, false)
             })
             .collect();
-        out.push(("default".to_string(), "恢复引擎默认推理强度".to_string(), false));
+        out.push((
+            "default".to_string(),
+            "恢复引擎默认推理强度".to_string(),
+            false,
+        ));
         return out;
     }
     FALLBACK_EFFORTS
@@ -995,10 +1267,26 @@ fn model_arg_candidates(
     match arg_index {
         0 => {
             let mut out = vec![
-                ("agent".to_string(), "切换智能体 (/model agent <id>)".to_string(), true),
-                ("model".to_string(), "切换当前智能体模型 (/model model <name>)".to_string(), true),
-                ("effort".to_string(), "设置推理强度 (/model effort <level>)".to_string(), true),
-                ("reset".to_string(), "重置智能体/模型/强度为默认".to_string(), false),
+                (
+                    "agent".to_string(),
+                    "切换智能体 (/model agent <id>)".to_string(),
+                    true,
+                ),
+                (
+                    "model".to_string(),
+                    "切换当前智能体模型 (/model model <name>)".to_string(),
+                    true,
+                ),
+                (
+                    "effort".to_string(),
+                    "设置推理强度 (/model effort <level>)".to_string(),
+                    true,
+                ),
+                (
+                    "reset".to_string(),
+                    "重置智能体/模型/强度为默认".to_string(),
+                    false,
+                ),
             ];
             out.extend(provider_candidates(sources, true));
             out
@@ -1078,6 +1366,7 @@ mod tests {
                 id: "t16f".into(),
                 detail: "coordinator · running".into(),
             }],
+            ..Default::default()
         }
     }
 
@@ -1195,6 +1484,254 @@ mod tests {
         assert!(empty_comp.items[0].hint_only);
         assert!(empty_comp.items[0].label.contains("@space:"));
         assert!(!ed.try_accept_completion_on_enter(&sources));
+    }
+
+    #[test]
+    fn completes_files_command_and_offers_a_file_ref_hint_for_an_empty_index() {
+        let mut editor = InputEditor::new();
+        let sources = CompletionSources::default();
+        editor.insert_str("/fil");
+        assert!(editor.accept_completion(&sources));
+        assert_eq!(editor.text(), "/files ");
+
+        editor.clear();
+        editor.insert_str("@f");
+        assert!(editor.try_accept_completion_on_enter(&sources));
+        assert_eq!(editor.text(), "@file:");
+        let completion = editor.active_completion(&sources).unwrap();
+        assert_eq!(completion.items.len(), 1);
+        assert!(completion.items[0].hint_only);
+        assert!(!editor.accept_completion(&sources));
+        assert!(!editor.try_accept_completion_on_enter(&sources));
+        editor.insert_char('x');
+        assert!(editor.active_completion(&sources).is_none());
+    }
+
+    #[test]
+    fn edit_and_files_complete_paths_only_on_tab() {
+        let folder = "docs/CJK 子目录/";
+        let filename = "docs/CJK 子目录/new file.md";
+        let sources = CompletionSources {
+            files: FileIndex {
+                entries: [folder, filename, "new_file.md.bak"]
+                    .into_iter()
+                    .map(|path| crate::files::FileEntry {
+                        path: path.to_owned(),
+                        is_dir: path.ends_with('/'),
+                    })
+                    .collect(),
+                truncated: false,
+            },
+            ..Default::default()
+        };
+        let mut editor = InputEditor::new();
+        editor.insert_str("/edi");
+        assert!(editor.accept_completion(&sources));
+        assert_eq!(editor.text(), "/edit ");
+
+        for command in PATH_COMMANDS {
+            for draft in [format!("{command} "), format!("{command} new_file.md")] {
+                editor.replace_draft(&draft);
+                assert!(editor.active_completion(&sources).is_some());
+                assert!(!editor.try_accept_completion_on_enter(&sources));
+                assert_eq!(editor.text(), draft);
+            }
+            editor.replace_draft(command);
+            assert!(!editor.try_accept_completion_on_enter(&sources));
+
+            editor.replace_draft(&format!("{command} docs/CJK 子"));
+            assert!(editor.accept_completion(&sources));
+            assert_eq!(editor.text(), format!("{command} {folder}"));
+            assert!(editor.accept_completion(&sources));
+            assert_eq!(editor.text(), format!("{command} {filename}"));
+            assert!(!editor.try_accept_completion_on_enter(&sources));
+
+            for quote in ['\'', '"'] {
+                editor.replace_draft(&format!("  {command} {quote}docs/CJK"));
+                assert!(editor.accept_completion(&sources));
+                assert_eq!(editor.text(), format!("  {command} {quote}{folder}{quote}"));
+                assert_eq!(&editor.text[editor.cursor..], quote.to_string());
+                assert!(!editor.try_accept_completion_on_enter(&sources));
+                editor.insert_str("new f");
+                assert!(editor.accept_completion(&sources));
+                assert_eq!(
+                    editor.text(),
+                    format!("  {command} {quote}{filename}{quote}")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn edit_completion_replaces_entire_path_and_preserves_literal_names() {
+        let sources = CompletionSources {
+            files: FileIndex {
+                entries: [
+                    "my directory/文件.txt",
+                    "@file:literal.md",
+                    " trailing ",
+                    "~",
+                ]
+                .into_iter()
+                .map(|path| crate::files::FileEntry {
+                    path: path.to_owned(),
+                    is_dir: false,
+                })
+                .collect(),
+                truncated: false,
+            },
+            ..Default::default()
+        };
+        let mut editor = InputEditor::new();
+        editor.replace_draft(r#"/edit "my directory/旧 名.md"  "#);
+        editor.cursor = r#"/edit "my directory/"#.len();
+        assert!(editor.accept_completion(&sources));
+        assert_eq!(editor.text(), r#"/edit "my directory/文件.txt""#);
+
+        for (typed, expected) in [
+            (
+                r"/edit @file:my\ dir",
+                r"/edit @file:my\ directory/文件.txt",
+            ),
+            ("/edit @file:lit", "/edit @file:./@file:literal.md"),
+            ("/edit trail", r#"/edit " trailing ""#),
+            ("/edit ./~", "/edit ./~"),
+        ] {
+            editor.replace_draft(typed);
+            assert!(!editor.try_accept_completion_on_enter(&sources));
+            assert!(editor.accept_completion(&sources));
+            assert_eq!(editor.text(), expected);
+        }
+        for typed in ["/edit ~/", "/edit /", "/edit \nmy dir"] {
+            editor.replace_draft(typed);
+            assert!(editor.active_completion(&sources).is_none());
+        }
+    }
+
+    #[test]
+    fn replaces_draft_with_normalized_text_without_recording_history() {
+        let mut editor = InputEditor::new();
+        editor.insert_str("previous message");
+        editor.submit();
+        editor.insert_str("unsent draft");
+        editor.history_prev();
+        editor.popup_selected = 4;
+        editor.scroll_top.set(2);
+        editor.replace_draft("替换\r\n多行\r\t末尾\u{1b}");
+        assert_eq!(editor.text(), "替换\n多行\n\t末尾");
+        assert_eq!(editor.cursor, editor.text().len());
+        assert_eq!(editor.history, ["previous message"]);
+        assert_eq!(editor.history_idx, None);
+        assert!(editor.draft_backup.is_empty());
+        assert!(!editor.popup_dismissed);
+        assert_eq!(editor.popup_selected, 0);
+        assert_eq!(editor.scroll_top.get(), 0);
+        editor.replace_draft("");
+        assert!(editor.is_empty());
+        assert_eq!(editor.cursor, 0);
+        editor.history_prev();
+        assert_eq!(editor.text(), "previous message");
+    }
+
+    #[test]
+    fn file_completion_drills_into_escaped_directories_and_completes_a_file() {
+        let folder = "docs/子 目录/";
+        let filename = r"docs/子 目录/资料\版 本.md";
+        let sources = CompletionSources {
+            files: FileIndex {
+                entries: [folder, filename, "docs/资料.md", "docs/子 目录/.hidden"]
+                    .into_iter()
+                    .map(|path| crate::files::FileEntry {
+                        path: path.into(),
+                        is_dir: path.ends_with('/'),
+                    })
+                    .collect(),
+                truncated: false,
+            },
+            ..Default::default()
+        };
+        let mut editor = InputEditor::new();
+        editor.insert_str("看 @file:docs/子");
+        let completion = editor.active_completion(&sources).unwrap();
+        assert_eq!(completion.items[0].label, folder);
+        assert_eq!(completion.items[0].detail, "dir · Enter/Tab 继续浏览");
+        assert!(!completion.items[0].append_space);
+        assert!(editor.try_accept_completion_on_enter(&sources));
+        assert_eq!(editor.text(), r"看 @file:docs/子\ 目录/");
+
+        let completion = editor.active_completion(&sources).unwrap();
+        assert_eq!(completion.items.len(), 1);
+        assert_eq!(completion.items[0].label, filename);
+        assert!(completion.items[0].append_space);
+        editor.insert_str(r"资\\版");
+        assert!(editor.accept_completion(&sources));
+        assert_eq!(editor.text(), r"看 @file:docs/子\ 目录/资料\\版\ 本.md ");
+        assert!(editor.active_completion(&sources).is_none());
+    }
+
+    #[test]
+    fn file_completion_replaces_the_full_token_when_editing_in_the_middle() {
+        let sources = CompletionSources {
+            files: FileIndex {
+                entries: vec![crate::files::FileEntry {
+                    path: "my directory/文件.txt".into(),
+                    is_dir: false,
+                }],
+                truncated: false,
+            },
+            ..Default::default()
+        };
+        let mut editor = InputEditor::new();
+        editor.insert_str(r"Read @file:my\ directory/旧\ 名.md now");
+        editor.cursor = r"Read @file:my\ directory/".len();
+        assert!(editor.accept_completion(&sources));
+        assert_eq!(editor.text(), r"Read @file:my\ directory/文件.txt now");
+        assert_eq!(editor.cursor, r"Read @file:my\ directory/文件.txt ".len());
+        assert!(editor.active_completion(&sources).is_none());
+    }
+
+    #[test]
+    fn inserts_selected_file_refs_and_replaces_active_or_just_typed_refs() {
+        let paths = ["docs/新 名/".into(), r"file\name.rs".into()];
+        let inserted = r"@file:docs/新\ 名/ @file:file\\name.rs ";
+        for (before, after) in [
+            (r"read @file:docs/my\ ", "old.md now"),
+            (r"read @file:docs/my\ old.md", " now"),
+        ] {
+            let mut editor = InputEditor::new();
+            editor.insert_str(&format!("{before}{after}"));
+            editor.cursor = before.len();
+            editor.insert_file_refs(&paths);
+            assert_eq!(editor.text(), format!("read {inserted}now"));
+            assert_eq!(&editor.text()[editor.cursor..], "now");
+        }
+
+        let mut editor = InputEditor::new();
+        editor.insert_str("他说你好");
+        editor.move_left();
+        editor.move_left();
+        editor.insert_file_refs(&paths);
+        assert_eq!(editor.text(), format!("他说 {inserted}你好"));
+        assert_eq!(&editor.text()[editor.cursor..], "你好");
+        editor.insert_file_refs(&[]);
+        assert_eq!(editor.text(), format!("他说 {inserted}你好"));
+    }
+
+    #[test]
+    fn inserts_before_a_file_ref_and_respects_escaped_token_boundaries() {
+        let original = r"@file:dir\ @repo:literal\\ @file:old";
+        let mut editor = InputEditor::new();
+        editor.insert_str(original);
+        editor.move_home();
+        editor.insert_file_refs(&["first".into()]);
+        assert_eq!(editor.text(), format!("@file:first {original}"));
+
+        editor.move_end();
+        editor.insert_file_refs(&["new".into()]);
+        assert_eq!(
+            editor.text(),
+            r"@file:first @file:dir\ @repo:literal\\ @file:new "
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use crate::editor::{RepoCandidate, SpaceCandidate, TerminalCandidate};
+use crate::files::{EditTarget, FilePickerRequest};
 use crate::markdown::{extract_last_code_block, render_markdown};
 use crate::text::{
     Palette, display_width, osc_52_copy, single_line, strip_vt, truncate_display_width,
@@ -48,6 +49,11 @@ Commands
   /dispatch [agent] <repo_or_path> <task...>
   /thinking [summary|on|off] Show or toggle thinking mode (default: summary)
   /copy [reply|code] Copy latest reply or last code block to clipboard
+  /files [path]      Browse files with yazi and insert selected paths
+  /edit [path]       Edit a file or draft in an external editor
+  Ctrl+O             Open the file picker from the current draft
+  Ctrl+G             Edit the current draft in an external editor
+  @file:<path>       Complete a workspace path (Enter or Tab to browse directories)
   /stop              Cancel the current reply
   /help              Show available commands
   /exit              Exit Herdr Bot TUI
@@ -73,6 +79,46 @@ const KNOWN_PROVIDERS: &[&str] = &[
 ];
 
 const WORKER_AGENTS: &[&str] = &["codex", "claude", "claude-carbon", "agy", "gemini"];
+
+fn unquote_path_arg(path: &str) -> Option<&str> {
+    match path.chars().next() {
+        Some(quote @ ('\'' | '"')) => path[quote.len_utf8()..].strip_suffix(quote),
+        _ => Some(path),
+    }
+}
+
+pub fn parse_files_command(input: &str) -> Option<FilePickerRequest> {
+    let mut parts = input.trim().splitn(2, char::is_whitespace);
+    if parts.next()? != "/files" {
+        return None;
+    }
+    let start_path = parts.next().map(|path| {
+        let path = path.trim();
+        unquote_path_arg(path).unwrap_or(path).to_owned()
+    });
+    Some(FilePickerRequest { start_path })
+}
+
+pub fn parse_edit_command(input: &str) -> Option<Result<EditTarget, String>> {
+    if input.contains(['\n', '\r']) {
+        return None;
+    }
+    let mut parts = input.trim().splitn(2, char::is_whitespace);
+    if parts.next()? != "/edit" {
+        return None;
+    }
+    let Some(path) = parts.next() else {
+        return Some(Ok(EditTarget::Draft));
+    };
+    Some(
+        unquote_path_arg(path.trim())
+            .filter(|path| !path.is_empty())
+            .map(|path| EditTarget::File(path.to_owned()))
+            .ok_or_else(|| {
+                "Usage: /edit [path] (use matching quotes around a nonempty path)".to_owned()
+            }),
+    )
+}
 
 pub fn normalize_provider(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -109,8 +155,8 @@ pub fn parse_model_patch(command: &str, arg: &str) -> Result<ModelSelectionPatch
             })
         }
         "/effort" => {
-            let eff = normalize_effort(trimmed)
-                .ok_or_else(|| format!("Usage: {}", MODEL_USAGE[2]))?;
+            let eff =
+                normalize_effort(trimmed).ok_or_else(|| format!("Usage: {}", MODEL_USAGE[2]))?;
             Ok(ModelSelectionPatch {
                 provider: None,
                 model: None,
@@ -273,7 +319,11 @@ pub fn format_threads_list(
     let preview_width = width.saturating_sub(8).max(20);
     for (idx, t) in threads.iter().enumerate() {
         let num = idx + 1;
-        let marker = if t.chat_id == current_chat_id { "*" } else { " " };
+        let marker = if t.chat_id == current_chat_id {
+            "*"
+        } else {
+            " "
+        };
         let mut tags = Vec::new();
         if t.is_home {
             tags.push("home".to_string());
@@ -315,7 +365,8 @@ pub fn format_threads_list(
             ));
         }
     }
-    lines.push("  Use /switch <#N|chat_id> to switch, or /home to return to Home Chat.".to_string());
+    lines
+        .push("  Use /switch <#N|chat_id> to switch, or /home to return to Home Chat.".to_string());
     lines.join("\n")
 }
 
@@ -449,7 +500,11 @@ pub async fn execute_slash_command(
     match cmd {
         "/exit" | "/quit" => Ok(CommandOutcome::Exit),
         "/stop" => Ok(CommandOutcome::CancelTurn),
-        "/help" => Ok(CommandOutcome::Print(plain_block(HELP_TEXT, width, palette.plain()))),
+        "/help" => Ok(CommandOutcome::Print(plain_block(
+            HELP_TEXT,
+            width,
+            palette.plain(),
+        ))),
         "/thinking" => {
             if arg.is_empty() {
                 return Ok(CommandOutcome::Print(vec![Line::from(format!(
@@ -503,7 +558,12 @@ pub async fn execute_slash_command(
                 .active
                 .filter(|_| res.ok)
                 .ok_or_else(|| "Invalid botd model selection response".to_string())?;
-            let catalog = ctx.client.models(Some(&ctx.bot_id)).await.ok().map(Box::new);
+            let catalog = ctx
+                .client
+                .models(Some(&ctx.bot_id))
+                .await
+                .ok()
+                .map(Box::new);
             let note = res
                 .effective_effort
                 .and_then(|e| e.note)
@@ -579,7 +639,11 @@ pub async fn execute_slash_command(
                 .await
                 .map_err(|e| e.to_string())?;
             let text = format_skills(&board);
-            Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
+            Ok(CommandOutcome::Print(plain_block(
+                &text,
+                width,
+                palette.plain(),
+            )))
         }
         "/stats" => {
             let res = ctx
@@ -588,7 +652,11 @@ pub async fn execute_slash_command(
                 .await
                 .map_err(|e| e.to_string())?;
             let text = format_stats(&res.stats);
-            Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
+            Ok(CommandOutcome::Print(plain_block(
+                &text,
+                width,
+                palette.plain(),
+            )))
         }
         "/runs" => {
             let mode = if arg.is_empty() { "open" } else { arg };
@@ -602,7 +670,11 @@ pub async fn execute_slash_command(
                 .await
                 .map_err(|e| e.to_string())?;
             let text = format_run_list(&res.runs, mode);
-            Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
+            Ok(CommandOutcome::Print(plain_block(
+                &text,
+                width,
+                palette.plain(),
+            )))
         }
         "/run" => {
             if arg.is_empty() {
@@ -610,7 +682,11 @@ pub async fn execute_slash_command(
             }
             let view = resolve_run_view(&ctx.client, &ctx.bot_id, arg).await?;
             let text = format_run_detail(&view);
-            Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
+            Ok(CommandOutcome::Print(plain_block(
+                &text,
+                width,
+                palette.plain(),
+            )))
         }
         "/answer" => {
             let mut sp = arg.splitn(2, char::is_whitespace);
@@ -752,7 +828,11 @@ pub async fn execute_slash_command(
                 .await
                 .map_err(|e| e.to_string())?;
             let text = format_recall(&res);
-            Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
+            Ok(CommandOutcome::Print(plain_block(
+                &text,
+                width,
+                palette.plain(),
+            )))
         }
         "/new" => {
             let thread = if arg.is_empty() {
@@ -956,12 +1036,20 @@ pub async fn execute_slash_command(
                     lines: plain_block(&text, width, palette.plain()),
                 });
             }
-            Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
+            Ok(CommandOutcome::Print(plain_block(
+                &text,
+                width,
+                palette.plain(),
+            )))
         }
         "/backfill" => {
             let days = arg.parse::<u32>().unwrap_or(14);
             let text = run_backfill_subprocess(days).await?;
-            Ok(CommandOutcome::Print(plain_block(&text, width, palette.plain())))
+            Ok(CommandOutcome::Print(plain_block(
+                &text,
+                width,
+                palette.plain(),
+            )))
         }
         _ => Ok(CommandOutcome::Print(vec![Line::from(format!(
             "Unknown command {cmd}. Type /help for available commands."
@@ -1024,17 +1112,14 @@ async fn resolve_switch_thread(
             .threads
             .into_iter()
             .find(|t| t.chat_id == candidate_id)
-            .ok_or_else(|| {
-                format!(
-                    "Thread not found for bot {}: {candidate_id}",
-                    ctx.bot_id
-                )
-            });
+            .ok_or_else(|| format!("Thread not found for bot {}: {candidate_id}", ctx.bot_id));
     }
 
     if target.is_empty()
         || target.encode_utf16().count() > 128
-        || target.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        || target
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
     {
         return Err("Invalid thread id".to_string());
     }
@@ -1231,7 +1316,11 @@ fn parse_dispatch_args(
         return Err(format!("Project or directory not found: {target}"));
     }
     let canonical = std::fs::canonicalize(&repo_path).unwrap_or(repo_path);
-    Ok((agent, canonical.to_string_lossy().into_owned(), task.to_string()))
+    Ok((
+        agent,
+        canonical.to_string_lossy().into_owned(),
+        task.to_string(),
+    ))
 }
 
 fn split_target_and_task(rest: &str) -> Option<(&str, &str)> {
@@ -1418,7 +1507,12 @@ pub fn extract_terminal_candidates(
 
     for bot in active_first {
         for w in &bot.home_chat.workers {
-            let Some(tid) = w.terminal_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            let Some(tid) = w
+                .terminal_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
                 continue;
             };
             if out.iter().any(|t| t.id == tid) {
@@ -1523,7 +1617,11 @@ pub fn format_model_catalog(catalog: &ModelCatalog, display_active: &ModelSelect
     if !catalog.herdr_unintegrated.is_empty() {
         lines.push("Herdr 已配置，暂未接入".to_string());
         for extra in &catalog.herdr_unintegrated {
-            let st = if extra.installed { "ready" } else { "未安装" };
+            let st = if extra.installed {
+                "ready"
+            } else {
+                "未安装"
+            };
             lines.push(format!(
                 "  {} [{st}] {} · {}",
                 extra.key, extra.name, extra.source
@@ -1608,7 +1706,10 @@ fn format_skills(board: &OrcaBoardResponse) -> String {
     if board.skills.is_empty() {
         return "Skills Registry\n  No candidate or active skills registered yet.".to_string();
     }
-    let mut lines = vec![format!("Skills Registry ({} shown)", board.skills.len().min(20))];
+    let mut lines = vec![format!(
+        "Skills Registry ({} shown)",
+        board.skills.len().min(20)
+    )];
     for sk in board.skills.iter().take(20) {
         lines.push(format!(
             "  - {} v{} [{}] L{} ({}, scope: {})",
@@ -1653,7 +1754,12 @@ fn format_recall(res: &herdr_bot_protocol::MemoryRecallResponse) -> String {
     let mut sections = Vec::new();
     for p in res.pitfalls.iter().take(5) {
         let mut line = format!("  - [{}] {}", p.verified_level, single_line(&p.title));
-        if let Some(pm) = p.pitfalls_md.as_deref().map(single_line).filter(|s| !s.is_empty()) {
+        if let Some(pm) = p
+            .pitfalls_md
+            .as_deref()
+            .map(single_line)
+            .filter(|s| !s.is_empty())
+        {
             line.push_str(": ");
             line.push_str(&truncate_display_width(&pm, 100));
         }
@@ -1882,14 +1988,24 @@ pub fn format_history_turns(
                     palette.user_text(),
                 ),
             ]);
-            out.extend(wrap_styled_line(&user_line, width.max(12), "     ", Style::default()));
+            out.extend(wrap_styled_line(
+                &user_line,
+                width.max(12),
+                "     ",
+                Style::default(),
+            ));
             out.push(Line::default());
             let preview = truncate_display_width(&single_line(reply_md), 360);
             let reply_line = Line::from(vec![
                 Span::styled("assistant> ", palette.cyan()),
                 Span::styled(preview, palette.dim()),
             ]);
-            out.extend(wrap_styled_line(&reply_line, width.max(12), "  ", palette.dim()));
+            out.extend(wrap_styled_line(
+                &reply_line,
+                width.max(12),
+                "  ",
+                palette.dim(),
+            ));
         }
     }
     out
@@ -1926,10 +2042,7 @@ pub fn route_async_event(
     if event.kind == "run_summary"
         || (event.kind == "turn_done" && turn_kind == Some("run_summary"))
     {
-        let run_id = p
-            .get("run_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("run");
+        let run_id = p.get("run_id").and_then(|v| v.as_str()).unwrap_or("run");
         let short_run = &run_id[..run_id.len().min(18)];
         let mut lines = vec![Line::from(Span::styled(
             format!("[run {short_run} 汇总]"),
@@ -1999,8 +2112,10 @@ pub fn route_async_event(
             .and_then(|v| v.as_str())
             .map(single_line)
             .unwrap_or_else(|| "system event".to_string());
-        let model_sync = p.get("provider").and_then(|v| v.as_str()).map(|prov| {
-            ModelSelection {
+        let model_sync = p
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .map(|prov| ModelSelection {
                 provider: normalize_provider(prov),
                 model: p
                     .get("model")
@@ -2014,8 +2129,7 @@ pub fn route_async_event(
                     .unwrap_or("")
                     .trim()
                     .to_string(),
-            }
-        });
+            });
         let line = Line::from(vec![
             Span::styled("[notice] ".to_string(), palette.cyan()),
             Span::raw(text),
@@ -2175,6 +2289,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_files_command_with_optional_path_and_balanced_quotes() {
+        for (input, expected) in [
+            ("  /files \t", None),
+            ("/files\t ~/文档/my  dir  ", Some("~/文档/my  dir")),
+            (r#"/files "docs/my dir""#, Some("docs/my dir")),
+            ("/files ' docs/name ' ", Some(" docs/name ")),
+            ("/files '/tmp/don't'", Some("/tmp/don't")),
+            ("/files 'unpaired\"", Some("'unpaired\"")),
+            (r#"/files """#, Some("")),
+        ] {
+            assert_eq!(
+                parse_files_command(input).unwrap().start_path.as_deref(),
+                expected,
+                "input {input:?}",
+            );
+        }
+        for input in ["", "/filesfoo", "/files/path", "/file", "echo /files"] {
+            assert_eq!(parse_files_command(input), None, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn parses_edit_command_with_single_line_paths_and_optional_quotes() {
+        assert_eq!(parse_edit_command(" /edit\t "), Some(Ok(EditTarget::Draft)));
+        for (input, expected) in [
+            ("/edit\t docs/my  file.md  ", "docs/my  file.md"),
+            (r#"/edit "docs/my file.md""#, "docs/my file.md"),
+            (
+                "/edit ' docs/don't erase the spaces ' ",
+                " docs/don't erase the spaces ",
+            ),
+            ("/edit docs/don't.md", "docs/don't.md"),
+            ("/edit '~'", "~"),
+            ("/edit ~/文档/文件.md", "~/文档/文件.md"),
+            ("/edit /tmp/file.md", "/tmp/file.md"),
+            (r"/edit @file:docs/my\ file.md", r"@file:docs/my\ file.md"),
+        ] {
+            assert_eq!(
+                parse_edit_command(input),
+                Some(Ok(EditTarget::File(expected.to_owned()))),
+                "input {input:?}",
+            );
+        }
+        for input in [
+            r#"/edit """#,
+            "/edit ''",
+            "/edit '",
+            r#"/edit "unclosed"#,
+            "/edit 'unclosed\"",
+        ] {
+            let error = parse_edit_command(input).unwrap().unwrap_err();
+            assert!(error.starts_with("Usage: /edit [path]"), "input {input:?}");
+        }
+        for input in [
+            "",
+            "/editfoo",
+            "/edit/path",
+            "echo /edit",
+            "/edit\nfile.md",
+            "/edit file\n",
+            "\n/edit",
+            "/edit\rfile",
+        ] {
+            assert_eq!(parse_edit_command(input), None, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn help_describes_file_picker_editor_and_workspace_completion() {
+        assert!(HELP_TEXT.contains("/files [path]"));
+        assert!(HELP_TEXT.contains("Ctrl+O"));
+        assert!(HELP_TEXT.contains("/edit [path]"));
+        assert!(HELP_TEXT.contains("Ctrl+G"));
+        assert!(HELP_TEXT.contains("@file:<path>"));
+    }
+
+    #[test]
     fn history_colors_roles_and_separates_only_displayed_turns() {
         let palette = Palette::new(true);
         let turn = |user: &str, reply: &str| ChatTurnRecord {
@@ -2270,7 +2461,11 @@ mod tests {
 ";
         let (repos, spaces) = parse_projects_candidates(md, "current-repo");
         assert_eq!(repos[0].name, "current-repo");
-        assert!(repos.iter().any(|r| r.name == "herdr_bot" && r.detail.contains("模型选择")));
+        assert!(
+            repos
+                .iter()
+                .any(|r| r.name == "herdr_bot" && r.detail.contains("模型选择"))
+        );
         assert!(repos.iter().any(|r| r.name == "orca"));
         assert!(repos.iter().any(|r| r.name == "solo"));
 
@@ -2345,12 +2540,22 @@ mod tests {
         // Copy full reply.
         let sample_md = "说明：\n```rust\nlet x = 1;\n```\n结尾：\n```sh\necho ok\n```\n";
         let rep = prepare_copy_command("reply", Some(sample_md), palette);
-        assert!(rep.osc52_seq.as_deref().unwrap_or("").starts_with("\x1b]52;c;"));
+        assert!(
+            rep.osc52_seq
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("\x1b]52;c;")
+        );
         assert!(rep.message.to_string().contains("已复制回复到剪贴板"));
 
         // Copy last code block.
         let code = prepare_copy_command("code", Some(sample_md), palette);
-        assert!(code.osc52_seq.as_deref().unwrap_or("").starts_with("\x1b]52;c;"));
+        assert!(
+            code.osc52_seq
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("\x1b]52;c;")
+        );
         assert!(code.message.to_string().contains("已复制最后一段代码"));
 
         // Copy code when reply has no code blocks.
@@ -2361,9 +2566,18 @@ mod tests {
         // Oversized UTF-8 CJK payload (> 74_994 bytes) truncates cleanly on char boundary.
         let big = "汉".repeat(30_000); // 90,000 bytes (3 bytes/char)
         let trunc = prepare_copy_command("", Some(&big), palette);
-        assert!(trunc.osc52_seq.as_deref().unwrap_or("").starts_with("\x1b]52;c;"));
+        assert!(
+            trunc
+                .osc52_seq
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("\x1b]52;c;")
+        );
         let msg = trunc.message.to_string();
-        assert!(msg.contains("超出 OSC 52 上限已截断"), "unexpected msg: {msg}");
+        assert!(
+            msg.contains("超出 OSC 52 上限已截断"),
+            "unexpected msg: {msg}"
+        );
     }
 
     #[test]
@@ -2438,7 +2652,10 @@ mod tests {
 
                     let (status, body) = if method == "POST" && path == "/v1/chat/ensure" {
                         if flag.load(Ordering::SeqCst) {
-                            ("409 Conflict", r#"{"ok":false,"error":"bot_mismatch"}"#.to_string())
+                            (
+                                "409 Conflict",
+                                r#"{"ok":false,"error":"bot_mismatch"}"#.to_string(),
+                            )
                         } else {
                             (
                                 "200 OK",
@@ -2478,12 +2695,12 @@ mod tests {
                             .to_string(),
                         )
                     } else if method == "GET" && path.starts_with("/v1/chat/turns") {
-                        let chat = if path.contains("main%3Atopic-b") || path.contains("main:topic-b")
-                        {
-                            "main:topic-b"
-                        } else {
-                            "default"
-                        };
+                        let chat =
+                            if path.contains("main%3Atopic-b") || path.contains("main:topic-b") {
+                                "main:topic-b"
+                            } else {
+                                "default"
+                            };
                         (
                             "200 OK",
                             serde_json::json!({
@@ -2496,7 +2713,10 @@ mod tests {
                             .to_string(),
                         )
                     } else {
-                        ("404 Not Found", r#"{"ok":false,"error":"not_found"}"#.to_string())
+                        (
+                            "404 Not Found",
+                            r#"{"ok":false,"error":"not_found"}"#.to_string(),
+                        )
                     };
 
                     let resp = format!(
@@ -2533,7 +2753,10 @@ mod tests {
             .await
             .err()
             .expect("/home must surface ensure_chat error");
-        assert!(home_err.contains("409") || home_err.contains("bot_mismatch"), "got {home_err}");
+        assert!(
+            home_err.contains("409") || home_err.contains("bot_mismatch"),
+            "got {home_err}"
+        );
 
         // 2. When ensure_chat succeeds, /home returns Home Chat with its scope_repo.
         fail_ensure.store(false, Ordering::SeqCst);
@@ -2561,7 +2784,10 @@ mod tests {
             .await
             .err()
             .expect("/switch must reject foreign/missing thread");
-        assert!(missing_err.contains("Thread not found for bot main"), "got {missing_err}");
+        assert!(
+            missing_err.contains("Thread not found for bot main"),
+            "got {missing_err}"
+        );
 
         // 4. /switch #2 verifies ownership and propagates target thread's scope_repo.
         match execute_slash_command(&ctx, "/switch #2", 80, palette)

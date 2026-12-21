@@ -1,9 +1,10 @@
-use std::io::Write;
-use std::path::PathBuf;
+use std::future::Future;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use futures_util::StreamExt;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use herdr_bot_protocol::{
     BoardBotEntry, CancelChatRequest, ChatEventRecord, DaemonClient, DeltaPayload, EndpointFile,
     ModelSelection, SendChatRequest, SeqDeduplicator, TurnDonePayload, WsConnectionState, WsHandle,
@@ -15,13 +16,19 @@ use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval};
 use uuid::Uuid;
 
+use crate::TerminalGuard;
 use crate::commands::{
     AsyncEventRoute, CLEAR_CONTEXT_NOTICE, CLEAR_IN_PROGRESS_MSG, CommandContext, CommandOutcome,
     execute_slash_command, extract_terminal_candidates, format_history_turns, format_status_header,
-    last_reply_md_from_turns, load_projects_candidates, normalize_provider, prepare_copy_command,
-    route_async_event,
+    last_reply_md_from_turns, load_projects_candidates, normalize_provider, parse_edit_command,
+    parse_files_command, prepare_copy_command, route_async_event,
 };
 use crate::editor::{ActiveCompletion, CompletionSources, InputEditor};
+use crate::files::{
+    EditTarget, ExternalEditorError, FileChooserError, FileChooserResult, FileIndex,
+    FilePickerRequest, format_selected_paths, resolve_edit_target, resolve_start_dir,
+    run_draft_editor, run_external_file_editor, run_yazi_chooser, scan_workspace,
+};
 use crate::inline_term::InlineTerminal;
 use crate::live_region::ActiveTurnRenderer;
 use crate::text::{
@@ -30,9 +37,12 @@ use crate::text::{
 };
 use crate::thinking::ThinkingMode;
 
+const INPUT_TICK: Duration = Duration::from_millis(16);
+const MAX_INPUT_EVENTS_PER_TICK: usize = 32;
 const SPINNER_TICK: Duration = Duration::from_millis(80);
 const POLL_FALLBACK_TICK: Duration = Duration::from_millis(200);
 const CTRL_C_EXIT_WINDOW: Duration = Duration::from_secs(3);
+const FILE_INDEX_TTL: Duration = Duration::from_secs(15);
 
 pub struct AppConfig {
     pub chat_id: String,
@@ -76,6 +86,7 @@ struct KeyAction {
     started_turn: bool,
     osc52_seq: Option<String>,
     clear_screen_redraw_header: bool,
+    external_tty: Option<ExternalTtyRequest>,
 }
 
 fn find_bot_entry<'a>(bots: &'a [BoardBotEntry], bot_id: &str) -> Option<&'a BoardBotEntry> {
@@ -185,19 +196,85 @@ fn drain_stale_ws_messages(
 
 enum CmdTaskMsg {
     Finished(Result<CommandOutcome, String>),
+    FilesScanned(io::Result<FileIndex>),
     TurnSubmitted {
         client_msg_id: String,
         result: Result<Option<String>, String>,
     },
 }
 
-pub async fn run_app<W: Write>(
+enum ExternalTtyRequest {
+    FilePicker(FilePickerRequest),
+    EditFile(PathBuf),
+    EditDraft(String),
+}
+
+enum ExternalTtyResult {
+    FilePicker(Result<FileChooserResult, FileChooserError>),
+    EditFile {
+        path: PathBuf,
+        result: Result<(), ExternalEditorError>,
+    },
+    EditDraft {
+        original: String,
+        result: Result<String, ExternalEditorError>,
+    },
+}
+
+type ExternalTtyTask = Pin<Box<dyn Future<Output = ExternalTtyResult>>>;
+
+impl ExternalTtyRequest {
+    fn into_task(
+        self,
+        root: &Path,
+        last_browse_dir: Option<&Path>,
+    ) -> Result<ExternalTtyTask, FileChooserError> {
+        let root = root.to_path_buf();
+        match self {
+            Self::FilePicker(request) => {
+                let start_dir =
+                    resolve_start_dir(&root, last_browse_dir, request.start_path.as_deref())?;
+                Ok(Box::pin(async move {
+                    ExternalTtyResult::FilePicker(run_yazi_chooser(&root, &start_dir).await)
+                }))
+            }
+            Self::EditFile(path) => Ok(Box::pin(async move {
+                let result = run_external_file_editor(&root, &path).await;
+                ExternalTtyResult::EditFile { path, result }
+            })),
+            Self::EditDraft(original) => Ok(Box::pin(async move {
+                let result = run_draft_editor(&root, &original).await;
+                ExternalTtyResult::EditDraft { original, result }
+            })),
+        }
+    }
+}
+
+fn spawn_file_scan(root: &Path, tx: &mpsc::UnboundedSender<CmdTaskMsg>) {
+    let root = root.to_path_buf();
+    let tx = tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = tx.send(CmdTaskMsg::FilesScanned(scan_workspace(&root)));
+    });
+}
+
+fn external_tty_error(message: &str, palette: Palette) -> Line<'static> {
+    Line::from(vec![
+        Span::styled("Error: ", palette.red_bold()),
+        Span::styled(single_line(message), palette.red()),
+    ])
+}
+
+pub(crate) async fn run_app<W: Write>(
     config: AppConfig,
     endpoint: EndpointFile,
     mut term: InlineTerminal<W>,
+    terminal_guard: &mut TerminalGuard,
 ) -> anyhow::Result<()> {
     let mut client = DaemonClient::new(endpoint.clone())?;
     let mut chat_id = config.chat_id.clone();
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<CmdTaskMsg>();
+    spawn_file_scan(&config.cwd, &cmd_tx);
 
     // 1. Hydrate recent history + initial sequence baseline + bot_id via GET /v1/chat/turns.
     let (mut bot_id, initial_seq, history_turns) = match client.chat_turns(&chat_id, 6).await {
@@ -282,6 +359,7 @@ pub async fn run_app<W: Write>(
         repos: initial_repos,
         spaces: initial_spaces,
         terminals: initial_terminals,
+        ..Default::default()
     };
 
     let mut startup_lines = format_status_header(
@@ -307,8 +385,13 @@ pub async fn run_app<W: Write>(
     let mut running_cmd = false;
     let mut switching_thread = false;
     let mut last_thread_list: Vec<String> = Vec::new();
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<CmdTaskMsg>();
     let mut pending_commit: Vec<Line<'static>> = startup_lines;
+    let mut active_external_tty: Option<ExternalTtyTask> = None;
+    let mut last_browse_dir: Option<PathBuf> = None;
+    // None while a scan is in flight. A refresh requested meanwhile waits for it.
+    let mut file_scan_finished_at: Option<Instant> = None;
+    let mut refresh_file_index = false;
+    let mut clear_screen = false;
 
     redraw_frame(
         &mut term,
@@ -325,7 +408,8 @@ pub async fn run_app<W: Write>(
         Instant::now(),
     )?;
 
-    let mut events = EventStream::new();
+    let mut input_ticker = interval(INPUT_TICK);
+    input_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut spinner_ticker = interval(SPINNER_TICK);
     spinner_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut poll_ticker = interval(POLL_FALLBACK_TICK);
@@ -333,103 +417,156 @@ pub async fn run_app<W: Write>(
 
     let mut exiting = false;
 
-    while !exiting {
+    loop {
         let has_turn = active_turn.is_some();
         let needs_poll = has_turn && ws_state != WsConnectionState::Connected;
+        let mut resumed_external_tty = false;
 
         tokio::select! {
-            maybe_ev = events.next() => {
-                let Some(Ok(ev)) = maybe_ev else {
-                    break;
-                };
-                let now = Instant::now();
-                match ev {
-                    Event::Resize(ev_w, ev_h) => {
-                        let (real_w, real_h) = current_tty_size(config.poll_tty_size)
-                            .unwrap_or((ev_w.max(2), ev_h.max(2)));
-                        let disp = effective_display_model(&active_model, &explicit_provider, &explicit_model);
-                        completion_sources.active_provider = disp.provider.clone();
-                        let (vp, cursor) = build_viewport(
-                            active_turn.as_ref(),
-                            &editor,
-                            &completion_sources,
-                            &disp,
-                            &ws_state,
-                            thinking_mode,
-                            running_cmd,
-                            usize::from(real_w),
-                            usize::from(real_h),
-                            config.palette,
-                            now,
-                        );
-                        term.resize(real_w, real_h, &vp, cursor)?;
-                        continue;
+            _ = input_ticker.tick(), if active_external_tty.is_none() => {
+                let mut needs_redraw = false;
+                let live_size = current_tty_size(config.poll_tty_size);
+                let width = usize::from(live_size.unwrap_or_else(|| term.size()).0);
+                for _ in 0..MAX_INPUT_EVENTS_PER_TICK {
+                    if !event::poll(Duration::ZERO)? {
+                        break;
                     }
-                    Event::Paste(pasted) => {
-                        last_ctrl_c = None;
-                        editor.insert_str(&pasted);
-                    }
-                    Event::Key(key) => {
-                        if matches!(key.kind, KeyEventKind::Release) {
-                            continue;
+                    match event::read()? {
+                        Event::Resize(_, _) => needs_redraw = true,
+                        Event::Paste(pasted) => {
+                            last_ctrl_c = None;
+                            editor.insert_str(&pasted);
+                            needs_redraw = true;
                         }
-                        let width = live_width(&term, config.poll_tty_size);
-                        let action = handle_key_event(
-                            key,
-                            &mut editor,
-                            &completion_sources,
-                            last_reply_md.as_deref(),
-                            &last_thread_list,
-                            &mut active_turn,
-                            &mut last_ctrl_c,
-                            &mut pending_commit,
-                            &mut exiting,
-                            &client,
-                            &ws_handle,
-                            &chat_id,
-                            &bot_id,
-                            &display_repo_slug,
-                            thread_scope_repo.as_deref(),
-                            &config,
-                            &active_model,
-                            &explicit_provider,
-                            &explicit_model,
-                            thinking_mode,
-                            has_established_session,
-                            has_conversation_history,
-                            &mut running_cmd,
-                            &mut switching_thread,
-                            &cmd_tx,
-                            width,
-                            now,
-                        ).await;
-                        if action.clear_screen_redraw_header {
-                            term.clear_screen()?;
-                            let disp = effective_display_model(
+                        Event::Key(key) if key.kind != KeyEventKind::Release => {
+                            needs_redraw = true;
+                            let action = handle_key_event(
+                                key,
+                                &mut editor,
+                                &completion_sources,
+                                last_reply_md.as_deref(),
+                                &last_thread_list,
+                                &mut active_turn,
+                                &mut last_ctrl_c,
+                                &mut pending_commit,
+                                &mut exiting,
+                                &client,
+                                &ws_handle,
+                                &chat_id,
+                                &bot_id,
+                                &display_repo_slug,
+                                thread_scope_repo.as_deref(),
+                                &config,
                                 &active_model,
                                 &explicit_provider,
                                 &explicit_model,
-                            );
-                            let mut header = format_status_header(
-                                find_bot_entry(&board_bots, &bot_id),
-                                &chat_id,
-                                &disp,
-                                episodes_total,
+                                thinking_mode,
+                                has_established_session,
+                                has_conversation_history,
+                                &mut running_cmd,
+                                &mut switching_thread,
+                                &cmd_tx,
                                 width,
-                                config.palette,
-                            );
-                            header.append(&mut pending_commit);
-                            pending_commit = header;
+                                Instant::now(),
+                            ).await;
+                            if action.clear_screen_redraw_header {
+                                term.clear_screen()?;
+                                let disp = effective_display_model(
+                                    &active_model,
+                                    &explicit_provider,
+                                    &explicit_model,
+                                );
+                                let mut header = format_status_header(
+                                    find_bot_entry(&board_bots, &bot_id),
+                                    &chat_id,
+                                    &disp,
+                                    episodes_total,
+                                    width,
+                                    config.palette,
+                                );
+                                header.append(&mut pending_commit);
+                                pending_commit = header;
+                            }
+                            if let Some(seq) = action.osc52_seq {
+                                term.write_raw(seq.as_bytes())?;
+                            }
+                            has_conversation_history |= action.started_turn;
+                            if let Some(request) = action.external_tty {
+                                match request.into_task(&config.cwd, last_browse_dir.as_deref()) {
+                                    Ok(task) => {
+                                        if let Some((w, h)) = current_tty_size(config.poll_tty_size)
+                                            && (w, h) != term.size()
+                                        {
+                                            term.resize(w, h, &[], None)?;
+                                        }
+                                        term.clear()?;
+                                        terminal_guard.suspend_for_external_tty()?;
+                                        active_external_tty = Some(task);
+                                        break;
+                                    }
+                                    Err(error) => pending_commit.push(external_tty_error(&error.user_message(), config.palette)),
+                                }
+                            }
+                            if exiting {
+                                break;
+                            }
                         }
-                        if let Some(seq) = action.osc52_seq {
-                            term.write_raw(seq.as_bytes())?;
-                        }
-                        if action.started_turn && active_turn.is_some() && !has_turn {
-                            has_conversation_history = true;
-                            term.write_raw(osc_7501("working").as_bytes())?;
+                        _ => {}
+                    }
+                }
+                if !needs_redraw && live_size.is_none_or(|size| size == term.size()) {
+                    continue;
+                }
+                if needs_redraw && editor.text().contains("@file:")
+                    && file_scan_finished_at.is_some_and(|at| at.elapsed() >= FILE_INDEX_TTL)
+                {
+                    refresh_file_index = true;
+                }
+            }
+            result = async { active_external_tty.as_mut().expect("external TTY task is active").await }, if active_external_tty.is_some() => {
+                active_external_tty = None;
+                terminal_guard.resume_after_external_tty()?;
+                resumed_external_tty = true;
+                match result {
+                    ExternalTtyResult::FilePicker(result) => {
+                        refresh_file_index = true;
+                        match result {
+                            Ok(result) => {
+                                if let Some(cwd) = result.last_cwd {
+                                    last_browse_dir = Some(cwd);
+                                }
+                                if !result.selected.is_empty() {
+                                    let (paths, skipped) = format_selected_paths(&config.cwd, &result.selected);
+                                    if !paths.is_empty() {
+                                        editor.insert_file_refs(&paths);
+                                    }
+                                    if skipped > 0 {
+                                        pending_commit.push(Line::from(Span::styled(
+                                            format!("Skipped {skipped} path(s) that cannot be inserted."),
+                                            config.palette.dim(),
+                                        )));
+                                    }
+                                }
+                            }
+                            Err(error) => pending_commit.push(external_tty_error(&error.user_message(), config.palette)),
                         }
                     }
-                    _ => {}
+                    ExternalTtyResult::EditFile { path, result } => match result {
+                        Ok(()) => {
+                            refresh_file_index = true;
+                            let display_path = path.strip_prefix(&config.cwd).unwrap_or(&path);
+                            pending_commit.push(Line::from(Span::styled(
+                                format!("Edited {}.", single_line(&display_path.to_string_lossy())),
+                                config.palette.dim(),
+                            )));
+                        }
+                        Err(error) => pending_commit.push(external_tty_error(&error.user_message(), config.palette)),
+                    },
+                    ExternalTtyResult::EditDraft { original, result } => match result {
+                        Ok(updated) if updated != original => editor.replace_draft(&updated),
+                        Ok(_) => {},
+                        Err(error) => pending_commit.push(external_tty_error(&error.user_message(), config.palette)),
+                    },
                 }
             }
             Some(ws_msg) = ws_rx.recv() => {
@@ -462,7 +599,7 @@ pub async fn run_app<W: Write>(
                         ) {
                             continue;
                         }
-                        let finished = process_chat_event(
+                        process_chat_event(
                             &record,
                             &chat_id,
                             &bot_id,
@@ -478,14 +615,17 @@ pub async fn run_app<W: Write>(
                             config.palette,
                             now,
                         );
-                        if finished {
-                            term.write_raw(osc_7501("idle").as_bytes())?;
-                        }
                     }
                 }
             }
             Some(cmd_msg) = cmd_rx.recv() => {
                 match cmd_msg {
+                    CmdTaskMsg::FilesScanned(result) => {
+                        file_scan_finished_at = Some(Instant::now());
+                        if let Ok(index) = result {
+                            completion_sources.files = index;
+                        }
+                    }
                     CmdTaskMsg::TurnSubmitted { client_msg_id, result } => {
                         match result {
                             Ok(Some(tid)) => {
@@ -506,7 +646,6 @@ pub async fn run_app<W: Write>(
                                         Span::styled("Error: ".to_string(), config.palette.red_bold()),
                                         Span::styled("botd did not return turn_id".to_string(), config.palette.red()),
                                     ]));
-                                    term.write_raw(osc_7501("idle").as_bytes())?;
                                 }
                             }
                             Err(err_msg) => {
@@ -519,7 +658,6 @@ pub async fn run_app<W: Write>(
                                             config.palette.red(),
                                         ),
                                     ]));
-                                    term.write_raw(osc_7501("idle").as_bytes())?;
                                 }
                             }
                         }
@@ -564,7 +702,7 @@ pub async fn run_app<W: Write>(
                         last_seq,
                     }) => {
                         let width = live_width(&term, config.poll_tty_size);
-                        term.clear_screen()?;
+                        clear_screen = true;
                         pending_commit.clear();
                         chat_id = cleared_chat.clone();
                         has_established_session = false;
@@ -600,7 +738,7 @@ pub async fn run_app<W: Write>(
                         )));
                         let now = Instant::now();
                         for ev in post_clear_events {
-                            let finished = process_chat_event(
+                            process_chat_event(
                                 &ev,
                                 &chat_id,
                                 &bot_id,
@@ -616,9 +754,6 @@ pub async fn run_app<W: Write>(
                                 config.palette,
                                 now,
                             );
-                            if finished {
-                                term.write_raw(osc_7501("idle").as_bytes())?;
-                            }
                         }
                     }
                     Ok(CommandOutcome::ThreadsListed { thread_ids, lines }) => {
@@ -678,7 +813,7 @@ pub async fn run_app<W: Write>(
                         }
                         let now = Instant::now();
                         for ev in post_switch_events {
-                            let finished = process_chat_event(
+                            process_chat_event(
                                 &ev,
                                 &chat_id,
                                 &bot_id,
@@ -694,9 +829,6 @@ pub async fn run_app<W: Write>(
                                 config.palette,
                                 now,
                             );
-                            if finished {
-                                term.write_raw(osc_7501("idle").as_bytes())?;
-                            }
                         }
                     }
                     Ok(CommandOutcome::SetThinking { mode, lines }) => {
@@ -731,7 +863,7 @@ pub async fn run_app<W: Write>(
                     }
                 }
             }
-            _ = spinner_ticker.tick(), if has_turn => {
+            _ = spinner_ticker.tick(), if has_turn && active_external_tty.is_none() => {
                 if let Some(turn) = active_turn.as_mut() {
                     turn.renderer.tick_spinner();
                 }
@@ -746,7 +878,7 @@ pub async fn run_app<W: Write>(
                             ev.chat_id = chat_id.clone();
                         }
                         if dedup.accept_with_generation(&ev.chat_id, ev.seq) == Some(sub_gen) {
-                            let finished = process_chat_event(
+                            process_chat_event(
                                 &ev,
                                 &chat_id,
                                 &bot_id,
@@ -762,15 +894,24 @@ pub async fn run_app<W: Write>(
                                 config.palette,
                                 now,
                             );
-                            if finished {
-                                term.write_raw(osc_7501("idle").as_bytes())?;
-                            }
                         }
                     }
                 }
             }
         }
 
+        if refresh_file_index && file_scan_finished_at.is_some() {
+            spawn_file_scan(&config.cwd, &cmd_tx);
+            file_scan_finished_at = None;
+            refresh_file_index = false;
+        }
+        if active_external_tty.is_some() {
+            // The child owns the TTY; background events have only updated app state.
+            continue;
+        }
+        if std::mem::take(&mut clear_screen) {
+            term.clear_screen()?;
+        }
         let disp = effective_display_model(&active_model, &explicit_provider, &explicit_model);
         completion_sources.active_provider = disp.provider.clone();
         let live_size = current_tty_size(config.poll_tty_size);
@@ -814,6 +955,14 @@ pub async fn run_app<W: Write>(
             config.palette,
             Instant::now(),
         )?;
+        if resumed_external_tty || has_turn != active_turn.is_some() {
+            let status = if active_turn.is_some() {
+                "working"
+            } else {
+                "idle"
+            };
+            term.write_raw(osc_7501(status).as_bytes())?;
+        }
     }
 
     ws_handle.shutdown();
@@ -855,8 +1004,28 @@ async fn handle_key_event(
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-    let popup_allowed = active_turn.is_none() && !*running_cmd && !*switching_thread;
+    let local_command_available = !*running_cmd && !*switching_thread;
+    let popup_allowed = active_turn.is_none() && local_command_available;
     let input_avail = width.saturating_sub(1).saturating_sub(5).max(4);
+
+    if ctrl && key.code == KeyCode::Char('o') {
+        *last_ctrl_c = None;
+        return KeyAction {
+            external_tty: local_command_available.then_some(ExternalTtyRequest::FilePicker(
+                FilePickerRequest { start_path: None },
+            )),
+            ..KeyAction::default()
+        };
+    }
+
+    if ctrl && key.code == KeyCode::Char('g') {
+        *last_ctrl_c = None;
+        return KeyAction {
+            external_tty: local_command_available
+                .then(|| ExternalTtyRequest::EditDraft(editor.text().to_owned())),
+            ..KeyAction::default()
+        };
+    }
 
     if ctrl && key.code == KeyCode::Char('l') {
         *last_ctrl_c = None;
@@ -918,10 +1087,38 @@ async fn handle_key_event(
             editor.insert_char('\n');
         }
         KeyCode::Enter => {
+            if local_command_available && let Some(edit) = parse_edit_command(editor.text()) {
+                let request = edit.and_then(|target| match target {
+                    EditTarget::Draft => Ok(ExternalTtyRequest::EditDraft(String::new())),
+                    EditTarget::File(raw) => resolve_edit_target(&config.cwd, &raw)
+                        .map(ExternalTtyRequest::EditFile)
+                        .map_err(|error| error.user_message()),
+                });
+                return match request {
+                    Ok(request) => {
+                        editor.clear();
+                        KeyAction {
+                            external_tty: Some(request),
+                            ..KeyAction::default()
+                        }
+                    }
+                    Err(error) => {
+                        pending_commit.push(external_tty_error(&error, config.palette));
+                        KeyAction::default()
+                    }
+                };
+            }
             if popup_allowed && editor.try_accept_completion_on_enter(completion_sources) {
                 return KeyAction::default();
             }
             let preview_trimmed = editor.text().trim();
+            if local_command_available && let Some(request) = parse_files_command(preview_trimmed) {
+                editor.submit();
+                return KeyAction {
+                    external_tty: Some(ExternalTtyRequest::FilePicker(request)),
+                    ..KeyAction::default()
+                };
+            }
             if preview_trimmed.is_empty() {
                 editor.submit();
                 return KeyAction::default();
@@ -983,9 +1180,8 @@ async fn handle_key_event(
                 let outcome = prepare_copy_command(copy_arg, last_reply_md, config.palette);
                 pending_commit.push(outcome.message);
                 return KeyAction {
-                    started_turn: false,
                     osc52_seq: outcome.osc52_seq,
-                    clear_screen_redraw_header: false,
+                    ..KeyAction::default()
                 };
             }
             if (trimmed == "/clear" || trimmed.starts_with("/clear ")) && active_turn.is_some() {
@@ -1084,8 +1280,7 @@ async fn handle_key_event(
             });
             return KeyAction {
                 started_turn: true,
-                osc52_seq: None,
-                clear_screen_redraw_header: false,
+                ..KeyAction::default()
             };
         }
         KeyCode::Tab => {
