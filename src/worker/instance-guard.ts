@@ -71,7 +71,9 @@ export function agentMismatch(expected: WorkerAgent, terminal: HcTerminal,
   const wrapper = foregroundIsAgentWrapper(expected, foreground, terminal.foreground?.argv);
   if (shells.test(foreground) && !wrapper) return phase === "starting" ? "starting" : "shell_foreground";
   if (app && !expectedNames.includes(programName(app))) return "app_changed";
-  if (foreground && !launchers.has(foreground) && (app || expectedNames.includes(foreground) || (phase === "live" && wrapper))) return;
+  // Agy renders its TUI after its foreground name appears; wait for an explicit app report before sending input.
+  const foregroundConfirmsReady = expectedNames.includes(foreground) && !(phase === "starting" && expected === "agy");
+  if (foreground && !launchers.has(foreground) && (app || foregroundConfirmsReady || (phase === "live" && wrapper))) return;
   // A launcher can be visible before the agent has announced itself and can accept input.
   return phase === "starting" ? "starting" : "app_unconfirmed";
 }

@@ -261,7 +261,7 @@ export class WorkerDispatcher {
           version = version + 1, updated_at = ? WHERE item_id = ?`, fingerprint.terminal_id, this.clock(), workId);
       }).immediate();
 
-      const deadline = performance.now() + (this.options.startupTimeoutMs ?? 25_000);
+      const deadline = performance.now() + (this.options.startupTimeoutMs ?? 60_000);
       let readiness = await this.authorize(workId, "starting");
       while (readiness.status === "unavailable" && performance.now() < deadline) {
         await delay(100);

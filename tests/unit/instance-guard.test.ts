@@ -191,8 +191,13 @@ test("Worker waits for the host launcher and the Python bridge to report ready",
   }, { startup: [...stages, { foreground: bridge, status: null }] });
 });
 
-test("Agy auth and permission prompts wait during startup and allow live inspection", () => {
+test("Agy waits for an app report and auth/permission prompts during startup and allows live inspection", () => {
   const terminal = { ...live, foreground: { name: "antigravity" } };
+  for (const status of [null, { state: "idle" as const }]) {
+    const unannounced = { ...terminal, status };
+    expect(agentMismatch("agy", unannounced, "starting")).toBe("starting");
+    expect(agentMismatch("agy", unannounced, "live")).toBeUndefined();
+  }
   for (const kind of ["auth", "permission"]) {
     const blocked = { ...terminal, status: { app: "antigravity", state: "blocked", kind } };
     expect(agentMismatch("agy", blocked, "starting")).toBe("starting");
