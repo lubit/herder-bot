@@ -281,6 +281,22 @@ test("validates launch configuration and defaults gateway effort mode to auto", 
   }
 });
 
+test("defaults Worker isolation by Bot ID and validates explicit overrides", () => {
+  withBotToml("[worker]\n", (botDir) => {
+    expect(readBotSettings(botDir, "main").worker.isolation).toBe("host");
+    expect(readBotSettings(botDir, "review").worker.isolation).toBe("sandbox");
+  });
+  withBotToml('[worker]\nisolation = "sandbox"\n', (botDir) => {
+    expect(readBotSettings(botDir, "main").worker.isolation).toBe("sandbox");
+  });
+  withBotToml('[worker]\nisolation = "host"\n', (botDir) => {
+    expect(readBotSettings(botDir, "review").worker.isolation).toBe("host");
+  });
+  for (const invalid of ['"auto"', '"HOST"', "true"]) {
+    withBotToml("[worker]\nisolation = " + invalid, (botDir) => expect(() => readBotSettings(botDir, "main")).toThrow());
+  }
+});
+
 test("upgrades old and partially migrated thread sessions idempotently", () => {
   for (const fixture of ["legacy", "current", "with-effort", "with-gemini"] as const) {
     const db = new Database(":memory:");

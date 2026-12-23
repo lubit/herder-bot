@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { buildOrcaBoardPayload } from "../../src/chat/board-routes.ts";
+import { HerdrLocalChannelAdapter } from "../../src/chat/channel.ts";
+import { SqliteChatStore } from "../../src/chat/contracts.ts";
 import { loadConfig, type BotConfig } from "../../src/core/config.ts";
 import { openDatabase, saveEpisode } from "../../src/core/db.ts";
 import { ensureEvolutionTables } from "../../src/evolution/evaluator.ts";
@@ -139,6 +142,24 @@ describe("Orca board domain", () => {
     expect(snapshot.board.planned.map((item) => item.itemId)).toEqual(["review-only"]);
     expect(buildOrcaBoardSnapshot(db, config).board.planned.map((item) => item.itemId)).toEqual(["main-only"]);
     expect(() => buildOrcaBoardSnapshot(db, config, { botId: "../review" })).toThrow(/bot/i);
+  });
+
+  it("projects the configured Worker agent and falls back to source for legacy Board records", () => {
+    chat("default", now);
+    worker("current", "t1", null);
+    worker("legacy", "t2", null);
+    worker("empty", "t3", null);
+    worker("non-text", "t4", null);
+    for (const [itemId, agent] of [["current", "agy"], ["empty", ""], ["non-text", 1]] as const) {
+      createOrcaItem(db, { itemId, chatId: "default", title: itemId, status: "working", payload: { agent } });
+    }
+
+    const board = buildOrcaBoardPayload({ db, botDir: config.botDir, memoryDir: config.memoryDir,
+      store: new SqliteChatStore(db), localAdapter: new HerdrLocalChannelAdapter() }) as {
+        bots: { home_chat: { workers: { work_id: string; agent: string }[] } }[];
+      };
+    const agents = Object.fromEntries(board.bots[0]!.home_chat.workers.map(({ work_id, agent }) => [work_id, agent]));
+    expect(agents).toEqual({ current: "agy", legacy: "codex", empty: "codex", "non-text": "codex" });
   });
 
   it("summarizes active versions and provides safe redacted previews of the latest five memories", () => {

@@ -5,7 +5,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 
 use herdr_bot_protocol::{ModelSelection, ModelSelectionPatch};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item, Table, value};
 use uuid::Uuid;
 
@@ -57,7 +57,7 @@ fn default_memory_on() -> String {
     "on".to_string()
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct BotAgentLaunchConfig {
     #[serde(default)]
     pub command: Option<String>,
@@ -201,6 +201,19 @@ pub struct DlpConfig {
     pub secrets: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerIsolation {
+    Host,
+    Sandbox,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct WorkerConfig {
+    #[serde(default)]
+    pub isolation: Option<WorkerIsolation>,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct BotSettings {
@@ -220,6 +233,8 @@ pub struct BotSettings {
     pub agents: BTreeMap<String, BotAgentLaunchConfig>,
     #[serde(default)]
     pub allow_shell_launcher: Option<bool>,
+    #[serde(default)]
+    pub worker: WorkerConfig,
     #[serde(default)]
     pub model: ModelConfig,
     #[serde(default)]
@@ -554,6 +569,13 @@ pub fn read_bot_settings(bot_dir: &Path) -> CoreResult<BotSettings> {
     let mut settings: BotSettings = toml::from_str(&raw)
         .map_err(|e| CoreError::InvalidInput(format!("Invalid bot.toml: {e}")))?;
 
+    if settings.worker.isolation.is_none() {
+        settings.worker.isolation = Some(if bot_dir.file_name().is_some_and(|name| name == "main") {
+            WorkerIsolation::Host
+        } else {
+            WorkerIsolation::Sandbox
+        });
+    }
     settings.model.provider = normalize_provider_id(&settings.model.provider);
     if !is_valid_provider(&settings.model.provider) {
         return Err(CoreError::InvalidInput(format!(
@@ -1243,6 +1265,27 @@ pub fn write_model_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_isolation_defaults_by_bot_and_validates_overrides() {
+        let root = std::env::temp_dir().join(format!("herdr-worker-cfg-{}", Uuid::new_v4()));
+        let main = root.join("main");
+        let review = root.join("review");
+        fs::create_dir_all(&main).unwrap();
+        fs::create_dir_all(&review).unwrap();
+
+        assert_eq!(read_bot_settings(&main).unwrap().worker.isolation, Some(WorkerIsolation::Host));
+        assert_eq!(read_bot_settings(&review).unwrap().worker.isolation, Some(WorkerIsolation::Sandbox));
+
+        fs::write(main.join("bot.toml"), "[worker]\nisolation = \"sandbox\"\n").unwrap();
+        fs::write(review.join("bot.toml"), "[worker]\nisolation = \"host\"\n").unwrap();
+        assert_eq!(read_bot_settings(&main).unwrap().worker.isolation, Some(WorkerIsolation::Sandbox));
+        assert_eq!(read_bot_settings(&review).unwrap().worker.isolation, Some(WorkerIsolation::Host));
+
+        fs::write(review.join("bot.toml"), "[worker]\nisolation = \"invalid\"\n").unwrap();
+        assert!(matches!(read_bot_settings(&review), Err(CoreError::InvalidInput(_))));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn write_model_selection_preserves_comments_and_supports_rollback() {

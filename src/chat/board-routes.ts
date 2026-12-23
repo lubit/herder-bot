@@ -244,11 +244,14 @@ export function buildOrcaBoardPayload(
 
   const rawWorkers = db
     .query<{
-      work_id: string; run_id: string; terminal_id: string | null; human_kept: number; created_at: number; source: string;
+      work_id: string; run_id: string; terminal_id: string | null; human_kept: number; created_at: number; agent: string;
       chat_id: string | null; repo_path: string | null; close_status: string | null;
       reply_identity: string | null; item_title: string | null; item_status: string | null;
     }>(
-      `SELECT w.work_id, w.run_id, w.terminal_id, w.human_kept, w.created_at, w.source,
+      `SELECT w.work_id, w.run_id, w.terminal_id, w.human_kept, w.created_at,
+              CASE WHEN json_type(i.payload_json, '$.agent') = 'text'
+                   THEN COALESCE(NULLIF(json_extract(i.payload_json, '$.agent'), ''), w.source)
+                   ELSE w.source END AS agent,
               COALESCE(a.chat_id, i.chat_id) AS chat_id, a.repo_path, a.close_status, a.reply_identity,
               i.title AS item_title, i.status AS item_status
        FROM bot_work w LEFT JOIN bot_worker_attempts a USING(work_id)
@@ -261,7 +264,7 @@ export function buildOrcaBoardPayload(
     work_id: w.work_id,
     chat_id: w.chat_id,
     terminal_id: w.terminal_id,
-    agent: w.source,
+    agent: w.agent,
     title: w.item_title ? redactText(w.item_title, secrets) : w.terminal_id ? `worker-${w.terminal_id}` : w.work_id,
     repo: w.repo_path === null ? null : redactText(basename(w.repo_path), secrets),
     repo_path: w.repo_path === null ? null : redactText(w.repo_path, secrets),

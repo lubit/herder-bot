@@ -165,6 +165,9 @@ export interface ResolvedGatewayConfig {
 }
 
 const pathValue = z.string().min(1).max(4096).regex(/^[^\x00-\x1f\x7f]+$/u);
+export const workerIsolationSchema = z.enum(["host", "sandbox"]);
+export type WorkerIsolation = z.infer<typeof workerIsolationSchema>;
+
 const botSchema = z.object({
   name: z.string().trim().min(1).optional(),
   description: z.string().optional(),
@@ -180,12 +183,15 @@ const botSchema = z.object({
     label: z.string().optional(),
   }).strict()).optional(),
   allow_shell_launcher: z.boolean().optional(),
+  worker: z.object({ isolation: workerIsolationSchema.optional() }).default({}),
   model: modelConfigSchema.default({}),
   gateway: gatewayConfigSchema.default({}),
   spaces: z.record(spacePolicySchema).default({}),
   dlp: z.object({ secrets: z.array(z.string().min(1)).default([]) }).default({}),
 }).passthrough();
-export type BotSettings = Readonly<z.infer<typeof botSchema>>;
+export type BotSettings = Readonly<z.infer<typeof botSchema> & {
+  readonly worker: Readonly<{ isolation: WorkerIsolation }>;
+}>;
 
 export interface BotConfig {
   readonly botId: string;
@@ -253,7 +259,7 @@ export function parseBotSettings(source: Uint8Array | undefined, botId: string):
   if (botId !== "main" && settings.model.extra_allowed_tools.length > 0) {
     throw new Error("model.extra_allowed_tools is only supported for the main bot (bot_id=" + botId + ")");
   }
-  return settings;
+  return { ...settings, worker: { isolation: settings.worker.isolation ?? (botId === "main" ? "host" : "sandbox") } };
 }
 
 export function readBotSettings(botDir: string, botId = basename(resolve(botDir))): BotSettings {
@@ -514,10 +520,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, botId = "main")
   return loadBotConfig(botId, env);
 }
 
+export function resolveBotConfigDir(env: NodeJS.ProcessEnv = process.env): string {
+  return resolve(env.HERDR_BOT_CONFIG_DIR ?? join(homedir(), ".config", "herdr-core"));
+}
+
 export function loadBotConfig(botId: string, env: NodeJS.ProcessEnv = process.env): BotConfig {
   BotIdSchema.parse(botId);
   const overrides = envSchema.parse(env);
-  const configDir = resolve(overrides.HERDR_BOT_CONFIG_DIR ?? join(homedir(), ".config", "herdr-core"));
+  const configDir = resolveBotConfigDir(overrides);
   const stateDir = resolve(overrides.HERDR_BOT_STATE_DIR ?? join(homedir(), ".local", "state", "herdr-bot"));
   const memoryDir = join(configDir, "memory");
   assertContainedPath(configDir, configDir);

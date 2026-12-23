@@ -98,7 +98,7 @@ function createChatRuntime(
       void hub.deliver({ channel: localAdapter.id, chat_id: chatId, event }).catch(() => undefined);
     },
   });
-  const dispatcher = new WorkerDispatcher(db, hc, { stateDir: config.stateDir, secrets });
+  const dispatcher = new WorkerDispatcher(db, hc, { stateDir: config.stateDir, configDir: config.configDir, secrets });
   const controlPlane = new ControlPlane(db, dispatcher, secrets, runStore);
   const runtimes = new BotRuntimeManager({
     db,

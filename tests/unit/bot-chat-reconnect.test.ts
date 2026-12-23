@@ -22,35 +22,55 @@ let execHandler: (cmd: string, args?: string[], opts?: { timeout?: number }) => 
 });
 const execCalls: Array<{ cmd: string; args?: string[]; opts?: { timeout?: number } }> = [];
 
+const g = globalThis as Record<string, any>;
+const uiDiv = () => (g.__gpuiTestKit?.div ? g.__gpuiTestKit.div() : noopBuilder());
+const uiImage = () => (g.__gpuiTestKit?.image ? g.__gpuiTestKit.image() : noopBuilder());
+const uiSvg = () => (g.__gpuiTestKit?.svg ? g.__gpuiTestKit.svg() : noopBuilder());
+const uiVFlex = () => (g.__gpuiTestBase?.v_flex ? g.__gpuiTestBase.v_flex() : noopBuilder());
+const uiHFlex = () => (g.__gpuiTestBase?.h_flex ? g.__gpuiTestBase.h_flex() : noopBuilder());
+const uiButtonNew = (id?: string) => (g.__gpuiTestBase?.Button?.new ? g.__gpuiTestBase.Button.new(id) : noopBuilder());
+const uiScrollNew = () => (g.__gpuiTestBase?.ScrollHandle?.new ? g.__gpuiTestBase.ScrollHandle.new() : noopBuilder());
+
 bunMock.module("herdr", () => ({
-  checking: () => isChecking,
-  closeOverlay: () => null,
+  agents: () => (g.__herdrTestMod?.agents ? g.__herdrTestMod.agents() : []),
+  checking: () => (g.__herdrTestMod?.checking ? g.__herdrTestMod.checking() : isChecking),
+  closeOverlay: (...a: unknown[]) => (g.__herdrTestMod?.closeOverlay ? g.__herdrTestMod.closeOverlay(...a) : null),
   exec: async (cmd: string, args?: string[], opts?: { timeout?: number }) => {
+    if (g.__herdrTestMod?.exec) return g.__herdrTestMod.exec(cmd, args, opts);
     execCalls.push({ cmd, args, opts });
     return execHandler(cmd, args, opts);
   },
-  home: () => "/Users/test",
-  keys: () => [],
-  layout: () => null,
-  nextCommand: () => new Promise(() => {}),
-  openOverlay: () => "ov-1",
-  panes: () => [],
-  props: () => currentProps,
-  readTextFile: async (path: string) => (path.endsWith("/endpoint.json") ? endpointRaw : null),
+  focused: () => (g.__herdrTestMod?.focused ? g.__herdrTestMod.focused() : null),
+  hc: async (args: string[]) => (g.__herdrTestMod?.hc ? g.__herdrTestMod.hc(args) : { code: 0, stdout: '{"machines":[]}', stderr: "" }),
+  home: () => (g.__herdrTestMod?.home ? g.__herdrTestMod.home() : "/Users/test"),
+  keys: () => (g.__herdrTestMod?.keys ? g.__herdrTestMod.keys() : []),
+  layout: () => (g.__herdrTestMod?.layout ? g.__herdrTestMod.layout() : null),
+  layoutOptions: () => (g.__herdrTestMod?.layoutOptions ? g.__herdrTestMod.layoutOptions() : {}),
+  machines: () => (g.__herdrTestMod?.machines ? g.__herdrTestMod.machines() : []),
+  nextCommand: () => (g.__herdrTestMod?.nextCommand ? g.__herdrTestMod.nextCommand() : new Promise(() => {})),
+  openOverlay: (...a: unknown[]) => (g.__herdrTestMod?.openOverlay ? g.__herdrTestMod.openOverlay(...a) : "ov-1"),
+  panes: () => (g.__herdrTestMod?.panes ? g.__herdrTestMod.panes() : []),
+  props: () => (g.__herdrTestMod?.props ? g.__herdrTestMod.props() : currentProps),
+  readTextFile: async (path: string) => (g.__herdrTestMod?.readTextFile ? g.__herdrTestMod.readTextFile(path) : (path.endsWith("/endpoint.json") ? endpointRaw : null)),
   run: (cmd: string, args?: Record<string, unknown>) => {
+    if (g.__herdrTestMod?.run) return g.__herdrTestMod.run(cmd, args);
     runCalls.push({ cmd, args });
     return null;
   },
-  settings: () => ({}),
-  shared: (key: string) => sharedStore.get(key),
+  setAgentOrder: (addrs: string[]) => (g.__herdrTestMod?.setAgentOrder ? g.__herdrTestMod.setAgentOrder(addrs) : null),
+  settings: () => (g.__herdrTestMod?.settings ? g.__herdrTestMod.settings() : {}),
+  shared: (key: string) => (g.__herdrTestMod?.shared ? g.__herdrTestMod.shared(key) : sharedStore.get(key)),
   setShared: (key: string, value: unknown) => {
+    if (g.__herdrTestMod?.setShared) return g.__herdrTestMod.setShared(key, value);
     sharedStore.set(key, value);
     return null;
   },
-  spaces: () => [],
-  terminals: () => [],
-  theme: () => ({}),
-  window: () => ({ visible: true, platform: "macos", titlebar: "none", buttons: false, fullscreen: false }),
+  spaces: () => (g.__herdrTestMod?.spaces ? g.__herdrTestMod.spaces() : []),
+  terminals: () => (g.__herdrTestMod?.terminals ? g.__herdrTestMod.terminals() : []),
+  theme: () => (g.__herdrTestMod?.theme ? g.__herdrTestMod.theme() : {}),
+  updates: () => (g.__herdrTestMod?.updates ? g.__herdrTestMod.updates() : { app: {}, mode: "manual" }),
+  watchFolder: () => (g.__herdrTestMod?.watchFolder ? g.__herdrTestMod.watchFolder() : new Promise(() => {})),
+  window: () => (g.__herdrTestMod?.window ? g.__herdrTestMod.window() : { visible: true, platform: "macos", titlebar: "none", buttons: false, fullscreen: false }),
 }));
 
 const noopBuilder = (): unknown => {
@@ -61,17 +81,17 @@ const noopBuilder = (): unknown => {
 };
 
 bunMock.module("gpui-kit", () => ({
-  div: noopBuilder,
-  image: noopBuilder,
-  svg: noopBuilder,
+  div: uiDiv,
+  image: uiImage,
+  svg: uiSvg,
   View: class {},
 }));
 
 bunMock.module("gpui-base", () => ({
-  v_flex: noopBuilder,
-  h_flex: noopBuilder,
-  Button: { new: noopBuilder },
-  ScrollHandle: { new: noopBuilder },
+  v_flex: uiVFlex,
+  h_flex: uiHFlex,
+  Button: { new: uiButtonNew },
+  ScrollHandle: { new: uiScrollNew },
 }));
 
 interface BotEndpoint {
@@ -234,6 +254,9 @@ function textResponse(status: number, text: string): Response {
 
 describe("bot-chat reconnect, autostart, and error cleanup", () => {
   beforeEach(() => {
+    g.__herdrTestMod = undefined;
+    g.__gpuiTestKit = undefined;
+    g.__gpuiTestBase = undefined;
     sharedStore.clear();
     isChecking = false;
     currentProps = {};

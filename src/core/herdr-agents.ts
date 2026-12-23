@@ -2,14 +2,15 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import type { WorkerIsolation } from "./config.ts";
 
 export const CLI_AGENT_PROTOCOLS = ["claude", "codex", "agy", "gemini"] as const;
 export type CliAgentProtocol = (typeof CLI_AGENT_PROTOCOLS)[number];
 export const BUILTIN_CLI_AGENT_IDS = ["claude", "claude-carbon", "codex", "agy", "gemini"] as const;
 export type BuiltinCliAgentId = (typeof BUILTIN_CLI_AGENT_IDS)[number];
-export type LaunchSource = "bot-config" | "herdr-program" | "shell-function" | "path" | "fallback";
+export type LaunchSource = "bot-config" | "herdr-program" | "herdr-menu" | "shell-function" | "path" | "fallback";
 
 export const BUILTIN_CLI_PROTOCOLS: Readonly<Record<BuiltinCliAgentId, CliAgentProtocol>> = Object.freeze({
   claude: "claude", "claude-carbon": "claude", codex: "codex", agy: "agy", gemini: "gemini",
@@ -42,6 +43,7 @@ const SAFE_SINGLE_LINE = /^[^\x00-\x1f\x7f]+$/u;
 const SAFE_ENV_VALUE = /^[^\x00-\x1f\x7f]{0,4096}$/u;
 const SAFE_ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const IGNORED_PROGRAM_KEYS = new Set(["herdr-bot"]);
+export const WORKER_ENV_OVERRIDES = "HC_BOT_WORKER_ENV_OVERRIDES";
 
 export interface BotAgentLaunchConfig {
   readonly command?: string; readonly argv?: readonly string[]; readonly args?: readonly string[];
@@ -74,6 +76,7 @@ export type ShellProbeFn = (
 export interface DiscoverHerdrAgentsOptions {
   readonly botId?: string; readonly herdrAppHome?: string; readonly homeDir?: string; readonly pathEnv?: string;
   readonly botAgents?: Readonly<Record<string, BotAgentLaunchConfig | undefined>>;
+  readonly workerIsolation?: WorkerIsolation;
   readonly allowShellLauncher?: boolean; readonly shellProbeTimeoutMs?: number;
   readonly cacheTtlMs?: number; readonly disableCache?: boolean;
   readonly readJsonFile?: (filePath: string) => unknown | undefined; readonly probeShell?: ShellProbeFn;
@@ -124,7 +127,7 @@ function parseSafeRunArray(raw: unknown): readonly string[] | undefined {
   return Object.freeze(out);
 }
 
-function parseSafeEnvOverrides(raw: unknown): Readonly<Record<string, string>> | null | undefined {
+export function parseSafeEnvOverrides(raw: unknown): Readonly<Record<string, string>> | null | undefined {
   if (raw === undefined) return undefined;
   const obj = asObject(raw);
   if (!obj) return null;
@@ -136,16 +139,21 @@ function parseSafeEnvOverrides(raw: unknown): Readonly<Record<string, string>> |
   return Object.keys(result).length > 0 ? Object.freeze(result) : undefined;
 }
 
+const sha256 = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
+
 export function computeLaunchSignature(input: {
   readonly command: string; readonly argvPrefix: readonly string[]; readonly source: LaunchSource;
   readonly envOverrides?: Readonly<Record<string, string>>; readonly definitionHash?: string;
 }): string {
-  const envKeys = input.envOverrides ? Object.keys(input.envOverrides).toSorted() : [];
+  const env = input.envOverrides ?? {};
+  // Keep the object keys in the same order as the Rust BTreeMap.
   const base = {
-    command: input.command, argvPrefix: input.argvPrefix, source: input.source, envKeys,
-    ...(input.definitionHash ? { definitionHash: input.definitionHash } : {}),
+    argvPrefix: input.argvPrefix, command: input.command,
+    ...(input.definitionHash === undefined ? {} : { definitionHash: input.definitionHash }),
+    envOverrides: Object.keys(env).sort().map((key) => [key, sha256(env[key]!)]),
+    source: input.source,
   };
-  return createHash("sha256").update(JSON.stringify(base), "utf8").digest("hex").slice(0, 16);
+  return sha256(JSON.stringify(base)).slice(0, 16);
 }
 
 export function readSafeJsonFile(filePath: string): unknown | undefined {
@@ -343,7 +351,7 @@ function parseProgramsJson(raw: unknown): ReadonlyMap<string, ParsedProgramEntry
     const entry = asObject(rawEntry);
     const key = rawKey.trim().toLowerCase();
     if (!entry || !key) continue;
-    const hasRunField = Object.hasOwn(entry, "run") && entry.run !== undefined;
+    const hasRunField = Object.hasOwn(entry, "run") && entry.run != null;
     out.set(key, {
       key, name: isSafeNonEmptyArg(entry.name) ? entry.name.trim() : rawKey.trim(),
       hasRunField, run: hasRunField ? parseSafeRunArray(entry.run) : undefined,
@@ -380,8 +388,8 @@ function parseSharedMenuAgents(raw: unknown): ReadonlyMap<string, HerdrMenuAgent
   return out;
 }
 
-function builtinFallbackPaths(id: BuiltinCliAgentId, homeDir: string, isMain: boolean): readonly string[] {
-  if (!isMain) return [];
+function builtinFallbackPaths(id: BuiltinCliAgentId, homeDir: string, useHost: boolean): readonly string[] {
+  if (!useHost) return [];
   if (id === "claude-carbon") return [join(homeDir, ".local", "share", "claude-carbon", "outputs", "claude-carbon")];
   return id === "agy" ? [join(homeDir, ".local", "bin", "agy"), "/opt/homebrew/bin/agy"] : [];
 }
@@ -415,26 +423,30 @@ function resolveShellProbe(options: DiscoverHerdrAgentsOptions, homeDir: string,
 
 export function discoverHerdrAgents(options: DiscoverHerdrAgentsOptions = {}): HerdrAgentDiscoveryResult {
   const botId = options.botId ?? "main";
-  const isMain = botId === "main";
+  const workerIsolation = options.workerIsolation;
+  const useHost = workerIsolation === undefined ? botId === "main" : workerIsolation === "host";
   const homeDir = options.homeDir ?? homedir();
-  const herdrAppHome = options.herdrAppHome ?? (isMain ? join(homeDir, ".config", "herdr-app") : undefined);
-  const pathEnv = options.pathEnv ?? process.env.PATH ?? "/usr/bin:/bin";
+  const herdrAppHome = workerIsolation === "sandbox" ? undefined
+    : options.herdrAppHome ?? (useHost ? join(homeDir, ".config", "herdr-app") : undefined);
+  const inheritedPath = options.pathEnv ?? process.env.PATH ?? "/usr/bin:/bin";
+  const pathEnv = workerIsolation === "sandbox"
+    ? inheritedPath.split(delimiter).filter((dir) => isAbsolute(dir) && SAFE_SINGLE_LINE.test(dir)).join(delimiter)
+    : inheritedPath;
   const readJson = options.readJsonFile ?? readSafeJsonFile;
   const statMtime = options.statMtime ?? defaultStatMtime;
   const now = (options.now ?? Date.now)();
   const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
   const hasMockFs = options.detectExecutable !== undefined || options.readJsonFile !== undefined || options.statMtime !== undefined;
-  // Non-main isolated bots are ALWAYS forbidden from running login shell wrappers.
-  const allowShell = isMain && (options.allowShellLauncher ?? (options.probeShell !== undefined || !hasMockFs));
+  const allowShell = useHost && (options.allowShellLauncher ?? (options.probeShell !== undefined || !hasMockFs));
   const shellDir = homeDir === homedir() ? process.env.ZDOTDIR || homeDir : homeDir;
   const shellMtime = allowShell ? statMtime(join(shellDir, ".zshrc")) ?? null : null;
   const programsPath = herdrAppHome ? join(herdrAppHome, "programs.json") : undefined;
   const sharedPath = herdrAppHome ? join(herdrAppHome, "shared.json") : undefined;
   const cacheKey = JSON.stringify([
-    botId, herdrAppHome ?? "", homeDir, pathEnv, allowShell,
+    botId, workerIsolation, herdrAppHome ?? "", homeDir, pathEnv, allowShell,
     allowShell ? shellDir : null, shellMtime, options.shellProbeTimeoutMs ?? null, options.cacheTtlMs ?? null,
     programsPath ? (statMtime(programsPath) ?? null) : null, sharedPath ? (statMtime(sharedPath) ?? null) : null,
-    options.botAgents ?? null, callbackToken(options.readJsonFile), callbackToken(options.probeShell),
+    sha256(JSON.stringify(options.botAgents ?? null)), callbackToken(options.readJsonFile), callbackToken(options.probeShell),
     callbackToken(options.detectExecutable), callbackToken(options.statMtime),
   ]);
   if (!options.disableCache && cacheTtlMs > 0) {
@@ -451,7 +463,18 @@ export function discoverHerdrAgents(options: DiscoverHerdrAgentsOptions = {}): H
     claude: undefined, "claude-carbon": undefined, codex: undefined, agy: undefined, gemini: undefined,
   };
   for (const id of BUILTIN_CLI_AGENT_IDS) {
-    const label = menuMap.get(id)?.name;
+    const menu = menuMap.get(id);
+    const label = menu?.name;
+    const fromHerdrRun = (run: readonly string[], source: "herdr-program" | "herdr-menu", name?: string) => {
+      // The app launches bare commands in a login shell. Pass the configured argv as data.
+      const useShell = workerIsolation === "host" && allowShell && !run[0]!.includes("/");
+      const definition = useShell ? shellProbe[run[0] as BuiltinCliAgentId]?.definition : undefined;
+      return createLaunchRecord({
+        id, command: useShell ? "/bin/zsh" : run[0]!,
+        argvPrefix: useShell ? ["-lic", '"$@"', "--", ...run] : run.slice(1), source, label: name,
+        definitionHash: definition ? sha256(definition).slice(0, 16) : undefined,
+      });
+    };
     // 1. Explicit bot.toml [agents.<id>] — misconfigured entries never silently fall back.
     if (options.botAgents && Object.hasOwn(options.botAgents, id) && options.botAgents[id] !== undefined) {
       launchesMutable[id] = resolveBotConfigLaunch(id, options.botAgents[id]!, label);
@@ -462,24 +485,33 @@ export function discoverHerdrAgents(options: DiscoverHerdrAgentsOptions = {}): H
     const aliasProg = id === "agy" ? programsMap.get("antigravity") : undefined;
     const prog = directProg?.hasRunField ? directProg : (aliasProg?.hasRunField ? aliasProg : directProg ?? aliasProg);
     if (prog?.hasRunField) {
-      if (prog.run) launchesMutable[id] = createLaunchRecord({ id, command: prog.run[0]!, argvPrefix: prog.run.slice(1), source: "herdr-program", label: prog.name || label });
+      if (prog.run) launchesMutable[id] = fromHerdrRun(prog.run, "herdr-program", prog.name || label);
       continue;
     }
-    // 3. Login shell function (main bot only when allowShell is true).
+    // The menu is interactive. Brain launches keep their protocol-specific arguments.
+    if (workerIsolation === "host" && menu?.installed && menu.run.length > 0) {
+      launchesMutable[id] = fromHerdrRun(menu.run, "herdr-menu", label);
+      continue;
+    }
+    // 4. Login shell function (when host launchers are enabled).
     if (allowShell && shellProbe[id]?.kind === "function") {
       launchesMutable[id] = buildShellFunctionLaunch(id, shellProbe[id], homeDir, label);
       continue;
     }
-    // 4. Current Bot PATH.
+    // 5. Current Bot PATH.
     const fromPath = options.detectExecutable ? options.detectExecutable(id, undefined) : findExecutableInPath(id, pathEnv);
     if (fromPath) {
       launchesMutable[id] = createLaunchRecord({ id, command: fromPath, argvPrefix: [], source: "path", label });
       continue;
     }
-    // 5. Built-in fallback paths (host home fallbacks disabled for non-main bots).
-    for (const candidate of builtinFallbackPaths(id, homeDir, isMain)) {
+    // 6. Built-in fallback paths (available only when host discovery is enabled).
+    for (const candidate of builtinFallbackPaths(id, homeDir, useHost)) {
       const found = options.detectExecutable ? options.detectExecutable(id, candidate) : (isExecutableRegularFile(candidate) ? candidate : undefined);
       if (found) { launchesMutable[id] = createLaunchRecord({ id, command: found, argvPrefix: [], source: "fallback", label }); break; }
+    }
+    if (workerIsolation !== undefined && !launchesMutable[id]) {
+      // Core's terminal may have PATH entries that the daemon did not inherit.
+      launchesMutable[id] = createLaunchRecord({ id, command: id, argvPrefix: [], source: "fallback", label });
     }
   }
 
@@ -513,4 +545,11 @@ export function discoverHerdrAgents(options: DiscoverHerdrAgentsOptions = {}): H
     discoveryCache.set(cacheKey, { expiresAt: Math.min(now + cacheTtlMs, shell?.expiresAt ?? Infinity), result });
   }
   return result;
+}
+
+export function resolveWorkerLaunch(agent: BuiltinCliAgentId, isolation: WorkerIsolation,
+  options: Omit<DiscoverHerdrAgentsOptions, "workerIsolation"> = {}): ResolvedCliLaunch {
+  const launch = discoverHerdrAgents({ ...options, workerIsolation: isolation }).launches[agent];
+  if (!launch) throw new Error("Invalid Worker launch configuration for agent " + agent);
+  return launch;
 }

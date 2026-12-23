@@ -405,10 +405,13 @@ pub fn build_orca_board(
         let remaining_closed = all_closed.len().saturating_sub(closed_limit);
         all_closed.truncate(closed_limit);
 
-        // 2. Active workers (including `agent` from w.source)
+        // 2. Active workers
         let mut worker_stmt = conn
             .prepare(
-                "SELECT w.work_id, w.run_id, w.terminal_id, w.human_kept, w.source,
+                "SELECT w.work_id, w.run_id, w.terminal_id, w.human_kept,
+                        CASE WHEN json_type(i.payload_json, '$.agent') = 'text'
+                             THEN COALESCE(NULLIF(json_extract(i.payload_json, '$.agent'), ''), w.source)
+                             ELSE w.source END AS agent,
                         COALESCE(a.chat_id, i.chat_id) AS chat_id,
                         a.repo_path, a.close_status, a.reply_identity,
                         i.title AS item_title, i.status AS item_status
@@ -427,7 +430,7 @@ pub fn build_orca_board(
                 let run_id: String = row.get(1)?;
                 let terminal_id: Option<String> = row.get(2)?;
                 let human_kept: i64 = row.get(3)?;
-                let source: String = row.get(4)?;
+                let agent: String = row.get(4)?;
                 let chat_id: Option<String> = row.get(5)?;
                 let repo_path: Option<String> = row.get(6)?;
                 let close_status: Option<String> = row.get(7)?;
@@ -468,7 +471,7 @@ pub fn build_orca_board(
                     title,
                     repo,
                     branch,
-                    agent: Some(source),
+                    agent: Some(agent),
                     status,
                     human_kept: u8::try_from(human_kept.clamp(0, 1)).unwrap_or(0),
                 })
@@ -1953,6 +1956,45 @@ mod tests {
     use crate::db::EnsureChatParams;
     use herdr_bot_protocol::OrcaItemActionRequest;
     use uuid::Uuid;
+
+    #[test]
+    fn board_workers_use_the_item_agent_with_a_legacy_source_fallback() {
+        let db = DbHandle::open_in_memory().unwrap();
+        db.ensure_chat(
+            EnsureChatParams {
+                chat_id: "default",
+                bot_id: Some("main"),
+                channel: Some("herdr_local"),
+                external_thread_id: None,
+                scope_space_id: None,
+                scope_repo: None,
+            },
+            &[],
+        )
+        .unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO bot_work(work_id, source, external_id, generation, run_id, attempt_id, host_id, terminal_id, created_at)
+                 VALUES ('current', 'bot', 'current', 1, 'run-a', 'attempt-a', 'local', 't1', 2),
+                        ('legacy', 'codex', 'legacy', 1, 'run-b', 'attempt-b', 'local', 't2', 1);
+                 INSERT INTO bot_items(item_id, chat_id, kind, status, title, payload_json, created_at, updated_at)
+                 VALUES ('current', 'default', 'task', 'working', 'Current', '{\"agent\":\"agy\"}', 2, 2);",
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        let unused_config = std::env::temp_dir().join(format!("herdr-board-{}", Uuid::new_v4()));
+        let board = build_orca_board(&db, &unused_config, None, 5, None, &[]).unwrap();
+        let agents: Vec<_> = board.bots[0]
+            .home_chat
+            .workers
+            .iter()
+            .map(|worker| (worker.work_id.as_str(), worker.agent.as_deref()))
+            .collect();
+        assert_eq!(agents, vec![("current", Some("agy")), ("legacy", Some("codex"))]);
+    }
 
     #[test]
     fn board_item_actions_and_skill_proposal_unavailable() {

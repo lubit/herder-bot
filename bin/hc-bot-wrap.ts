@@ -1,12 +1,17 @@
 #!/usr/bin/env -S bun --config=/dev/null --no-env-file
 import { spawn } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
-import { userInfo } from "node:os";
+import { constants as osConstants, userInfo } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { parseArgs } from "node:util";
 import { z } from "zod";
+import { workerIsolationSchema } from "../src/core/config.ts";
+import { parseSafeEnvOverrides, WORKER_ENV_OVERRIDES } from "../src/core/herdr-agents.ts";
 
 const pathArg = z.string().max(4096).regex(/^[^\x00-\x1f\x7f]+$/u).refine(isAbsolute, "Expected an absolute path");
 const launchSchema = z.object({ worktree: pathArg, attemptDir: pathArg, gitDir: pathArg.optional(),
+  isolation: workerIsolationSchema.default("sandbox"),
+  envOverrides: z.boolean().default(false),
   argv: z.array(z.string().regex(/^[^\x00]*$/u)).readonly().refine((args) => Boolean(args[0] && !args[0].startsWith("-"))) });
 
 function ownedDirectory(path: string, privateMode = false): string {
@@ -30,14 +35,31 @@ function aliases(path: string): readonly string[] {
 const runtimeRoot = resolve(import.meta.dir, "..");
 const inherited = /^(?:TERM|TERM_PROGRAM|TERM_PROGRAM_VERSION|COLORTERM|LANG|LC_[A-Z_]+|TZ|NO_COLOR|CLICOLOR)$/u;
 
+function attemptEnvironment(cwd: string, attemptDir: string): NodeJS.ProcessEnv {
+  return { PWD: cwd, GIT_OPTIONAL_LOCKS: "0", CLAUDE_CODE_SILENT_TURN_REMINDER: "0", HC_BOT_ATTEMPT_DIR: attemptDir };
+}
+
 function childEnvironment(env: NodeJS.ProcessEnv, cwd: string, attemptDir: string): NodeJS.ProcessEnv {
   const path = (env.PATH ?? "").split(delimiter).filter((part) => pathArg.safeParse(part).success);
   return {
     ...Object.fromEntries(Object.entries(env).filter(([key, value]) => inherited.test(key) && value !== undefined)),
     PATH: [...new Set([...path, dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(delimiter),
-    HOME: attemptDir, TMPDIR: attemptDir, PWD: cwd, GIT_OPTIONAL_LOCKS: "0",
-    CLAUDE_CODE_SILENT_TURN_REMINDER: "0", HC_BOT_ATTEMPT_DIR: attemptDir,
+    HOME: attemptDir, TMPDIR: attemptDir, ...attemptEnvironment(cwd, attemptDir),
   };
+}
+
+function hostEnvironment(env: NodeJS.ProcessEnv, cwd: string, attemptDir: string, useOverrides: boolean): NodeJS.ProcessEnv {
+  let overrides: ReturnType<typeof parseSafeEnvOverrides>;
+  if (useOverrides) {
+    try { overrides = parseSafeEnvOverrides(JSON.parse(env[WORKER_ENV_OVERRIDES] ?? "null")); }
+    catch { overrides = null; }
+    if (overrides === null) throw new Error("Invalid Worker environment overrides");
+  }
+  const merged = { ...env, ...overrides };
+  for (const key of Object.keys(merged)) {
+    if (key.startsWith("HERDR_BOT_") || key === WORKER_ENV_OVERRIDES || key === "HC_BOT_ATTEMPT_DIR") delete merged[key];
+  }
+  return { ...merged, ...attemptEnvironment(cwd, attemptDir) };
 }
 
 const subpath = (path: string) => '(subpath ' + JSON.stringify(pathArg.parse(path)) + ')';
@@ -91,24 +113,41 @@ export function planWorkerLaunch(input: z.input<typeof launchSchema>, env: NodeJ
     throw new Error("The worktree and attempt areas overlap");
   }
   const gitDir = args.gitDir === undefined ? undefined : ownedDirectory(args.gitDir);
+  if (args.isolation === "host") {
+    return { command: args.argv[0]!, args: args.argv.slice(1), cwd: worktree,
+      env: hostEnvironment(env, worktree, attemptDir, args.envOverrides) };
+  }
   return {
     command: "/usr/bin/sandbox-exec", args: ["-p", seatbeltProfile(worktree, attemptDir, gitDir, env), ...args.argv],
     cwd: worktree, env: childEnvironment(env, worktree, attemptDir),
   } as const;
 }
 
+const usage = "Usage: hc-bot-wrap --worktree <path> --attempt-dir <path> [--git-dir <path>] [--isolation host|sandbox] [--env-overrides] -- <program> [args...]";
+const forwardedSignals = ["SIGTERM", "SIGHUP", "SIGINT"] as const;
+
 export function runWorkerWrapper(argv: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
-  const [worktreeFlag, worktree, attemptFlag, attemptDir, ...rest] = argv;
-  const [gitDir, command] = rest[0] === "--git-dir" ? [rest[1], rest.slice(2)] : [undefined, rest];
-  if (worktreeFlag !== "--worktree" || attemptFlag !== "--attempt-dir" || !worktree || !attemptDir || command[0] !== "--" || !command[1]) {
-    throw new Error("Usage: hc-bot-wrap --worktree <path> --attempt-dir <path> [--git-dir <path>] -- <program> [args...]");
-  }
-  if (process.platform !== "darwin") throw new Error("The worker sandbox requires macOS Seatbelt");
-  const launch = planWorkerLaunch({ worktree, attemptDir, gitDir, argv: command.slice(1) }, env);
+  const separator = argv.indexOf("--");
+  if (separator < 0 || !argv[separator + 1]) throw new Error(usage);
+  const { values } = parseArgs({ args: argv.slice(0, separator), options: {
+    worktree: { type: "string" }, "attempt-dir": { type: "string" }, "git-dir": { type: "string" }, isolation: { type: "string" },
+    "env-overrides": { type: "boolean" },
+  } });
+  const { worktree, "attempt-dir": attemptDir, "git-dir": gitDir } = values;
+  if (!worktree || !attemptDir) throw new Error(usage);
+  const isolation = workerIsolationSchema.default("sandbox").parse(values.isolation);
+  if (isolation === "sandbox" && process.platform !== "darwin") throw new Error("The worker sandbox requires macOS Seatbelt");
+  const launch = planWorkerLaunch({ worktree, attemptDir, gitDir, isolation,
+    envOverrides: values["env-overrides"], argv: argv.slice(separator + 1) }, env);
   return new Promise((resolve, reject) => {
     const child = spawn(launch.command, launch.args, { cwd: launch.cwd, env: launch.env, stdio: "inherit" });
-    child.once("error", reject);
-    child.once("exit", (status) => resolve(status ?? 1));
+    const forward = (signal: NodeJS.Signals) => { child.kill(signal); };
+    for (const signal of forwardedSignals) process.on(signal, forward);
+    const unbind = () => {
+      for (const signal of forwardedSignals) process.off(signal, forward);
+    };
+    child.once("error", (error) => { unbind(); reject(error); });
+    child.once("exit", (status, signal) => { unbind(); resolve(status ?? (signal ? 128 + osConstants.signals[signal] : 1)); });
   });
 }
 

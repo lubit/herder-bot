@@ -1,16 +1,18 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmdirSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import { BotIdSchema } from "../core/bot-registry.ts";
-import { ensurePrivateDirectory } from "../core/config.ts";
+import { BotIdSchema, findBotDirectory } from "../core/bot-registry.ts";
+import { ensurePrivateDirectory, parseBotSettings, readBotSettings, resolveBotConfigDir } from "../core/config.ts";
 import { ChatLedger, ensureWorkerStorage } from "../core/db.ts";
 import { HcCommandError } from "../core/hc-client.ts";
-import type { HcClient, HcResult } from "../core/hc-client.ts";
+import type { HcClient, HcResult, HcTerminal } from "../core/hc-client.ts";
+import { resolveWorkerLaunch, WORKER_ENV_OVERRIDES } from "../core/herdr-agents.ts";
 import { redactText } from "../core/redact.ts";
 import { attemptLabel, bindTerminalInstance, inspectTerminalInstance, terminalFingerprint, workerAgent } from "./instance-guard.ts";
 import type { GuardResult, TerminalFingerprint } from "./instance-guard.ts";
@@ -29,7 +31,7 @@ const dispatchInput = z.object({
   title: z.string().trim().min(1).max(256).optional(),
   attemptId: z.string().uuid().optional(),
   botId: BotIdSchema.optional(),
-  runTag: id.optional(),
+  runTag: id.optional(), spaceId: id.regex(/^[^\x00-\x1f\x7f]+$/u).optional(),
 }).strict();
 const keepInput = z.object({ terminalId: id, workId: id }).strict();
 const controlInput = z.discriminatedUnion("kind", [
@@ -66,17 +68,40 @@ export function markHumanKept(db: Database, input: z.input<typeof keepInput>): b
 }
 
 const wrapper = resolve(import.meta.dir, "../../bin/hc-bot-wrap.ts");
+const hcBinary = join(homedir(), ".local", "bin", "hc");
+const launchResponse = z.object({ id: z.literal(1), result: z.object({ address: z.string().regex(/^t[0-9a-z]+$/u) }) });
 
-function workerCommand(agent: z.infer<typeof workerAgent>): string {
-  if (agent !== "claude-carbon") return agent;
-  const installed = join(homedir(), ".local", "share", "claude-carbon", "outputs", "claude-carbon");
+async function runTerminalWithEnv(hc: HcClient, params: {
+  readonly name: string; readonly cwd: string; readonly argv: readonly string[];
+  readonly labels: Readonly<Record<string, string>>; readonly env: Readonly<Record<string, string>>;
+}): Promise<HcTerminal> {
+  // The CLI has no --env option. Send assignments on the local Core connection's stdin.
+  const child = spawn(hcBinary, ["connect"], { stdio: ["pipe", "pipe", "ignore"], signal: AbortSignal.timeout(25_000) });
+  const lines = createInterface({ input: child.stdout });
   try {
-    accessSync(installed, constants.X_OK);
-    if (statSync(installed).isFile()) return installed;
-  } catch {
-    // The wrapper can still resolve a Carbon installation on PATH.
+    const address = await new Promise<string>((resolve, reject) => {
+      const fail = () => reject(new Error("Herdr Core did not confirm the Worker launch"));
+      child.once("error", fail);
+      child.stdin.once("error", fail);
+      lines.once("close", fail);
+      lines.on("line", (line) => {
+        try {
+          const response = JSON.parse(line);
+          if (response?.id !== 1) return;
+          resolve(launchResponse.parse(response).result.address);
+        } catch { fail(); }
+      });
+      child.stdin.write(JSON.stringify({
+        jsonrpc: "2.0", id: 1, method: "terminal.run",
+        params: { ...params, no_parent: true, no_notify: true, wait: false },
+      }) + "\n");
+    });
+    return await hc.get(address);
+  } finally {
+    lines.close();
+    child.stdin.end();
+    child.kill();
   }
-  return agent;
 }
 
 function git(repo: string, ...args: string[]): string {
@@ -102,6 +127,7 @@ function blocked(work: WorkerRow | null): Blocked | undefined {
 
 interface DispatcherOptions {
   readonly stateDir: string;
+  readonly configDir?: string;
   readonly worktreesDir?: string;
   readonly clock?: () => number;
   readonly startupTimeoutMs?: number;
@@ -132,6 +158,27 @@ export class WorkerDispatcher {
 
   async dispatch(input: z.input<typeof dispatchInput>): Promise<DispatchedWorker> {
     const task = dispatchInput.parse(input);
+    const chat = this.db.query<{ bot_id: string | null }>("SELECT bot_id FROM chats WHERE chat_id = ?").get(task.chatId);
+    if (!chat) throw new Error("Worker chat not found");
+    const run = task.runTag === undefined ? null : this.db.query<{ initiator_bot_id: string; origin_chat_id: string }>(
+      "SELECT initiator_bot_id, origin_chat_id FROM bot_runs WHERE run_id = ?",
+    ).get(task.runTag);
+    if (task.runTag !== undefined && run?.origin_chat_id !== task.chatId) throw new Error("Worker Run does not belong to the chat");
+    const botId = BotIdSchema.parse(run?.initiator_bot_id ?? chat.bot_id ?? "main");
+    if ((chat.bot_id != null && chat.bot_id !== botId) || (task.botId !== undefined && task.botId !== botId)) {
+      throw new Error("Worker Bot does not match the chat or Run owner");
+    }
+    const configDir = this.options.configDir ?? resolveBotConfigDir();
+    const botDir = findBotDirectory(configDir, botId);
+    if (!botDir && (botId !== "main" || this.options.configDir !== undefined || process.env.HERDR_BOT_CONFIG_DIR !== undefined)) {
+      throw new Error("Unknown or unsafe Bot: " + botId);
+    }
+    const settings = botDir ? readBotSettings(botDir, botId) : parseBotSettings(undefined, botId);
+    const { isolation } = settings.worker;
+    const launch = resolveWorkerLaunch(task.agent, isolation, {
+      botId, botAgents: settings.agents, allowShellLauncher: settings.allow_shell_launcher,
+      herdrAppHome: process.env.HERDR_APP_HOME?.trim() || undefined,
+    });
     const repo = realpathSync(git(task.repoPath, "rev-parse", "--show-toplevel"));
     const commonDir = realpathSync(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"));
     const core = await this.hc.coreSession();
@@ -181,16 +228,29 @@ export class WorkerDispatcher {
       if (core.hostId !== beforeLaunch.hostId || core.coreSessionId !== beforeLaunch.coreSessionId) {
         throw new Error("Core changed while preparing the Worker");
       }
-      const terminalLabels = [
-        "--label", attemptLabel + "=" + attemptId,
-        ...(task.botId ? ["--label", botLabel + "=" + task.botId] : []),
-        ...(task.runTag ? ["--label", botRunLabel + "=" + task.runTag] : []),
-      ];
+      const labels = {
+        [attemptLabel]: attemptId, [botLabel]: botId,
+        ...(task.runTag === undefined ? {} : { [botRunLabel]: task.runTag }),
+        "herdr.bot_work": workId, "herdr.bot_repo": repo, "herdr.bot_git_common": commonDir,
+        "herdr.bot_agent": task.agent, "herdr.bot_isolation": isolation,
+        ...(task.spaceId === undefined ? {} : { "herdr.bot_space": task.spaceId }),
+      };
+      const envOverrides = isolation === "host" ? launch.envOverrides : undefined;
+      const agentArgs = [...launch.argvPrefix];
+      if (task.agent === "agy" && isolation === "host" &&
+          !agentArgs.some((arg) => arg === "--settings" || arg.startsWith("--settings="))) {
+        agentArgs.push("--settings", JSON.stringify({ trustedWorkspaces: [realpathSync(worktreePath)] }));
+      }
+      const argv = [process.execPath, "--config=/dev/null", "--no-env-file", "--no-install", wrapper,
+        "--worktree", worktreePath, "--attempt-dir", attemptDir, "--git-dir", commonDir,
+        "--isolation", isolation, ...(envOverrides ? ["--env-overrides"] : []), "--", launch.command, ...agentArgs];
       launchRequested = true;
-      const terminal = await this.hc.runTerminal(["--bg", "--no-parent", "--no-notify", "--name", terminalName,
-        "--cwd", worktreePath, ...terminalLabels, "--", process.execPath,
-        "--config=/dev/null", "--no-env-file", "--no-install", wrapper, "--worktree", worktreePath, "--attempt-dir", attemptDir,
-        "--git-dir", commonDir, "--", workerCommand(task.agent)]);
+      const terminal = envOverrides
+        ? await runTerminalWithEnv(this.hc, {
+          name: terminalName, cwd: worktreePath, labels, argv, env: { [WORKER_ENV_OVERRIDES]: JSON.stringify(envOverrides) },
+        })
+        : await this.hc.runTerminal(["--bg", "--no-parent", "--no-notify", "--name", terminalName, "--cwd", worktreePath,
+          ...Object.entries(labels).flatMap(([key, value]) => ["--label", key + "=" + value]), "--", ...argv]);
       const fingerprint = bindTerminalInstance(core, terminal, { terminalName, attemptId, agent: task.agent });
       this.db.transaction(() => {
         this.db.run("UPDATE bot_work SET terminal_id = ?, instance_id = ? WHERE work_id = ?",
@@ -201,14 +261,21 @@ export class WorkerDispatcher {
           version = version + 1, updated_at = ? WHERE item_id = ?`, fingerprint.terminal_id, this.clock(), workId);
       }).immediate();
 
-      const deadline = performance.now() + (this.options.startupTimeoutMs ?? 15_000);
+      const deadline = performance.now() + (this.options.startupTimeoutMs ?? 25_000);
       let readiness = await this.authorize(workId, "starting");
       while (readiness.status === "unavailable" && performance.now() < deadline) {
         await delay(100);
         readiness = await this.authorize(workId, "starting");
       }
       if (readiness.status !== "ok") throw new Error("Worker readiness: " + readiness.status);
-      const sent = await this.send(workId, task.taskSpec);
+      let sent = await this.send(workId, task.taskSpec);
+      while (sent.status === "unavailable") {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) break;
+        await delay(Math.ceil(Math.min(200, remaining)));
+        if (performance.now() >= deadline) break;
+        sent = await this.send(workId, task.taskSpec);
+      }
       if (sent.status !== "ok") throw new Error("Worker initial delivery: " + sent.status);
       this.card(readWorkerAttempt(this.db, workId)!, "working");
       return { workId, chatId: task.chatId, runId, generation, attemptId, attemptIdentity: identity,
@@ -230,7 +297,7 @@ export class WorkerDispatcher {
   send(workId: string, text: string): Promise<ActionResult> {
     const clean = redactText(message.parse(text), this.secrets);
     return this.serial(id.parse(workId), async () => {
-      const result = await this.act(workId, (name) => this.hc.send(name, clean));
+      const result = await this.act(workId, (terminalId) => this.hc.send(terminalId, clean));
       if (result.status === "ok") this.db.run("UPDATE bot_worker_attempts SET last_activity_at = ? WHERE work_id = ?", this.clock(), workId);
       return result;
     });
@@ -239,8 +306,8 @@ export class WorkerDispatcher {
   control(workId: string, action: z.input<typeof controlInput>): Promise<ActionResult> {
     const command = controlInput.parse(action);
     return this.serial(id.parse(workId), async () => {
-      const result = await this.act(workId, (name) => command.kind === "kill"
-        ? this.hc.kill(name) : this.hc.label(name, command.labels));
+      const result = await this.act(workId, (terminalId) => command.kind === "kill"
+        ? this.hc.kill(terminalId) : this.hc.label(terminalId, command.labels));
       if (command.kind === "kill" && result.status === "ok") this.close(workId, "stopped");
       return result;
     });
@@ -329,7 +396,7 @@ export class WorkerDispatcher {
     if (!work || blocked(work) || this.hasReply(work) || this.isWaitingForInput(workId)) return false;
     if (!work.reap_phase) {
       const result = await this.authorize(workId);
-      if (result.status !== "ok") return false;
+      if (result.status !== "ok" || this.isAttached(result.terminal)) return false;
       const { terminal, fingerprint } = result;
       const state = typeof terminal.status === "string" ? terminal.status : terminal.status?.state;
       if ((state !== "idle" && state !== "done") || Math.max(work.last_activity_at, terminal.status_ms ?? terminal.created_ms ?? 0) > cutoff) return false;
@@ -339,7 +406,7 @@ export class WorkerDispatcher {
     }
     if (work.reap_phase !== "removed") {
       const finished = await this.authorize(workId, "reap-finished");
-      if (finished.status !== "ok" || this.hasReply(work) || this.isWaitingForInput(workId)) return false;
+      if (finished.status !== "ok" || this.isAttached(finished.terminal) || this.hasReply(work) || this.isWaitingForInput(workId)) return false;
       const removed = await this.issue(workId, "rm", () => this.hc.rm(finished.fingerprint.terminal_name));
       if (removed.status !== "ok") return false;
       this.db.run("UPDATE bot_worker_attempts SET reap_phase = 'removed' WHERE work_id = ?", workId);
@@ -358,6 +425,10 @@ export class WorkerDispatcher {
     }).immediate();
   }
 
+  private isAttached(terminal: HcTerminal): boolean {
+    return Boolean(terminal.labels?.["herdr.tab"] || terminal.labels?.["herdr.space"]);
+  }
+
   private hasReply(work: WorkerRow): boolean {
     if (work.reply_identity === null && existsSync(join(work.attempt_path, "reply.json"))) return true;
     try {
@@ -367,10 +438,10 @@ export class WorkerDispatcher {
     }
   }
 
-  private async act(workId: string, command: (name: string) => Promise<HcResult>): Promise<ActionResult> {
+  private async act(workId: string, command: (terminalId: string) => Promise<HcResult>): Promise<ActionResult> {
     const result = await this.authorize(workId);
     if (result.status !== "ok") return result;
-    return this.issue(workId, "terminal command", () => command(result.fingerprint.terminal_name));
+    return this.issue(workId, "terminal command", () => command(result.fingerprint.terminal_id));
   }
 
   private async authorize(workId: string, phase?: Parameters<typeof inspectTerminalInstance>[2]): Promise<Blocked | Authorized> {

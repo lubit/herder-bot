@@ -189,17 +189,20 @@ pub fn compute_launch_signature(
     env_overrides: &BTreeMap<String, String>,
     definition_hash: Option<&str>,
 ) -> String {
-    let env_keys: Vec<&String> = env_overrides.keys().collect();
-    let mut obj = json!({
-        "command": command,
-        "argvPrefix": argv_prefix,
-        "source": source,
-        "envKeys": env_keys,
-    });
+    let env_digests: Vec<_> = env_overrides
+        .iter()
+        .map(|(key, value)| (key, sha256_hex(value.as_bytes())))
+        .collect();
+    let mut obj = BTreeMap::from([
+        ("argvPrefix", json!(argv_prefix)),
+        ("command", json!(command)),
+        ("envOverrides", json!(env_digests)),
+        ("source", json!(source)),
+    ]);
     if let Some(dh) = definition_hash {
-        obj["definitionHash"] = Value::String(dh.to_string());
+        obj.insert("definitionHash", json!(dh));
     }
-    sha256_hex(obj.to_string().as_bytes())[..16].to_string()
+    sha256_hex(&serde_json::to_vec(&obj).expect("serializable launch signature"))[..16].to_string()
 }
 
 fn stat_mtime_ns(path: &Path) -> Option<i128> {
@@ -301,12 +304,9 @@ fn parse_programs_json(raw: Option<&Value>) -> HashMap<String, ParsedProgram> {
         if key.is_empty() {
             continue;
         }
-        let has_run_field = entry.contains_key("run") && !entry["run"].is_null();
-        let run = if has_run_field {
-            parse_safe_run_array(&entry["run"])
-        } else {
-            None
-        };
+        let configured_run = entry.get("run").filter(|value| !value.is_null());
+        let has_run_field = configured_run.is_some();
+        let run = configured_run.and_then(parse_safe_run_array);
         let name = entry
             .get("name")
             .and_then(Value::as_str)
@@ -815,17 +815,22 @@ pub fn discover_herdr_agents(options: &DiscoverAgentsOptions<'_>) -> HerdrAgentD
     let shared_path = herdr_app_home.as_ref().map(|p| p.join("shared.json"));
 
     let now = Instant::now();
+    let bot_agents_hash = sha256_hex(
+        &serde_json::to_vec(options.bot_agents).expect("serializable Bot agent configuration"),
+    );
     let cache_key = format!(
-        "{}\0{:?}\0{}\0{}\0{}\0{:?}\0{:?}\0{:?}\0{:?}",
+        "{}\0{:?}\0{}\0{}\0{}\0{:?}\0{:?}\0{:?}\0{:?}\0{:?}\0{}",
         options.bot_id,
         herdr_app_home,
         options.home_dir.display(),
         options.path_env,
         allow_shell,
+        options.zdotdir,
+        options.shell_probe_timeout,
         shell_mtime,
         programs_path.as_deref().and_then(stat_mtime_ns),
         shared_path.as_deref().and_then(stat_mtime_ns),
-        options.bot_agents.keys().collect::<Vec<_>>(),
+        bot_agents_hash,
     );
     if !options.disable_cache
         && let Ok(guard) = discovery_cache().lock()
@@ -1069,6 +1074,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn launch_signature_and_discovery_cache_include_environment_values() {
+        let argv = vec!["--标记".to_string(), "with space".to_string()];
+        let env = BTreeMap::from([
+            ("HTTPS_PROXY".to_string(), "http://localhost:7897".to_string()),
+            ("NO_PROXY".to_string(), "localhost,测试".to_string()),
+        ]);
+        assert_eq!(
+            compute_launch_signature("/fixture/codex", &argv, "bot-config", &env, Some("abc")),
+            "dc36e234af2e0851"
+        );
+
+        let mut original = BTreeMap::from([(
+            "codex".to_string(),
+            BotAgentLaunchConfig {
+                command: Some("/fixture/codex".into()),
+                args: Some(argv),
+                env: Some(env),
+                ..Default::default()
+            },
+        )]);
+        let options = DiscoverAgentsOptions {
+            bot_id: "review",
+            home_dir: Path::new("/fixture/home"),
+            herdr_app_home: None,
+            path_env: "",
+            zdotdir: None,
+            bot_agents: &original,
+            allow_shell_launcher: false,
+            shell_probe_timeout: Duration::from_millis(200),
+            disable_cache: false,
+        };
+        let first = discover_herdr_agents(&options);
+        original
+            .get_mut("codex")
+            .unwrap()
+            .env
+            .as_mut()
+            .unwrap()
+            .insert("HTTPS_PROXY".into(), "http://localhost:7898".into());
+        let updated = discover_herdr_agents(&DiscoverAgentsOptions {
+            bot_agents: &original,
+            bot_id: "review",
+            home_dir: Path::new("/fixture/home"),
+            herdr_app_home: None,
+            path_env: "",
+            zdotdir: None,
+            allow_shell_launcher: false,
+            shell_probe_timeout: Duration::from_millis(200),
+            disable_cache: false,
+        });
+        assert_ne!(first.launches["codex"].launch_signature, updated.launches["codex"].launch_signature);
+        assert_eq!(updated.launches["codex"].env_overrides["HTTPS_PROXY"], "http://localhost:7898");
+    }
+
+    #[test]
     fn parses_shell_probe_and_discovers_bot_config_and_programs_alias() {
         let sample = "\
 noise
@@ -1098,7 +1158,7 @@ __HERDR_WHENCE_END__
         fs::create_dir_all(&app_home).unwrap();
         fs::write(
             app_home.join("programs.json"),
-            r#"{"programs":{"antigravity":{"name":"AGY Custom","run":["/usr/local/bin/agy","--flag"]}}}"#,
+            r#"{"programs":{"agy":{"run":null},"antigravity":{"name":"AGY Custom","run":["/usr/local/bin/agy","--flag"]}}}"#,
         )
         .unwrap();
 

@@ -59,6 +59,7 @@ export const WorkerDispatchSchema = z.object({
   agent: workerAgent.default("codex"),
   title: title.optional(),
   external_id: id.optional(),
+  space_id: id.optional(),
 });
 
 export const WorkerStatusSchema = z.object({
@@ -116,7 +117,7 @@ export class ControlPlane {
       throw new Error("repo_path must identify an existing directory");
     }
     const dispatcher = this.requireDispatcher();
-    this.db.transaction(() => this.ensureChat(task.chat_id, origin?.botId)).immediate();
+    const botId = this.db.transaction(() => this.ensureChat(task.chat_id, origin?.botId)).immediate();
     const worker = await dispatcher.dispatch({
       chatId: task.chat_id,
       externalId: task.external_id ?? randomUUID(),
@@ -124,7 +125,8 @@ export class ControlPlane {
       taskSpec: task.task_spec,
       agent: task.agent,
       title: task.title,
-      ...(origin?.botId ? { botId: origin.botId } : {}),
+      botId,
+      spaceId: task.space_id,
     });
     return { work_id: worker.workId, terminal_id: worker.terminalId, branch: "bot/" + worker.runId, worktree_path: worker.worktreePath };
   }
@@ -133,7 +135,7 @@ export class ControlPlane {
     const rawObj = input !== null && typeof input === "object" && !Array.isArray(input)
       ? (input as Record<string, unknown>)
       : {};
-    const { chat_id: rawChatId, bot_id: rawBotId, turn_id: rawTurnId, ...runPayload } = rawObj;
+    const { chat_id: rawChatId, bot_id: _rawBotId, turn_id: rawTurnId, ...runPayload } = rawObj;
     const parsed = RunDispatchRequestSchema.parse(runPayload);
 
     const chatId = origin?.chatId ?? (typeof rawChatId === "string" && rawChatId.trim() ? rawChatId.trim() : "default");
@@ -146,13 +148,7 @@ export class ControlPlane {
     }
 
     const { botId, turnId } = this.db.transaction(() => {
-      const existingChat = this.db.query<{ chat_id: string; bot_id: string }>(
-        "SELECT chat_id, bot_id FROM chats WHERE chat_id = ?",
-      ).get(chatId);
-      const resolvedBotId = origin?.botId
-        ?? existingChat?.bot_id
-        ?? (typeof rawBotId === "string" && BotIdSchema.safeParse(rawBotId).success ? rawBotId : "main");
-      if (!existingChat) this.ensureChat(chatId, resolvedBotId);
+      const resolvedBotId = this.ensureChat(chatId, origin?.botId);
 
       let resolvedTurnId = origin?.turnId ?? (typeof rawTurnId === "string" && rawTurnId.trim() ? rawTurnId.trim() : undefined);
       if (!resolvedTurnId) {
@@ -281,10 +277,14 @@ export class ControlPlane {
     return this.dispatcher;
   }
 
-  private ensureChat(chatId: string, botId = "main"): void {
-    if (!this.db.query("SELECT 1 FROM chats WHERE chat_id = ?").get(chatId)) {
-      new ChatLedger(this.db).createChat({ chatId, botId, channel: "herdr_local" });
+  private ensureChat(chatId: string, expectedBotId?: string): string {
+    const existing = this.db.query<{ bot_id: string }>("SELECT bot_id FROM chats WHERE chat_id = ?").get(chatId);
+    if (existing && expectedBotId !== undefined && existing.bot_id !== expectedBotId) {
+      throw new Error("Worker Bot does not match the chat owner");
     }
+    const botId = BotIdSchema.parse(existing?.bot_id ?? expectedBotId ?? "main");
+    if (!existing) new ChatLedger(this.db).createChat({ chatId, botId, channel: "herdr_local" });
+    return botId;
   }
 
   private clean(text: string): string { return redactText(text, this.secrets); }

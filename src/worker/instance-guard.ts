@@ -1,4 +1,4 @@
-import { basename } from "node:path";
+import { basename, isAbsolute } from "node:path";
 import { z } from "zod";
 import { HcCommandError } from "../core/hc-client.ts";
 import type { HcClient, HcCoreSession, HcTerminal } from "../core/hc-client.ts";
@@ -31,23 +31,49 @@ export type GuardResult =
   | { readonly status: "stale_session"; readonly reason: StaleReason }
   | { readonly status: "unavailable" };
 
+const claudeApps = ["claude", "claude-carbon", "claude-code", "claude code", "claude.exe"];
 const appNames: Readonly<Record<WorkerAgent, readonly string[]>> = {
-  claude: ["claude", "claude-code", "claude code", "claude.exe"],
-  "claude-carbon": ["claude", "claude-carbon", "claude-code", "claude code", "claude.exe", "python", "python3", "python3.11"],
+  claude: claudeApps,
+  "claude-carbon": claudeApps,
   codex: ["codex", "codex-cli", "codex.exe"],
   agy: ["agy", "antigravity", "antigravity-cli"],
 };
 const shells = /^(?:zsh|bash|sh|fish|dash|ksh|csh|tcsh|nu)$/u;
+const launchers = new Set(["bun", "hc-bot-wrap", "hc-bot-wrap.ts"]);
+const python = /^python(?:\d+(?:\.\d+)?)?$/u;
 const programName = (name: string) => basename(name.trim().toLowerCase()).replace(/^-/u, "");
 
-export function agentMismatch(expected: WorkerAgent, terminal: HcTerminal): StaleReason | undefined {
+function foregroundIsAgentWrapper(expected: WorkerAgent, name: string, argv: unknown): boolean {
+  const isPython = python.test(name);
+  if ((!isPython && !shells.test(name)) || !Array.isArray(argv) ||
+    typeof argv[0] !== "string" || programName(argv[0]) !== name) return false;
+  let scriptIndex = 1;
+  if (isPython) {
+    // These Python options take no value. In particular, -c and -m do not identify a script.
+    while (typeof argv[scriptIndex] === "string" && /^-[BEIOPqsu]+$/u.test(argv[scriptIndex])) scriptIndex++;
+  }
+  const script = argv[scriptIndex];
+  if (typeof script !== "string" || !isAbsolute(script)) return false;
+  const target = programName(script);
+  if (expected === "codex") return isPython && target === "codex.py";
+  if (expected === "claude" || expected === "claude-carbon") return target === "claude-carbon";
+  return appNames.agy.includes(target);
+}
+
+export function agentMismatch(expected: WorkerAgent, terminal: HcTerminal,
+  phase: "live" | "starting" = "live"): StaleReason | "starting" | undefined {
   if (terminal.state !== "live") return "terminal_not_live";
+  const status = typeof terminal.status === "object" ? terminal.status : undefined;
+  if (phase === "starting" && status?.state === "blocked") return "starting";
   const foreground = programName(terminal.foreground?.name ?? "");
-  if (shells.test(foreground)) return "shell_foreground";
-  const app = typeof terminal.status === "object" ? terminal.status?.app : undefined;
+  const app = status?.app;
   const expectedNames = appNames[expected];
+  const wrapper = foregroundIsAgentWrapper(expected, foreground, terminal.foreground?.argv);
+  if (shells.test(foreground) && !wrapper) return phase === "starting" ? "starting" : "shell_foreground";
   if (app && !expectedNames.includes(programName(app))) return "app_changed";
-  if (!foreground || (!app && !expectedNames.includes(foreground))) return "app_unconfirmed";
+  if (foreground && !launchers.has(foreground) && (app || expectedNames.includes(foreground) || (phase === "live" && wrapper))) return;
+  // A launcher can be visible before the agent has announced itself and can accept input.
+  return phase === "starting" ? "starting" : "app_unconfirmed";
 }
 
 export function bindTerminalInstance(core: HcCoreSession, terminal: HcTerminal, input: {
@@ -90,9 +116,9 @@ export async function inspectTerminalInstance(hc: Pick<HcClient, "get" | "coreSe
 
     // Only the reaper that issued a guarded kill may subsequently remove its finished terminal.
     if (phase === "reap-finished") return terminal.state === "finished" ? { status: "ok", terminal } : { status: "unavailable" };
-    const reason = agentMismatch(binding.expected_app, terminal);
+    const reason = agentMismatch(binding.expected_app, terminal, phase);
     if (!reason) return { status: "ok", terminal };
-    if (phase === "starting" && reason === "app_unconfirmed") return { status: "unavailable" };
+    if (reason === "starting") return { status: "unavailable" };
     return { status: "stale_session", reason };
   } catch (error) {
     if (error instanceof HcCommandError && error.kind === "not_found") {

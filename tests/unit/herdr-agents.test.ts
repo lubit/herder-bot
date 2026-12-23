@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildShellFunctionLaunch, clearHerdrAgentDiscoveryCache, computeLaunchSignature, discoverHerdrAgents,
-  extractFunctionTargetHint, findExecutableInPath, parseShellProbeOutput, readSafeJsonFile,
+  extractFunctionTargetHint, findExecutableInPath, parseShellProbeOutput, readSafeJsonFile, resolveWorkerLaunch,
   type BuiltinCliAgentId, type ResolvedCliLaunch, type ShellProbeFn,
 } from "../../src/core/herdr-agents.ts";
 
@@ -174,6 +174,63 @@ describe("herdr-agents priority resolution", () => {
   });
 });
 
+describe("Worker launch discovery", () => {
+  it("uses Bot config, Herdr programs and the installed menu in that order", () => {
+    const homeDir = "/mock/home";
+    const herdrAppHome = "/mock/herdr-app";
+    const options = {
+      botId: "review", homeDir, herdrAppHome,
+      botAgents: { gemini: { argv: ["/fixture/bot/gemini"] } },
+      readJsonFile: (path: string) => path === join(herdrAppHome, "programs.json") ? {
+        programs: {
+          claude: { run: ["claude", "--fixture"] },
+          codex: { run: null },
+          gemini: { run: ["/fixture/program/gemini"] },
+        },
+      } : {
+        "new-menu.agents": { "": {
+          claude: { installed: true, run: ["claude"] },
+          codex: { installed: true, run: ["codex", "--no-daemon"] },
+          antigravity: { installed: true, run: ["agy"] },
+        } },
+      },
+      probeShell: (): ReturnType<ShellProbeFn> => ({ codex: { kind: "function" }, agy: { kind: "command" } }),
+      detectExecutable: (command: string) => "/fixture/path/" + command,
+    };
+
+    expectLaunch(resolveWorkerLaunch("gemini", "host", options), { source: "bot-config", command: "/fixture/bot/gemini" });
+    expectLaunch(resolveWorkerLaunch("claude", "host", options), {
+      source: "herdr-program", command: "/bin/zsh", argvPrefix: ["-lic", '"$@"', "--", "claude", "--fixture"],
+    });
+    expectLaunch(resolveWorkerLaunch("codex", "host", options), {
+      source: "herdr-menu", command: "/bin/zsh", argvPrefix: ["-lic", '"$@"', "--", "codex", "--no-daemon"],
+    });
+    expectLaunch(resolveWorkerLaunch("agy", "host", options), {
+      source: "herdr-menu", command: "/bin/zsh", argvPrefix: ["-lic", '"$@"', "--", "agy"],
+    });
+    expectLaunch(discoverHerdrAgents({ ...options, botId: "main" }).launches.codex, {
+      source: "shell-function", command: "/bin/zsh", argvPrefix: ["-lic", 'codex "$@"', "--"],
+    });
+  });
+
+  it("keeps host discovery disabled for a sandboxed main Worker", () => {
+    const options = {
+      botId: "main", homeDir: "/mock/home", herdrAppHome: "/mock/herdr-app", allowShellLauncher: true,
+      botAgents: { claude: { argv: ["/fixture/bot/claude"] } },
+      readJsonFile: () => { throw new Error("sandbox read a host agent file"); },
+      probeShell: () => { throw new Error("sandbox probed the host shell"); },
+      detectExecutable: (command: string, fallback?: string) => {
+        expect(fallback).toBeUndefined();
+        return command === "codex" ? "/fixture/path/codex" : undefined;
+      },
+    };
+
+    expectLaunch(resolveWorkerLaunch("claude", "sandbox", options), { source: "bot-config", command: "/fixture/bot/claude" });
+    expectLaunch(resolveWorkerLaunch("codex", "sandbox", options), { source: "path", command: "/fixture/path/codex" });
+    expectLaunch(resolveWorkerLaunch("agy", "sandbox", options), { source: "fallback", command: "agy" });
+  });
+});
+
 describe("non-main bot isolation", () => {
   it("force-disables shell-function and host home fallbacks for non-main bots even when allowShellLauncher=true", () => {
     let shellProbeCalled = 0;
@@ -273,7 +330,7 @@ describe("shell-function injection defense & parsing", () => {
     );
   });
 
-  it("changes launchSignature when command, args, envKeys, or shell function body changes", () => {
+  it("changes launchSignature when arguments, environment overrides, or a shell function body change", () => {
     const base = computeLaunchSignature({ command: "/bin/codex", argvPrefix: [], source: "path" });
     const diffArg = computeLaunchSignature({ command: "/bin/codex", argvPrefix: ["--fast"], source: "path" });
     const diffEnv = computeLaunchSignature({
@@ -286,6 +343,19 @@ describe("shell-function injection defense & parsing", () => {
     expect(base).not.toBe(diffArg);
     expect(base).not.toBe(diffEnv);
     expect(fnV1.launchSignature).not.toBe(fnV2.launchSignature);
+  });
+
+  it("matches the Rust signature and detects a changed env value with the same keys", () => {
+    const input = {
+      command: "/fixture/codex", argvPrefix: ["--标记", "with space"], source: "bot-config" as const, definitionHash: "abc",
+      envOverrides: { NO_PROXY: "localhost,测试", HTTPS_PROXY: "http://localhost:7897" },
+    };
+    const signature = computeLaunchSignature(input);
+    expect(signature).toBe("dc36e234af2e0851");
+    expect(computeLaunchSignature({ ...input, envOverrides: { HTTPS_PROXY: input.envOverrides.HTTPS_PROXY, NO_PROXY: input.envOverrides.NO_PROXY } }))
+      .toBe(signature);
+    expect(computeLaunchSignature({ ...input, envOverrides: { ...input.envOverrides, HTTPS_PROXY: "http://localhost:7898" } }))
+      .not.toBe(signature);
   });
 });
 
@@ -332,6 +402,18 @@ describe("shared.json menu mapping and herdrExtras", () => {
 });
 
 describe("mtime + TTL cache behavior", () => {
+  it("refreshes the launch signature within the TTL when a Bot agent's env changes", () => {
+    const opts = { botId: "review", homeDir: "/mock/cache-home", pathEnv: "" };
+    const find = (proxy: string) => discoverHerdrAgents({
+      ...opts, botAgents: { codex: { argv: ["/fixture/codex"], env: { HTTPS_PROXY: proxy } } },
+    }).launches.codex!;
+    const first = find("http://localhost:7897");
+    expect(find("http://localhost:7897")).toBe(first);
+    const changed = find("http://localhost:7898");
+    expect(changed.envOverrides?.HTTPS_PROXY).toBe("http://localhost:7898");
+    expect(changed.launchSignature).not.toBe(first.launchSignature);
+  });
+
   it("hits cache within TTL when mtimes are unchanged, and invalidates on mtime bump or TTL expiry", () => {
     const fakeHome = "/mock/cache-home";
     const herdrHome = "/mock/cache-herdr";
