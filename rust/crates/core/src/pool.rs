@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use herdr_bot_protocol::PermissionMode;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -12,11 +13,12 @@ use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::adapters::{
-    AgyStreamParser, ClaudeStreamParser, CodexReasoningTracker, FrameParser, GeminiStreamParser,
-    MAX_GEMINI_STDIN_BYTES, ModelStreamChunk, ModelStreamRequest, agy_stream_args,
-    agy_stream_json_input, as_obj, as_str, build_claude_prompt_body, build_follow_up_prompt_body,
-    build_gemini_prompt, claude_stream_args, codex_tool_event, extract_agent_message_text,
-    gemini_stream_args, stream_json_input,
+    AgyStreamParser, ClaudeStreamParser, CodexReasoningTracker, ControlCanUseToolRequest,
+    FrameParser, GeminiStreamParser, MAX_GEMINI_STDIN_BYTES, ModelStreamChunk, ModelStreamRequest,
+    agy_stream_args, agy_stream_json_input, as_obj, as_str, build_claude_prompt_body,
+    build_follow_up_prompt_body, build_gemini_prompt, claude_stream_args, codex_tool_event,
+    control_response_deny, extract_agent_message_text, gemini_stream_args, parse_control_request,
+    stream_json_input,
 };
 use crate::effort::resolve_effective_effort;
 use crate::redact::{redact_text, strip_vt};
@@ -83,6 +85,7 @@ pub enum PersistentSpecKind {
         extra_allowed_tools: Vec<String>,
         extra_args: Vec<String>,
         frozen_prefix: String,
+        permission_mode: PermissionMode,
     },
     AgyStream {
         extra_args: Vec<String>,
@@ -155,6 +158,7 @@ impl PersistentSessionSpec {
                 extra_allowed_tools,
                 extra_args,
                 frozen_prefix,
+                permission_mode,
             } => {
                 args.extend(claude_stream_args(
                     &self.provider,
@@ -165,6 +169,7 @@ impl PersistentSessionSpec {
                     mcp_config_path.as_deref(),
                     extra_allowed_tools,
                     extra_args,
+                    *permission_mode,
                 ));
             }
             PersistentSpecKind::AgyStream { extra_args } => {
@@ -578,6 +583,17 @@ impl JsonLineProcess {
         }
     }
 
+    pub async fn closed(&self) {
+        if !self.is_alive() {
+            return;
+        }
+        let notified = self.closed_notify.notified();
+        if !self.is_alive() {
+            return;
+        }
+        notified.await;
+    }
+
     pub async fn dispose(&self) {
         let already = self.disposed.swap(true, Ordering::AcqRel);
         // Close stdin so the child sees EOF immediately.
@@ -623,8 +639,12 @@ impl std::fmt::Display for StreamError {
     }
 }
 
+type SlotEvictionHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 struct PoolEntry {
     slot: String,
+    bot_id: String,
+    chat_id: String,
     generation: u64,
     session_key: String,
     transient: bool,
@@ -658,6 +678,7 @@ struct PoolInner {
 #[derive(Clone)]
 pub struct PersistentCliPool {
     inner: Arc<Mutex<PoolInner>>,
+    eviction_hook: Arc<StdMutex<Option<SlotEvictionHook>>>,
     idle_ttl: Duration,
     max_sessions: usize,
     interrupt_grace: Duration,
@@ -680,6 +701,21 @@ fn slot_key(bot_id: &str, chat_id: &str, transient_turn_id: Option<&str>) -> Str
     }
 }
 
+/// Non-blocking bridge for Claude CLI bidirectional `can_use_tool` control requests.
+/// Implementations must not acquire pool entry locks or block the stdout reader loop.
+pub trait ControlRequestHandler: Send + Sync {
+    fn handle_control_request(
+        &self,
+        proc: Arc<JsonLineProcess>,
+        chat_id: &str,
+        turn_id: &str,
+        req: ControlCanUseToolRequest,
+        cancel: CancelToken,
+    );
+
+    fn on_turn_end(&self, turn_id: &str, cancelled: bool);
+}
+
 impl PersistentCliPool {
     pub fn new(idle_ttl: Duration, max_sessions: usize, interrupt_grace: Duration) -> Self {
         Self {
@@ -687,9 +723,32 @@ impl PersistentCliPool {
                 entries: HashMap::new(),
                 next_generation: 0,
             })),
+            eviction_hook: Arc::new(StdMutex::new(None)),
             idle_ttl,
             max_sessions: max_sessions.max(1),
             interrupt_grace,
+        }
+    }
+
+    pub fn set_eviction_hook<F>(&self, hook: F)
+    where
+        F: Fn(&str, &str) + Send + Sync + 'static,
+    {
+        let mut guard = self
+            .eviction_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(Arc::new(hook));
+    }
+
+    fn notify_evicted(&self, bot_id: &str, chat_id: &str) {
+        let hook = self
+            .eviction_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(cb) = hook {
+            cb(bot_id, chat_id);
         }
     }
 
@@ -757,7 +816,7 @@ impl PersistentCliPool {
         }
 
         let Ok(Some(entry_arc)) = self
-            .create_entry_checked(&slot, &spec, false, &is_still_current)
+            .create_entry_checked(&slot, chat_id, &spec, false, &is_still_current)
             .await
         else {
             return false;
@@ -788,7 +847,13 @@ impl PersistentCliPool {
             let mut guard = arc.lock().await;
             guard.cancel_idle_timer();
             let proc = Arc::clone(&guard.proc);
+            let old_bot_id = guard.bot_id.clone();
+            let old_chat_id = guard.chat_id.clone();
+            let transient = guard.transient;
             drop(guard);
+            if !transient {
+                self.notify_evicted(&old_bot_id, &old_chat_id);
+            }
             proc.dispose().await;
         }
     }
@@ -802,7 +867,13 @@ impl PersistentCliPool {
             let mut guard = arc.lock().await;
             guard.cancel_idle_timer();
             let proc = Arc::clone(&guard.proc);
+            let old_bot_id = guard.bot_id.clone();
+            let old_chat_id = guard.chat_id.clone();
+            let transient = guard.transient;
             drop(guard);
+            if !transient {
+                self.notify_evicted(&old_bot_id, &old_chat_id);
+            }
             proc.dispose().await;
         }
     }
@@ -827,7 +898,13 @@ impl PersistentCliPool {
             let mut guard = arc.lock().await;
             guard.cancel_idle_timer();
             let proc = Arc::clone(&guard.proc);
+            let old_bot_id = guard.bot_id.clone();
+            let old_chat_id = guard.chat_id.clone();
+            let transient = guard.transient;
             drop(guard);
+            if !transient {
+                self.notify_evicted(&old_bot_id, &old_chat_id);
+            }
             proc.dispose().await;
         }
     }
@@ -865,10 +942,11 @@ impl PersistentCliPool {
     async fn create_entry(
         &self,
         slot: &str,
+        chat_id: &str,
         spec: &PersistentSessionSpec,
         transient: bool,
     ) -> Result<Arc<Mutex<PoolEntry>>, String> {
-        self.create_entry_checked(slot, spec, transient, &|| true)
+        self.create_entry_checked(slot, chat_id, spec, transient, &|| true)
             .await?
             .ok_or_else(|| "session invalidated before publish".to_string())
     }
@@ -876,6 +954,7 @@ impl PersistentCliPool {
     async fn create_entry_checked<F>(
         &self,
         slot: &str,
+        chat_id: &str,
         spec: &PersistentSessionSpec,
         transient: bool,
         is_still_current: &F,
@@ -899,6 +978,8 @@ impl PersistentCliPool {
         };
         let entry = Arc::new(Mutex::new(PoolEntry {
             slot: slot.to_string(),
+            bot_id: spec.bot_id.clone(),
+            chat_id: chat_id.to_string(),
             generation,
             session_key: spec.session_key(),
             transient,
@@ -929,7 +1010,13 @@ impl PersistentCliPool {
             let mut old = old_arc.lock().await;
             old.cancel_idle_timer();
             let old_proc = Arc::clone(&old.proc);
+            let old_bot_id = old.bot_id.clone();
+            let old_chat_id = old.chat_id.clone();
+            let old_transient = old.transient;
             drop(old);
+            if !old_transient {
+                self.notify_evicted(&old_bot_id, &old_chat_id);
+            }
             old_proc.dispose().await;
         }
         if !transient {
@@ -974,11 +1061,28 @@ impl PersistentCliPool {
     }
 
     /// Streams a turn through the persistent CLI pool, pushing chunks via `on_chunk`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn stream<F>(
         &self,
         spec: &PersistentSessionSpec,
         request: &ModelStreamRequest,
         cancel: &CancelToken,
+        on_chunk: F,
+    ) -> Result<(), StreamError>
+    where
+        F: FnMut(ModelStreamChunk),
+    {
+        self.stream_with_approvals(spec, request, cancel, None, on_chunk)
+            .await
+    }
+
+    /// Streams a turn through the persistent CLI pool with an optional approval bridge.
+    pub async fn stream_with_approvals<F>(
+        &self,
+        spec: &PersistentSessionSpec,
+        request: &ModelStreamRequest,
+        cancel: &CancelToken,
+        control_handler: Option<&Arc<dyn ControlRequestHandler>>,
         mut on_chunk: F,
     ) -> Result<(), StreamError>
     where
@@ -1056,14 +1160,14 @@ impl PersistentCliPool {
                     drop(guard);
                     self.evict_matching(&slot, old_gen).await;
                     let fresh = self
-                        .create_entry(&slot, spec, false)
+                        .create_entry(&slot, &request.chat_id, spec, false)
                         .await
                         .map_err(|e| StreamError::Failed(format!("{}: {e}", spec.provider)))?;
                     (fresh, false, "restarting", Some(reason.to_string()))
                 }
             } else {
                 let fresh = self
-                    .create_entry(&slot, spec, is_transient)
+                    .create_entry(&slot, &request.chat_id, spec, is_transient)
                     .await
                     .map_err(|e| StreamError::Failed(format!("{}: {e}", spec.provider)))?;
                 let state = if is_transient {
@@ -1119,6 +1223,7 @@ impl PersistentCliPool {
                         request,
                         announce_ready,
                         cancel,
+                        control_handler,
                         &mut submitted,
                         &mut on_chunk,
                     )
@@ -1654,6 +1759,7 @@ async fn run_ndjson_turn<F>(
     request: &ModelStreamRequest,
     announce_ready: bool,
     cancel: &CancelToken,
+    control_handler: Option<&Arc<dyn ControlRequestHandler>>,
     submitted: &mut bool,
     on_chunk: &mut F,
 ) -> Result<(), StreamError>
@@ -1661,9 +1767,24 @@ where
     F: FnMut(ModelStreamChunk),
 {
     let mut parser = spec.create_ndjson_parser();
+    let ask_mode = matches!(
+        spec.kind,
+        PersistentSpecKind::ClaudeStream {
+            permission_mode: PermissionMode::Ask,
+            ..
+        }
+    );
 
     // Consume any early init frame emitted right after prewarm spawn.
     for frame in entry.proc.drain_buffered_frames().await {
+        if let Some(ctrl_req) = parse_control_request(&frame) {
+            let deny = control_response_deny(
+                &ctrl_req.request_id,
+                "Unexpected control request during session warmup",
+            );
+            let _ = entry.proc.write_line(&deny).await;
+            continue;
+        }
         if let Ok(Some(parsed)) = parser.parse(&frame) {
             for chunk in parsed.chunks {
                 if let ModelStreamChunk::Meta { model, .. } = chunk
@@ -1701,18 +1822,46 @@ where
 
     let mut has_reply = false;
     let mut completed = false;
+    let mut cancelled = false;
 
     loop {
         if cancel.is_cancelled() {
-            return Err(StreamError::Cancelled);
+            cancelled = true;
+            break;
         }
         let frame = match entry.proc.next_frame(Some(cancel), None).await {
             Ok(Some(f)) => f,
             Ok(None) => break,
-            Err(FrameWaitError::Cancelled) => return Err(StreamError::Cancelled),
+            Err(FrameWaitError::Cancelled) => {
+                cancelled = true;
+                break;
+            }
             Err(FrameWaitError::TimedOut) => continue,
         };
-        let Some(parsed) = parser.parse(&frame).map_err(StreamError::Failed)? else {
+        if let Some(ctrl_req) = parse_control_request(&frame) {
+            if ask_mode && let Some(handler) = control_handler {
+                handler.handle_control_request(
+                    Arc::clone(&entry.proc),
+                    &request.chat_id,
+                    &request.turn_id,
+                    ctrl_req,
+                    cancel.clone(),
+                );
+            } else {
+                let deny = control_response_deny(
+                    &ctrl_req.request_id,
+                    "Interactive tool approval is disabled",
+                );
+                let _ = entry.proc.write_line(&deny).await;
+            }
+            continue;
+        }
+        let Some(parsed) = parser.parse(&frame).map_err(|err| {
+            if let Some(handler) = control_handler {
+                handler.on_turn_end(&request.turn_id, false);
+            }
+            StreamError::Failed(err)
+        })? else {
             continue;
         };
         for chunk in parsed.chunks {
@@ -1735,7 +1884,10 @@ where
         }
     }
 
-    if cancel.is_cancelled() {
+    if let Some(handler) = control_handler {
+        handler.on_turn_end(&request.turn_id, cancelled || cancel.is_cancelled());
+    }
+    if cancelled || cancel.is_cancelled() {
         return Err(StreamError::Cancelled);
     }
     if let Some(fail) = entry.proc.failure() {
@@ -2434,6 +2586,63 @@ wait "$grandchild"
             .await
             .unwrap();
         assert_ne!(pid3, pid1);
+
+        pool.dispose_all().await;
+        let _ = fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn eviction_hook_fires_on_scope_change_idle_ttl_and_invalidate() {
+        let bin = mock_codex_script();
+        let mut spec_v1 = make_codex_spec(&bin);
+        spec_v1.provider = "claude".to_string();
+        spec_v1.kind = PersistentSpecKind::ClaudeStream {
+            strict_mcp: false,
+            mcp_config_path: None,
+            extra_allowed_tools: Vec::new(),
+            extra_args: Vec::new(),
+            frozen_prefix: String::new(),
+            permission_mode: PermissionMode::Ask,
+        };
+        let mut spec_v2 = spec_v1.clone();
+        spec_v2.permission_scope_hash = "scope-ask-v2".to_string();
+
+        let events: Arc<StdMutex<Vec<(String, String)>>> = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let pool = PersistentCliPool::new(Duration::from_millis(120), 4, Duration::from_millis(200));
+        pool.set_eviction_hook(move |bot_id, chat_id| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((bot_id.to_string(), chat_id.to_string()));
+        });
+
+        // Normal warm + reuse must NOT fire eviction hook.
+        pool.warm("chat-evict", spec_v1.clone(), true).await;
+        pool.warm("chat-evict", spec_v1.clone(), true).await;
+        assert!(events.lock().unwrap().is_empty());
+
+        // permission_scope_hash change evicts old slot and fires hook.
+        pool.warm("chat-evict", spec_v2, true).await;
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![("main".to_string(), "chat-evict".to_string())]
+        );
+
+        // Idle TTL expiration evicts slot and fires hook.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while events.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(events.lock().unwrap().len(), 2);
+
+        // Explicit invalidate evicts slot and fires hook.
+        pool.warm("chat-evict-2", spec_v1, true).await;
+        pool.invalidate("chat-evict-2", "main").await;
+        assert_eq!(
+            events.lock().unwrap().last().cloned(),
+            Some(("main".to_string(), "chat-evict-2".to_string()))
+        );
 
         pool.dispose_all().await;
         let _ = fs::remove_dir_all(bin.parent().unwrap());

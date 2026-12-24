@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use herdr_bot_protocol::ToolEventPayload;
+use herdr_bot_protocol::{PermissionMode, ToolEventPayload};
 use serde_json::{Map, Value, json};
 
 use crate::db::ConversationMessage;
@@ -255,6 +255,88 @@ pub fn build_claude_allowed_tools(has_mcp: bool, extra_allowed_tools: &[String])
     out
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ControlCanUseToolRequest {
+    pub request_id: String,
+    pub tool_name: String,
+    pub display_name: String,
+    pub input: Value,
+    pub description: Option<String>,
+    pub decision_reason: Option<String>,
+    pub tool_use_id: Option<String>,
+}
+
+pub fn parse_control_request(frame: &Map<String, Value>) -> Option<ControlCanUseToolRequest> {
+    if as_str(frame.get("type")) != "control_request" {
+        return None;
+    }
+    let req = as_obj(frame.get("request"))?;
+    if as_str(req.get("subtype")) != "can_use_tool" {
+        return None;
+    }
+    let request_id = as_str(frame.get("request_id"));
+    let tool_name = as_str(req.get("tool_name"));
+    if request_id.is_empty() || tool_name.is_empty() {
+        return None;
+    }
+    let display_name = {
+        let d = as_str(req.get("display_name"));
+        if d.is_empty() { tool_name } else { d }
+    };
+    let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
+    let description = {
+        let d = as_str(req.get("description"));
+        (!d.is_empty()).then(|| d.to_string())
+    };
+    let decision_reason = {
+        let r = as_str(req.get("decision_reason"));
+        (!r.is_empty()).then(|| r.to_string())
+    };
+    let tool_use_id = {
+        let id = as_str(req.get("tool_use_id"));
+        (!id.is_empty()).then(|| id.to_string())
+    };
+    Some(ControlCanUseToolRequest {
+        request_id: request_id.to_string(),
+        tool_name: tool_name.to_string(),
+        display_name: display_name.to_string(),
+        input,
+        description,
+        decision_reason,
+        tool_use_id,
+    })
+}
+
+pub fn control_response_allow(request_id: &str, updated_input: &Value) -> String {
+    let v = json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": {
+                "behavior": "allow",
+                "updatedInput": updated_input,
+            }
+        }
+    });
+    format!("{v}\n")
+}
+
+pub fn control_response_deny(request_id: &str, message: &str) -> String {
+    let v = json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": {
+                "behavior": "deny",
+                "message": message,
+            }
+        }
+    });
+    format!("{v}\n")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn claude_stream_args(
     provider_id: &str,
@@ -265,6 +347,7 @@ pub fn claude_stream_args(
     mcp_config_path: Option<&Path>,
     extra_allowed_tools: &[String],
     extra_args: &[String],
+    permission_mode: PermissionMode,
 ) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
@@ -275,8 +358,17 @@ pub fn claude_stream_args(
         "--verbose".to_string(),
         "--include-partial-messages".to_string(),
         "--permission-prompts".to_string(),
-        "none".to_string(),
     ];
+    match permission_mode {
+        PermissionMode::None => {
+            args.push("none".to_string());
+        }
+        PermissionMode::Ask => {
+            args.push("host".to_string());
+            args.push("--permission-prompt-tool".to_string());
+            args.push("stdio".to_string());
+        }
+    }
 
     let has_mcp = mcp_config_path.is_some_and(Path::exists);
     let normalized_extra = build_claude_allowed_tools(false, extra_allowed_tools);
@@ -287,6 +379,12 @@ pub fn claude_stream_args(
         args.push(mcp.display().to_string());
         args.push("--allowedTools".to_string());
         args.push(allowed.join(","));
+    } else if permission_mode == PermissionMode::Ask {
+        // Leave --tools unset in ask mode so built-in tools remain visible and prompt via stdio.
+        if !normalized_extra.is_empty() {
+            args.push("--allowedTools".to_string());
+            args.push(normalized_extra.join(","));
+        }
     } else if !normalized_extra.is_empty() {
         let builtin_tools = extract_builtin_tool_names(&normalized_extra);
         args.push("--tools".to_string());
@@ -1437,7 +1535,17 @@ mod tests {
 
         // Quadrant 1: no MCP (None or missing file) && extra empty -> --tools "" only.
         for path in [None, Some(mcp_missing.as_path())] {
-            let args = claude_stream_args("claude", "sonnet", "PREFIX", "", true, path, &[], &[]);
+            let args = claude_stream_args(
+                "claude",
+                "sonnet",
+                "PREFIX",
+                "",
+                true,
+                path,
+                &[],
+                &[],
+                PermissionMode::None,
+            );
             let idx = args.iter().position(|a| a == "--tools").expect("--tools missing");
             assert_eq!(args[idx + 1], "");
             assert_eq!(args[idx + 2], "--no-session-persistence");
@@ -1455,6 +1563,7 @@ mod tests {
             Some(mcp_existing.as_path()),
             &[],
             &[],
+            PermissionMode::None,
         );
         let mcp_idx = q2.iter().position(|a| a == "--mcp-config").unwrap();
         assert_eq!(q2[mcp_idx + 1], mcp_existing.display().to_string());
@@ -1479,6 +1588,7 @@ mod tests {
             Some(mcp_existing.as_path()),
             &extra_q3,
             &[],
+            PermissionMode::None,
         );
         let mcp_idx = q3.iter().position(|a| a == "--mcp-config").unwrap();
         assert_eq!(q3[mcp_idx + 2], "--allowedTools");
@@ -1507,6 +1617,7 @@ mod tests {
             Some(mcp_missing.as_path()),
             &extra_q4a,
             &[],
+            PermissionMode::None,
         );
         let tools_idx = q4a.iter().position(|a| a == "--tools").unwrap();
         assert_eq!(q4a[tools_idx + 1], "Bash,WebFetch");
@@ -1530,6 +1641,7 @@ mod tests {
             None,
             &extra_q4b,
             &[],
+            PermissionMode::None,
         );
         let tools_idx = q4b.iter().position(|a| a == "--tools").unwrap();
         assert_eq!(q4b[tools_idx + 1], "");
@@ -1538,6 +1650,93 @@ mod tests {
         assert_eq!(q4b[tools_idx + 4], "--no-session-persistence");
         assert!(!q4b.iter().any(|a| a == "--mcp-config"));
 
+        // Ask mode: uses --permission-prompts host --permission-prompt-tool stdio and omits --tools without MCP.
+        let ask_no_mcp = claude_stream_args(
+            "claude",
+            "sonnet",
+            "PREFIX",
+            "",
+            true,
+            None,
+            &[],
+            &[],
+            PermissionMode::Ask,
+        );
+        let pp_idx = ask_no_mcp.iter().position(|a| a == "--permission-prompts").unwrap();
+        assert_eq!(ask_no_mcp[pp_idx + 1], "host");
+        assert_eq!(ask_no_mcp[pp_idx + 2], "--permission-prompt-tool");
+        assert_eq!(ask_no_mcp[pp_idx + 3], "stdio");
+        assert!(!ask_no_mcp.iter().any(|a| a == "--tools"));
+        assert!(!ask_no_mcp.iter().any(|a| a == "--allowedTools"));
+
+        let ask_no_mcp_extra = claude_stream_args(
+            "claude",
+            "sonnet",
+            "PREFIX",
+            "",
+            true,
+            None,
+            &["WebSearch".to_string()],
+            &[],
+            PermissionMode::Ask,
+        );
+        assert!(!ask_no_mcp_extra.iter().any(|a| a == "--tools"));
+        let at_idx = ask_no_mcp_extra.iter().position(|a| a == "--allowedTools").unwrap();
+        assert_eq!(ask_no_mcp_extra[at_idx + 1], "WebSearch");
+
+        let ask_mcp = claude_stream_args(
+            "claude",
+            "sonnet",
+            "PREFIX",
+            "",
+            true,
+            Some(mcp_existing.as_path()),
+            &["WebSearch".to_string()],
+            &[],
+            PermissionMode::Ask,
+        );
+        assert!(!ask_mcp.iter().any(|a| a == "--tools"));
+        let mcp_idx = ask_mcp.iter().position(|a| a == "--mcp-config").unwrap();
+        assert_eq!(
+            ask_mcp[mcp_idx + 3],
+            "Read,Glob,Grep,mcp__herdr-bot__*,WebSearch"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_control_request_and_encodes_control_responses() {
+        let frame = serde_json::json!({
+            "type": "control_request",
+            "request_id": "req-1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "display_name": "Bash",
+                "input": { "command": "curl -sI https://example.com" },
+                "description": "Fetch headers",
+                "decision_reason": "Requires approval",
+                "tool_use_id": "tu-1"
+            }
+        });
+        let req = parse_control_request(frame.as_object().unwrap()).unwrap();
+        assert_eq!(req.request_id, "req-1");
+        assert_eq!(req.tool_name, "Bash");
+        assert_eq!(req.description.as_deref(), Some("Fetch headers"));
+        assert_eq!(req.decision_reason.as_deref(), Some("Requires approval"));
+        assert_eq!(req.tool_use_id.as_deref(), Some("tu-1"));
+
+        let allow: Value =
+            serde_json::from_str(&control_response_allow("req-1", &req.input)).unwrap();
+        assert_eq!(allow["response"]["response"]["behavior"], "allow");
+        assert_eq!(
+            allow["response"]["response"]["updatedInput"]["command"],
+            "curl -sI https://example.com"
+        );
+
+        let deny: Value = serde_json::from_str(&control_response_deny("req-1", "no")).unwrap();
+        assert_eq!(deny["response"]["response"]["behavior"], "deny");
+        assert_eq!(deny["response"]["response"]["message"], "no");
     }
 }

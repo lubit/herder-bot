@@ -14,9 +14,27 @@ export const TurnStatusSchema = z.enum(["queued", "running", "needs_you", "succe
 export type TurnStatus = z.infer<typeof TurnStatusSchema>;
 export const ChatEventKindSchema = z.enum([
   "user_msg", "turn_status", "thinking_delta", "tool_event", "delta", "worker_card", "proposal_card",
+  "tool_approval_request", "tool_approval_resolved",
   "system_notice", "turn_done", "board_item_updated", "run_update", "run_summary",
 ]);
 export type ChatEventKind = z.infer<typeof ChatEventKindSchema>;
+
+export const ApprovalDecisionSchema = z.enum(["allow_once", "allow_session", "deny"]);
+export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
+export const ApprovalReasonSchema = z.enum(["user", "session_rule", "timeout", "cancelled", "process_exit", "mode_downgrade"]);
+export type ApprovalReason = z.infer<typeof ApprovalReasonSchema>;
+
+const approvalPayloadSchema = z.object({
+  approval_id: z.string(), request_id: z.string(), chat_id: z.string(), turn_id: z.string(),
+  tool_name: z.string(), summary: z.string(), rule_key: z.string().nullable(),
+});
+export const ToolApprovalRequestSchema = approvalPayloadSchema.extend({
+  display_name: z.string(), description: z.string().nullable(), decision_reason: z.string().nullable(),
+  allow_session_supported: z.boolean(), created_at: z.number().int(), expires_at: z.number().int(),
+});
+export type ToolApprovalRequest = Readonly<z.infer<typeof ToolApprovalRequestSchema>>;
+export const ToolApprovalResolvedSchema = approvalPayloadSchema.extend({ decision: ApprovalDecisionSchema, reason: ApprovalReasonSchema });
+export type ToolApprovalResolved = Readonly<z.infer<typeof ToolApprovalResolvedSchema>>;
 
 export const ContextRefSchema = z.object({
   kind: z.enum(["space", "agent", "repo", "terminal"]),
@@ -51,6 +69,11 @@ export const ChatCancelRequestSchema = z.object({
   chat_id: z.string().min(1).max(128),
   turn_id: z.string().min(1).max(128).optional(),
 });
+
+export const DecideApprovalRequestSchema = ChatCancelRequestSchema.extend({
+  approval_id: z.string().min(1).max(128), decision: ApprovalDecisionSchema, message: z.string().max(240).optional(),
+}).strict();
+export type DecideApprovalRequest = Readonly<z.infer<typeof DecideApprovalRequestSchema>>;
 
 export const ChatIdSchema = z.string().min(1).max(128).refine((id) => !/[\p{White_Space}\p{Cc}\p{Cs}]/u.test(id));
 export const ChatClearRequestSchema = z.object({
@@ -364,7 +387,8 @@ export class InMemoryChatStore implements ChatStore {
     const chat = this.chats.get(chatId) ?? this.ensureChat({ chat_id: chatId, bot_id: botId });
     chatOwner({ chat_id: chatId, bot_id: botId }, chat);
     const turns = [...this.turns.values()].filter((turn) => turn.chat_id === chatId);
-    if (turns.some((turn) => turn.status === "running" || (turn.turn_kind === "user" && turn.status === "queued"))) return null;
+    if (turns.some((turn) => turn.status === "running" || turn.status === "needs_you"
+      || (turn.turn_kind === "user" && turn.status === "queued"))) return null;
     const now = Date.now();
     const updated = { ...chat, updated_at: now, context_epoch: chat.context_epoch + 1,
       frozen_memory_epoch: chat.frozen_memory_epoch + 1,
@@ -487,7 +511,7 @@ export class InMemoryChatStore implements ChatStore {
     let count = 0;
     const now = Date.now();
     for (const [id, turn] of this.turns.entries()) {
-      if (turn.status === "running") {
+      if (turn.status === "running" || turn.status === "needs_you") {
         this.turns.set(id, { ...turn, status: "interrupted", completed_at: now });
         count += 1;
       }
@@ -572,7 +596,7 @@ export class SqliteChatStore implements ChatStore {
     return this.db.transaction(() => {
       const chat = this.getChat(chatId) ?? this.ensureChat({ chat_id: chatId, bot_id: botId });
       chatOwner({ chat_id: chatId, bot_id: botId }, chat);
-      if (this.db.query("SELECT 1 FROM chat_turns WHERE chat_id = ? AND (status = 'running' OR (status = 'queued' AND turn_kind = 'user')) LIMIT 1").get(chatId)) return null;
+      if (this.db.query("SELECT 1 FROM chat_turns WHERE chat_id = ? AND (status IN ('running', 'needs_you') OR (status = 'queued' AND turn_kind = 'user')) LIMIT 1").get(chatId)) return null;
       const now = Date.now();
       const updated = this.db.query<ChatRecord>(`UPDATE chats SET context_epoch = context_epoch + 1,
         frozen_memory_epoch = frozen_memory_epoch + 1, updated_at = ?,
@@ -708,7 +732,7 @@ export class SqliteChatStore implements ChatStore {
   }
 
   recoverInterruptedTurns(): number {
-    return this.db.query("UPDATE chat_turns SET status = 'interrupted', completed_at = ? WHERE status = 'running'").run(Date.now()).changes;
+    return this.db.query("UPDATE chat_turns SET status = 'interrupted', completed_at = ? WHERE status IN ('running', 'needs_you')").run(Date.now()).changes;
   }
 
   markWorkerHumanKept(terminalId: string, workId?: string): WorkerKeepResult {

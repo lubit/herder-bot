@@ -4,7 +4,7 @@ import { lstatSync, readFileSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { createInterface, type Interface } from "node:readline/promises";
 import type { Readable, Writable } from "node:stream";
-import { botCliEnvironment, collectRuntimeSecrets, loadConfig, resolveModelConfig } from "../core/config.ts";
+import { botCliEnvironment, collectRuntimeSecrets, loadConfig, PermissionModeSchema, resolveModelConfig, type PermissionSettings } from "../core/config.ts";
 import { openDatabase } from "../core/db.ts";
 import { HcClient } from "../core/hc-client.ts";
 import { actOnOrcaItem, buildOrcaBoardSnapshot } from "../core/orca-board.ts";
@@ -23,8 +23,8 @@ import {
 import { performOrcaItemAction } from "./board-routes.ts";
 import { HerdrLocalChannelAdapter, InboundHub } from "./channel.ts";
 import {
-  EndpointFileSchema, SendChatRequestSchema, SqliteChatStore,
-  type ChatEventRecord, type EndpointFile, type SendChatRequest,
+  EndpointFileSchema, SendChatRequestSchema, SqliteChatStore, ToolApprovalRequestSchema, ToolApprovalResolvedSchema,
+  type ApprovalDecision, type ChatEventRecord, type DecideApprovalRequest, type EndpointFile, type SendChatRequest, type ToolApprovalRequest,
 } from "./contracts.ts";
 import {
   createMarkdownStreamer, createSpinner, createStyler, formatAsyncNotice, formatPhaseLabel,
@@ -226,7 +226,7 @@ interface DaemonSession {
   connecting?: { readonly cursor: ChatCursor; readonly ready: Promise<void> };
 }
 
-interface ChatCursor { seq: number | null; }
+interface ChatCursor { seq: number | null; approvalSeq: number; }
 
 type ItemAction = Parameters<typeof actOnOrcaItem>[1]["action"];
 const ITEM_ACTIONS = ["approve", "start", "defer", "close", "cancel"] as const satisfies readonly ItemAction[];
@@ -270,6 +270,9 @@ const HELP = [
   "  " + DISPATCH_USAGE,
   "  /thinking [on|off] Show or toggle thinking previews",
   "  /stop              Cancel the current reply",
+  "  /approve [once|session]    Approve the first pending tool request",
+  "  /deny [reason]     Deny the first pending tool request",
+  "  /permission [ask|none]     Show or set the tool approval mode",
   "  /help              Show available commands",
   "  /exit              Exit Herdr Bot TUI",
 ].join("\n");
@@ -356,10 +359,13 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
   let turnsExecuted = 0, commandsExecuted = 0;
   let rl: Interface | undefined, registryRef: ReturnType<typeof createProviderRegistry> | undefined;
   let remote: DaemonSession | undefined, activeTurn: ActiveTurn | undefined;
-  let chatCursor: ChatCursor = { seq: null };
+  let chatCursor: ChatCursor = { seq: null, approvalSeq: 0 };
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  const approvals = new Map<string, ToolApprovalRequest>();
+  const deciding = new Set<string>();
 
-  const status = (state: "idle" | "working") => { output.write(formatOsc7501(state)); };
+  const status = (state: "idle" | "working" | "blocked") => { output.write(formatOsc7501(state)); };
+  const approvalStatus = () => status(approvals.size > 0 ? "blocked" : activeTurn && !activeTurn.done ? "working" : "idle");
   const errorLine = (error: unknown) => "Error: " + (error instanceof Error ? error.message : String(error));
   const bindTurn = (turn: ActiveTurn, id: string) => {
     if (turn.id) return;
@@ -397,10 +403,61 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
       if (terminal && !processing) rl?.prompt(true);
     };
 
+    const showApproval = (approval: ToolApprovalRequest) => {
+      const label = [approval.display_name || approval.tool_name, approval.summary, approval.description, approval.decision_reason]
+        .filter((text, index, entries) => text && entries.indexOf(text) === index).join(" · ");
+      const choices = approval.allow_session_supported ? "/approve once · /approve session · /deny" : "/approve once · /deny";
+      emitAsyncLine(clean("待审批 " + label + (approvals.size > 1 ? "（" + approvals.size + " 项）" : "") + "\n  " + choices), activeTurn, false);
+      spinner.stop();
+    };
+
+    const syncApprovals = async (session: DaemonSession, cursor: ChatCursor, targetChat: string) => {
+      const query = new URLSearchParams({ chat_id: targetChat });
+      const snapshot = await session.api<{
+        ok?: boolean; chat_id?: string; last_seq?: number; approvals?: unknown[];
+      }>("/v1/chat/approvals?" + query, 1_500).catch(() => undefined);
+      if (exiting || session !== remote || cursor !== chatCursor || snapshot?.ok !== true || snapshot.chat_id !== targetChat
+        || snapshot.last_seq === undefined || !Number.isSafeInteger(snapshot.last_seq) || snapshot.last_seq < cursor.approvalSeq
+        || !Array.isArray(snapshot.approvals)) return false;
+      const items = ToolApprovalRequestSchema.array().safeParse(snapshot.approvals);
+      if (!items.success || items.data.some((approval) => approval.chat_id !== targetChat)) return false;
+      const previous = new Set(approvals.keys());
+      approvals.clear();
+      for (const item of items.data) approvals.set(item.approval_id, item);
+      cursor.approvalSeq = snapshot.last_seq;
+      for (const item of items.data) if (!previous.has(item.approval_id)) showApproval(item);
+      if (approvals.size || previous.size) approvalStatus();
+      return true;
+    };
+
     const receive = (event: ChatEventRecord) => {
       if (exiting || event.chat_id !== chatId || !event.payload || typeof event.payload !== "object") return;
       const { kind, payload } = event;
       const turn = activeTurn;
+      if (kind === "tool_approval_request" || kind === "tool_approval_resolved") {
+        if (event.seq <= chatCursor.approvalSeq) return;
+        chatCursor.approvalSeq = event.seq;
+        if (kind === "tool_approval_request") {
+          const parsed = ToolApprovalRequestSchema.safeParse(payload);
+          if (parsed.success && parsed.data.chat_id === chatId && !approvals.has(parsed.data.approval_id)) {
+            approvals.set(parsed.data.approval_id, parsed.data);
+            showApproval(parsed.data);
+            approvalStatus();
+          }
+        } else {
+          const parsed = ToolApprovalResolvedSchema.safeParse(payload);
+          if (parsed.success && parsed.data.chat_id === chatId && approvals.delete(parsed.data.approval_id)) {
+            emitAsyncLine(clean("审批结果 " + parsed.data.tool_name + " · " + parsed.data.decision + " · " + parsed.data.reason), turn, false);
+            approvalStatus();
+          }
+        }
+        return;
+      }
+      if (kind === "turn_done") {
+        let changed = false;
+        for (const [id, approval] of approvals) if (approval.turn_id === event.turn_id) changed = approvals.delete(id) || changed;
+        if (changed) approvalStatus();
+      }
       const routed = routeTuiRunEvent(event, {
         isReplying: Boolean(turn && !turn.done && turn.renderer.isReplying()),
         styler,
@@ -421,7 +478,8 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
       if (!turn || turn.done || !event.turn_id) return;
       if (kind === "user_msg" && payload.client_msg_id === turn.request.client_msg_id) bindTurn(turn, event.turn_id);
       if (event.turn_id !== turn.id) return;
-      turn.renderer.event({ kind, payload: cleanPayload(payload, clean) });
+      if (kind !== "turn_status" || payload.status !== "needs_you") turn.renderer.event({ kind, payload: cleanPayload(payload, clean) });
+      if (approvals.size) spinner.stop();
       if (kind === "turn_done") { turn.done = true; turn.completion.resolve(); }
     };
 
@@ -470,6 +528,8 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
         if (exiting || session !== remote || cursor !== chatCursor || afterSeq === null) return;
         cursor.seq ??= afterSeq;
         if (bot.botId !== "main" && !store.getChat(targetChat)) store.ensureChat({ chat_id: targetChat, bot_id: bot.botId });
+        if (bot.botId === "main" && terminal) await syncApprovals(session, cursor, targetChat);
+        if (exiting || session !== remote || cursor !== chatCursor) return;
         const frames = { chat_id: targetChat, after_seq: cursor.seq };
         if (session.events?.isOpen() && session.events.send({ type: "subscribe", ...frames })) {
           session.subscribedCursor = cursor;
@@ -599,7 +659,7 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
       await subscribe(initialDaemon);
       if (!initialDaemon.events?.isOpen()) scheduleReconnect();
     }
-    status("idle");
+    approvalStatus();
     writeLine([bot.name + " TUI", "Thread " + chatId, engineLabel(models.current()), initialDaemon ? "daemon" : "local",
       "Needs you " + bot.needsYouCount,
       "Workers " + bot.homeChat.workers.filter((worker) => worker.status === "working").length,
@@ -615,7 +675,7 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
       const renderer = createTurnRenderer(output, terminal, styler, spinner, models.current(), showThinking);
       const turn: ActiveTurn = { request, renderer, completion: Promise.withResolvers(), notices: [], cancelling: false, done: false };
       activeTurn = turn;
-      status("working");
+      approvalStatus();
       renderer.start();
       try {
         const daemon = await refreshDaemon();
@@ -637,13 +697,67 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
         renderer.finish();
         for (const notice of turn.notices) output.write(notice + "\n");
         activeTurn = undefined;
-        status("idle");
+        approvalStatus();
       }
     };
 
     const daemonCommands = { db, botId: bot.botId, getDaemon: refreshDaemon, onUsedDaemon: () => { usedDaemon = true; } };
 
+    const decideApproval = async (decision: ApprovalDecision, message?: string) => {
+      const targetChat = chatId, cursor = chatCursor;
+      let approval = approvals.values().next().value;
+      const daemon = await refreshDaemon();
+      if (!approval && daemon) {
+        await syncApprovals(daemon, cursor, targetChat);
+        if (cursor === chatCursor) approval = approvals.values().next().value;
+      }
+      if (!approval || cursor !== chatCursor) return "当前没有待审批的工具请求。";
+      const id = approval.approval_id;
+      if (deciding.has(id)) return "该审批正在提交。";
+      if (decision === "allow_session" && !approval.allow_session_supported) {
+        return "此请求可用 /approve once 放行，或用 /deny 拒绝。";
+      }
+      const body: DecideApprovalRequest = {
+        chat_id: targetChat, approval_id: id, turn_id: approval.turn_id, decision, message,
+      };
+      deciding.add(id);
+      try {
+        const result = daemon
+          ? await daemon.api<ReturnType<BrainEngine["decideApproval"]>>("/v1/chat/approvals/decide", 5_000, body)
+          : local.decideApproval(body);
+        usedDaemon ||= daemon !== undefined;
+        if (result?.ok !== true) throw new Error("Invalid approval response");
+        if (cursor === chatCursor && approvals.delete(id)) approvalStatus();
+        return "已提交审批 " + approval.tool_name + " · " + result.decision;
+      } catch (error) {
+        if (daemon) await syncApprovals(daemon, cursor, targetChat);
+        throw error;
+      } finally { deciding.delete(id); }
+    };
+
+    const permissionCommands = {
+      "/approve": (arg: string) => {
+        if (!arg || arg === "once") return decideApproval("allow_once");
+        if (arg === "session") return decideApproval("allow_session");
+        throw new Error("Usage: /approve [once|session]");
+      },
+      "/deny": (arg: string) => decideApproval("deny", arg || undefined),
+      "/permission": async (arg: string) => {
+        const mode = arg ? PermissionModeSchema.parse(arg) : undefined;
+        const daemon = await refreshDaemon();
+        const settings = daemon
+          ? await daemon.api<PermissionSettings>(mode ? "/v1/permissions" : "/v1/permissions?bot_id=" + bot.botId,
+            5_000, mode ? { bot_id: bot.botId, permission_mode: mode } : undefined)
+          : mode ? local.setPermissionMode(config.botDir, mode) : local.permissionSettings(config.botDir);
+        usedDaemon ||= daemon !== undefined;
+        if (daemon && mode === "none") await syncApprovals(daemon, chatCursor, chatId);
+        return "Permission mode (" + bot.botId + ") " + settings.permission_mode
+          + " · 审批超时 " + settings.approval_timeout_ms / 1_000 + " 秒 · 免审规则 " + settings.extra_allowed_tools.length + " 条";
+      },
+    };
+
     const handlers: Readonly<Record<string, (arg: string) => string | Promise<string>>> = {
+      ...permissionCommands,
       ...createTuiRunCommands({ ...daemonCommands, secrets }),
       ...createTuiModelCommands({ ...daemonCommands, botDir: config.botDir, registry, state: models, getChatId: () => chatId }),
       ...createTuiContextCommands({ store, botId: bot.botId, homeId: bot.homeChat.chatId, repoSlug,
@@ -652,7 +766,8 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
         async select(id, repo, seq, turns) {
           chatId = id;
           scopeRepo = repo;
-          chatCursor = { seq };
+          chatCursor = { seq, approvalSeq: 0 };
+          if (approvals.size) { approvals.clear(); approvalStatus(); }
           if (terminal) output.write("\x1b[2J\x1b[H");
           replay(turns);
           if (remote && terminal) await subscribe(remote);
@@ -713,13 +828,23 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
 
     rl = createInterface({ input, output, terminal, prompt: formatUserPrompt(styler.color) });
     const lines = rl[Symbol.asyncIterator]();
-    const handledStops = new Set<number>();
+    const immediate = new Map<number, Promise<void>>();
     let received = 0, handled = 0;
     let lastInterrupt: number | undefined;
     rl.on("line", (line: string) => {
       if (styler.color) output.write("\x1b[0m");
       received++; lastInterrupt = undefined;
-      if (line.trim() === "/stop" && cancelTurn()) handledStops.add(received);
+      const trimmed = line.trim();
+      if (trimmed === "/stop" && cancelTurn()) immediate.set(received, Promise.resolve());
+      else if (activeTurn && !activeTurn.done) {
+        const command = trimmed.split(/\s+/u, 1)[0]!;
+        if (!Object.hasOwn(permissionCommands, command)) return;
+        const handler = permissionCommands[command as keyof typeof permissionCommands];
+        const run = Promise.resolve().then(() => handler(trimmed.slice(command.length).trim())).then((result) => {
+          if (result && !exiting) emitAsyncLine(clean(result), activeTurn, false);
+        }).catch((error) => { if (!exiting) emitAsyncLine(clean(errorLine(error)), activeTurn, false); });
+        immediate.set(received, run);
+      }
     });
     if (terminal) {
       const prompt = rl;
@@ -741,7 +866,14 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
     }
     for await (const raw of { [Symbol.asyncIterator]: () => lines }) {
       if (exiting) break;
-      if (handledStops.delete(++handled)) { commandsExecuted++; continue; }
+      const alreadyStarted = immediate.get(++handled);
+      if (alreadyStarted) {
+        commandsExecuted++;
+        immediate.delete(handled);
+        await alreadyStarted;
+        if (terminal && !exiting) rl.prompt(true);
+        continue;
+      }
       const line = raw.trim();
       processing = true;
       try {

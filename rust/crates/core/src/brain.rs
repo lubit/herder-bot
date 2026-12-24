@@ -8,24 +8,31 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use herdr_bot_protocol::{
-    CancelChatResponse, ChatClearResponse, ContextRef, ContextRefKind, ModelCatalog,
-    ModelCatalogProvider, ModelSelection, ModelSelectionPatch, SelectModelRequest,
-    SelectModelResponse, SendChatInput, SendChatResponse,
+    ApprovalDecision, ApprovalResolutionReason, CancelChatResponse, ChatApprovalsResponse,
+    ChatClearResponse, ContextRef, ContextRefKind, DecideApprovalRequest, DecideApprovalResponse,
+    ModelCatalog, ModelCatalogProvider, ModelSelection, ModelSelectionPatch, PermissionMode,
+    PermissionsResponse, SelectModelRequest, SelectModelResponse, SendChatInput, SendChatResponse,
+    ToolApprovalRequestPayload, ToolApprovalResolvedPayload,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, broadcast, mpsc};
 
-use crate::adapters::{ModelStreamChunk, ModelStreamRequest, carbon_env_overrides};
+use crate::adapters::{
+    ControlCanUseToolRequest, ModelStreamChunk, ModelStreamRequest, carbon_env_overrides,
+    control_response_allow, control_response_deny,
+};
 use crate::agents::{
     BUILTIN_CLI_AGENT_IDS, DiscoverAgentsOptions, HerdrAgentDiscoveryResult, ResolvedCliLaunch,
     discover_herdr_agents,
 };
+use crate::approval::{ApprovalBroker, ApprovalEventSink, ApprovalOutcome, ApprovalRegistration};
 use crate::config::{
     BotAgentLaunchConfig, BotConfig, BotDescriptor, ModelConfig, bot_cli_environment,
-    collect_runtime_secrets, describe_bot, is_valid_bot_id, load_bot_config,
-    merge_model_selection_patch, normalize_extra_allowed_tools, read_bot_file_bytes_under,
-    read_bot_file_under, read_bot_settings, resolve_gateway_config, resolve_model_config,
-    validate_bot_extra_allowed_tools, write_model_selection,
+    collect_runtime_secrets, describe_bot, effective_permission_mode, is_valid_bot_id,
+    load_bot_config, merge_model_selection_patch, normalize_extra_allowed_tools,
+    read_bot_file_bytes_under, read_bot_file_under, read_bot_settings, resolve_gateway_config,
+    resolve_model_config, validate_bot_extra_allowed_tools, validate_bot_permission_mode,
+    write_model_selection, write_permission_mode,
 };
 use crate::db::{
     ChatRow, DbHandle, EnsureChatParams, FrozenPrefixDbSnapshot, PublishedMemoryRev, now_ms,
@@ -36,8 +43,9 @@ use crate::effort::{
 };
 use crate::memory::{MemoryAccess, MemorySearchHit, MemorySearchOptions, search_memory_in};
 use crate::pool::{
-    CancelToken, DEFAULT_INTERRUPT_GRACE_MS, DEFAULT_MAX_SESSIONS, PersistentCliPool,
-    PersistentSessionSpec, PersistentSpecKind, StreamError, run_gemini_oneshot,
+    CancelToken, ControlRequestHandler, DEFAULT_INTERRUPT_GRACE_MS, DEFAULT_MAX_SESSIONS,
+    JsonLineProcess, PersistentCliPool, PersistentSessionSpec, PersistentSpecKind, StreamError,
+    run_gemini_oneshot,
 };
 use crate::redact::{redact_text, sha256_hex};
 use crate::repo_id::{RepositoryScope, scope_label};
@@ -87,6 +95,7 @@ fn compute_permission_scope_hash(
     desc: &BotDescriptor,
     effective_extra_allowed_tools: &[String],
     strict_mcp: bool,
+    permission_mode: PermissionMode,
 ) -> String {
     let allowed_repos: Option<Vec<String>> = desc
         .allowed_repos
@@ -100,6 +109,7 @@ fn compute_permission_scope_hash(
         "canDelegateTo": desc.can_delegate_to,
         "extraAllowedTools": effective_extra_allowed_tools,
         "strictMcp": strict_mcp,
+        "permissionMode": permission_mode.as_str(),
     });
     short_hash(&v.to_string())
 }
@@ -233,8 +243,10 @@ impl ProviderRegistry {
         raw_model.extra_allowed_tools =
             normalize_extra_allowed_tools(&raw_model.extra_allowed_tools)?;
         validate_bot_extra_allowed_tools(&bot_cfg.bot_id, &raw_model.extra_allowed_tools)?;
+        validate_bot_permission_mode(&bot_cfg.bot_id, raw_model.permission_mode)?;
         if bot_cfg.bot_id != "main" {
             raw_model.extra_allowed_tools.clear();
+            raw_model.permission_mode = PermissionMode::None;
         }
         let disk_selection = ModelSelection {
             provider: raw_model.provider.clone(),
@@ -307,6 +319,7 @@ impl ProviderRegistry {
 
         let loaded = read_bot_settings(&self.bot_dir).and_then(|settings| {
             validate_bot_extra_allowed_tools(&self.bot_id, &settings.model.extra_allowed_tools)?;
+            validate_bot_permission_mode(&self.bot_id, settings.model.permission_mode)?;
             Ok(settings)
         });
 
@@ -325,12 +338,18 @@ impl ProviderRegistry {
                 };
                 let next_disk_by_agent = settings.model.by_agent.clone();
 
-                // Always refresh extra_allowed_tools & strict_mcp even when HERDR_BOT_MODEL is set.
+                // Always refresh permission settings even when HERDR_BOT_MODEL is set.
                 guard.config.extra_allowed_tools = if self.bot_id == "main" {
                     settings.model.extra_allowed_tools
                 } else {
                     Vec::new()
                 };
+                guard.config.permission_mode = if self.bot_id == "main" {
+                    settings.model.permission_mode
+                } else {
+                    PermissionMode::None
+                };
+                guard.config.approval_timeout_ms = settings.model.approval_timeout_ms;
                 guard.config.strict_mcp = settings.model.strict_mcp;
                 guard.config.timeout_ms = settings.model.timeout_ms;
                 guard.config.session_idle_ms = settings.model.session_idle_ms;
@@ -498,6 +517,16 @@ impl ProviderRegistry {
         }
     }
 
+    pub fn set_permission_mode_cached(&self, mode: PermissionMode) -> CoreResult<()> {
+        let mut guard = self
+            .model_state
+            .lock()
+            .map_err(|_| CoreError::Internal("model_state mutex poisoned".to_string()))?;
+        guard.config.permission_mode = mode;
+        guard.file_version = stat_bot_toml_version(&self.bot_dir.join("bot.toml"));
+        Ok(())
+    }
+
     pub fn update_selection(
         &self,
         next_sel: ModelSelection,
@@ -579,6 +608,7 @@ impl ProviderRegistry {
         Ok((provider, model, effort, timeout_ms))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     fn build_persistent_spec(
         &self,
@@ -588,6 +618,28 @@ impl ProviderRegistry {
         context_epoch: i64,
         frozen_prefix: &str,
         prefix_hash: &str,
+    ) -> CoreResult<Option<PersistentSessionSpec>> {
+        self.build_persistent_spec_for_turn(
+            provider,
+            model,
+            effort,
+            context_epoch,
+            frozen_prefix,
+            prefix_hash,
+            "user",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_persistent_spec_for_turn(
+        &self,
+        provider: &str,
+        model: &str,
+        effort: &str,
+        context_epoch: i64,
+        frozen_prefix: &str,
+        prefix_hash: &str,
+        turn_kind: &str,
     ) -> CoreResult<Option<PersistentSessionSpec>> {
         if !matches!(provider, "codex" | "claude" | "claude-carbon" | "agy") {
             return Ok(None);
@@ -624,6 +676,12 @@ impl ProviderRegistry {
         }
 
         let extra_args: Vec<String> = Vec::new();
+        let permission_mode = effective_permission_mode(
+            &self.bot_id,
+            turn_kind,
+            &engine,
+            model_cfg.permission_mode,
+        );
 
         let kind = match engine.as_str() {
             "codex" => PersistentSpecKind::CodexAppServer {
@@ -639,6 +697,7 @@ impl ProviderRegistry {
                     extra_allowed_tools: effective_extra_allowed_tools.clone(),
                     extra_args,
                     frozen_prefix: frozen_prefix.to_string(),
+                    permission_mode,
                 }
             }
             "agy" => PersistentSpecKind::AgyStream { extra_args },
@@ -650,6 +709,7 @@ impl ProviderRegistry {
             &self.bot_descriptor,
             &effective_extra_allowed_tools,
             model_cfg.strict_mcp,
+            permission_mode,
         );
         Ok(Some(PersistentSessionSpec {
             bot_id: self.bot_id.clone(),
@@ -703,6 +763,7 @@ impl ProviderRegistry {
         false
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub async fn stream_turn<F>(
         &self,
@@ -713,6 +774,36 @@ impl ProviderRegistry {
         request: &ModelStreamRequest,
         context_refs: &[ContextRef],
         cancel: &CancelToken,
+        on_chunk: F,
+    ) -> Result<(), StreamError>
+    where
+        F: FnMut(ModelStreamChunk),
+    {
+        self.stream_turn_with_approvals(
+            provider,
+            model,
+            effort,
+            context_epoch,
+            request,
+            context_refs,
+            cancel,
+            None,
+            on_chunk,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_turn_with_approvals<F>(
+        &self,
+        provider: &str,
+        model: &str,
+        effort: &str,
+        context_epoch: i64,
+        request: &ModelStreamRequest,
+        context_refs: &[ContextRef],
+        cancel: &CancelToken,
+        control_handler: Option<&Arc<dyn ControlRequestHandler>>,
         mut on_chunk: F,
     ) -> Result<(), StreamError>
     where
@@ -780,19 +871,22 @@ impl ProviderRegistry {
             }
             "codex" | "claude" | "claude-carbon" | "agy" => {
                 let spec = self
-                    .build_persistent_spec(
+                    .build_persistent_spec_for_turn(
                         provider,
                         model,
                         effort,
                         context_epoch,
                         &request.frozen_prefix,
                         &request.frozen_prefix_hash,
+                        &request.turn_kind,
                     )
                     .map_err(|e| StreamError::Failed(e.to_string()))?
                     .ok_or_else(|| {
                         StreamError::Failed(format!("Unsupported CLI provider: {provider}"))
                     })?;
-                self.pool.stream(&spec, request, cancel, on_chunk).await
+                self.pool
+                    .stream_with_approvals(&spec, request, cancel, control_handler, on_chunk)
+                    .await
             }
             other => Err(StreamError::Failed(format!(
                 "Unsupported model provider: {other}"
@@ -1175,6 +1269,222 @@ struct ActiveTurnHandle {
     finished: Arc<AtomicBool>,
 }
 
+struct DbApprovalSink {
+    db: DbHandle,
+    wakeups: broadcast::Sender<()>,
+    secrets: Vec<String>,
+    turn_meta: StdMutex<HashMap<String, (String, String)>>,
+}
+
+impl DbApprovalSink {
+    fn new(db: DbHandle, wakeups: broadcast::Sender<()>, secrets: Vec<String>) -> Self {
+        Self {
+            db,
+            wakeups,
+            secrets,
+            turn_meta: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn set_turn_meta(&self, turn_id: &str, provider: &str, model: &str) {
+        if let Ok(mut meta) = self.turn_meta.lock() {
+            meta.insert(turn_id.to_string(), (provider.to_string(), model.to_string()));
+        }
+    }
+
+    fn clear_turn_meta(&self, turn_id: &str) {
+        if let Ok(mut meta) = self.turn_meta.lock() {
+            meta.remove(turn_id);
+        }
+    }
+
+    fn meta_for(&self, turn_id: &str) -> (String, String) {
+        self.turn_meta
+            .lock()
+            .ok()
+            .and_then(|m| m.get(turn_id).cloned())
+            .unwrap_or_default()
+    }
+}
+
+impl ApprovalEventSink for DbApprovalSink {
+    fn on_request(&self, req: &ToolApprovalRequestPayload, became_blocked: bool) {
+        let payload = serde_json::to_value(req).unwrap_or_else(|_| json!({}));
+        let _ = self.db.append_event(
+            &req.chat_id,
+            Some(&req.turn_id),
+            "tool_approval_request",
+            &payload,
+            &self.secrets,
+        );
+        if became_blocked
+            && self
+                .db
+                .set_turn_status_if_matches(&req.turn_id, "running", "needs_you")
+                .unwrap_or(false)
+        {
+            let (provider, model) = self.meta_for(&req.turn_id);
+            let mut status_payload = json!({
+                "status": "needs_you",
+                "phase": "approval",
+            });
+            if let Some(obj) = status_payload.as_object_mut() {
+                if !provider.is_empty() {
+                    obj.insert("provider".to_string(), json!(provider));
+                }
+                if !model.is_empty() {
+                    obj.insert("model".to_string(), json!(model));
+                }
+            }
+            let _ = self.db.append_event(
+                &req.chat_id,
+                Some(&req.turn_id),
+                "turn_status",
+                &status_payload,
+                &self.secrets,
+            );
+        }
+        let _ = self.wakeups.send(());
+    }
+
+    fn on_resolved(&self, ev: &ToolApprovalResolvedPayload, cleared_blocked: bool) {
+        let payload = serde_json::to_value(ev).unwrap_or_else(|_| json!({}));
+        let _ = self.db.append_event(
+            &ev.chat_id,
+            Some(&ev.turn_id),
+            "tool_approval_resolved",
+            &payload,
+            &self.secrets,
+        );
+        if cleared_blocked
+            && self
+                .db
+                .set_turn_status_if_matches(&ev.turn_id, "needs_you", "running")
+                .unwrap_or(false)
+        {
+            let (provider, model) = self.meta_for(&ev.turn_id);
+            let mut status_payload = json!({
+                "status": "running",
+                "phase": "tool",
+            });
+            if let Some(obj) = status_payload.as_object_mut() {
+                if !provider.is_empty() {
+                    obj.insert("provider".to_string(), json!(provider));
+                }
+                if !model.is_empty() {
+                    obj.insert("model".to_string(), json!(model));
+                }
+            }
+            let _ = self.db.append_event(
+                &ev.chat_id,
+                Some(&ev.turn_id),
+                "turn_status",
+                &status_payload,
+                &self.secrets,
+            );
+        }
+        let _ = self.wakeups.send(());
+    }
+}
+
+struct BrokerControlHandler {
+    broker: Arc<ApprovalBroker>,
+    timeout_ms: u64,
+}
+
+impl ControlRequestHandler for BrokerControlHandler {
+    fn handle_control_request(
+        &self,
+        proc: Arc<JsonLineProcess>,
+        chat_id: &str,
+        turn_id: &str,
+        req: ControlCanUseToolRequest,
+        cancel: CancelToken,
+    ) {
+        match self
+            .broker
+            .register_or_auto_allow(chat_id, turn_id, &req, self.timeout_ms)
+        {
+            ApprovalRegistration::AutoAllowed { .. } => {
+                let line = control_response_allow(&req.request_id, &req.input);
+                tokio::spawn(async move {
+                    let _ = proc.write_line(&line).await;
+                });
+            }
+            ApprovalRegistration::Pending { payload, rx } => {
+                let broker = Arc::clone(&self.broker);
+                let approval_id = payload.approval_id;
+                let request_id = req.request_id;
+                let raw_input = req.input;
+                let timeout_dur = Duration::from_millis(self.timeout_ms);
+                tokio::spawn(async move {
+                    let outcome = tokio::select! {
+                        res = rx => match res {
+                            Ok(out) => out,
+                            Err(_) => ApprovalOutcome {
+                                decision: ApprovalDecision::Deny,
+                                message: Some("Approval channel closed".to_string()),
+                            },
+                        },
+                        _ = tokio::time::sleep(timeout_dur) => {
+                            broker.resolve_internal(
+                                &approval_id,
+                                ApprovalDecision::Deny,
+                                ApprovalResolutionReason::Timeout,
+                                Some("Approval timed out".to_string()),
+                            );
+                            ApprovalOutcome {
+                                decision: ApprovalDecision::Deny,
+                                message: Some("Approval timed out".to_string()),
+                            }
+                        }
+                        _ = cancel.cancelled() => {
+                            broker.resolve_internal(
+                                &approval_id,
+                                ApprovalDecision::Deny,
+                                ApprovalResolutionReason::Cancelled,
+                                Some("Turn cancelled by user".to_string()),
+                            );
+                            ApprovalOutcome {
+                                decision: ApprovalDecision::Deny,
+                                message: Some("Turn cancelled by user".to_string()),
+                            }
+                        }
+                        _ = proc.closed() => {
+                            broker.resolve_internal(
+                                &approval_id,
+                                ApprovalDecision::Deny,
+                                ApprovalResolutionReason::ProcessExit,
+                                Some("CLI session exited".to_string()),
+                            );
+                            return;
+                        }
+                    };
+                    let line = match outcome.decision {
+                        ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => {
+                            control_response_allow(&request_id, &raw_input)
+                        }
+                        ApprovalDecision::Deny => {
+                            let msg = outcome.message.as_deref().unwrap_or("Denied by user");
+                            control_response_deny(&request_id, msg)
+                        }
+                    };
+                    let _ = proc.write_line(&line).await;
+                });
+            }
+        }
+    }
+
+    fn on_turn_end(&self, turn_id: &str, cancelled: bool) {
+        let reason = if cancelled {
+            ApprovalResolutionReason::Cancelled
+        } else {
+            ApprovalResolutionReason::ProcessExit
+        };
+        self.broker.cancel_turn(turn_id, reason);
+    }
+}
+
 pub struct BrainEngine {
     pub bot_id: String,
     pub bot_dir: PathBuf,
@@ -1184,6 +1494,8 @@ pub struct BrainEngine {
     wakeups: broadcast::Sender<()>,
     pub secrets: Vec<String>,
     pub repositories: RepositoryScope,
+    approvals: Arc<ApprovalBroker>,
+    approval_sink: Arc<DbApprovalSink>,
     frozen_prefix_cache: StdMutex<HashMap<String, FrozenPrefixSnapshot>>,
     chat_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     active_turns: Mutex<HashMap<String, Arc<ActiveTurnHandle>>>,
@@ -1201,6 +1513,22 @@ impl BrainEngine {
         let providers = Arc::new(ProviderRegistry::from_bot_config(core, bot_cfg, desc)?);
         let secrets = providers.secrets.clone();
         let repositories = RepositoryScope::for_bot(bot_cfg, desc, &core.cwd);
+        let approval_sink = Arc::new(DbApprovalSink::new(
+            db.clone(),
+            wakeups.clone(),
+            secrets.clone(),
+        ));
+        let approvals = Arc::new(ApprovalBroker::new(
+            approval_sink.clone(),
+            secrets.clone(),
+        ));
+        let evicted_approvals = Arc::clone(&approvals);
+        let expected_bot_id = bot_cfg.bot_id.clone();
+        providers.pool.set_eviction_hook(move |evicted_bot, chat_id| {
+            if evicted_bot == expected_bot_id {
+                evicted_approvals.clear_session_rules(chat_id);
+            }
+        });
 
         Ok(Arc::new(Self {
             bot_id: bot_cfg.bot_id.clone(),
@@ -1211,11 +1539,77 @@ impl BrainEngine {
             wakeups,
             secrets,
             repositories,
+            approvals,
+            approval_sink,
             frozen_prefix_cache: StdMutex::new(HashMap::new()),
             chat_locks: Mutex::new(HashMap::new()),
             active_turns: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
         }))
+    }
+
+    pub fn get_approvals(&self, chat_id: &str) -> CoreResult<ChatApprovalsResponse> {
+        let cid = chat_id.trim();
+        if cid.is_empty() {
+            return Err(CoreError::InvalidInput("chat_id must not be empty".to_string()));
+        }
+        let last_seq = self.db.latest_event_seq(cid).unwrap_or(0);
+        let approvals = self.approvals.list_pending(cid);
+        Ok(ChatApprovalsResponse {
+            ok: true,
+            chat_id: cid.to_string(),
+            last_seq,
+            approvals,
+        })
+    }
+
+    pub fn decide_approval(&self, req: &DecideApprovalRequest) -> CoreResult<DecideApprovalResponse> {
+        let (cfg, config_error) = self.providers.model_runtime_snapshot();
+        let effective_mode = if config_error.is_some() {
+            PermissionMode::None
+        } else {
+            effective_permission_mode(&self.bot_id, "user", "claude", cfg.permission_mode)
+        };
+        if effective_mode == PermissionMode::None {
+            self.approvals.downgrade_all();
+            return Err(CoreError::Conflict {
+                code: "mode_downgrade",
+                message: "Permission mode changed to none".to_string(),
+            });
+        }
+        self.approvals.decide(req)
+    }
+
+    pub fn get_permissions(&self) -> PermissionsResponse {
+        let cfg = self.providers.model_config_snapshot();
+        let effective_mode = if self.bot_id == "main" {
+            cfg.permission_mode
+        } else {
+            PermissionMode::None
+        };
+        let extra_allowed_tools = if self.bot_id == "main" {
+            cfg.extra_allowed_tools
+        } else {
+            Vec::new()
+        };
+        PermissionsResponse {
+            ok: true,
+            bot_id: self.bot_id.clone(),
+            permission_mode: effective_mode,
+            approval_timeout_ms: cfg.approval_timeout_ms,
+            extra_allowed_tools,
+            supported_providers: vec!["claude".to_string(), "claude-carbon".to_string()],
+        }
+    }
+
+    pub fn set_permission_mode(&self, mode: PermissionMode) -> CoreResult<PermissionsResponse> {
+        validate_bot_permission_mode(&self.bot_id, mode)?;
+        let (saved, _rollback) = write_permission_mode(&self.bot_dir, &self.bot_id, mode)?;
+        self.providers.set_permission_mode_cached(saved)?;
+        if saved == PermissionMode::None {
+            self.approvals.downgrade_all();
+        }
+        Ok(self.get_permissions())
     }
 
     pub fn notify_wakeups(&self) {
@@ -1721,6 +2115,7 @@ impl BrainEngine {
             cache.remove(&cache_key);
         }
 
+        self.approvals.clear_session_rules(&response.chat_id);
         self.providers
             .pool
             .invalidate(&response.chat_id, &self.bot_id)
@@ -1863,6 +2258,8 @@ impl BrainEngine {
 
         if let Some(handle) = target {
             handle.user_cancelled.store(true, Ordering::Release);
+            self.approvals
+                .cancel_turn(&handle.turn_id, ApprovalResolutionReason::Cancelled);
             handle.cancel.cancel();
             return Ok(CancelChatResponse {
                 ok: true,
@@ -1874,8 +2271,10 @@ impl BrainEngine {
         if let Some(tid) = turn_id
             && let Some(turn) = self.db.get_turn(tid)?
             && turn.chat_id == chat_id
-            && matches!(turn.status.as_str(), "queued" | "running")
+            && matches!(turn.status.as_str(), "queued" | "running" | "needs_you")
         {
+            self.approvals
+                .cancel_turn(tid, ApprovalResolutionReason::Cancelled);
             let now = now_ms();
             let sel = self.providers.active_selection();
             let done_payload = json!({
@@ -1920,6 +2319,8 @@ impl BrainEngine {
             h.user_cancelled.store(true, Ordering::Release);
             h.cancel.cancel();
         }
+        self.approvals
+            .cancel_all(ApprovalResolutionReason::Cancelled);
         for h in &handles {
             if !h.finished.load(Ordering::Acquire) {
                 let notified = h.done.notified();
@@ -2105,10 +2506,17 @@ impl BrainEngine {
         let ctx_epoch = prefix.context_epoch;
         let cancel_clone = handle.cancel.clone();
         let refs_clone = context_refs.clone();
+        let model_cfg_for_turn = self.providers.model_config_snapshot();
+        self.approval_sink
+            .set_turn_meta(&turn_id, &active_provider, &active_model);
+        let control_handler: Arc<dyn ControlRequestHandler> = Arc::new(BrokerControlHandler {
+            broker: Arc::clone(&self.approvals),
+            timeout_ms: model_cfg_for_turn.approval_timeout_ms,
+        });
 
         let stream_task = tokio::spawn(async move {
             providers_ref
-                .stream_turn(
+                .stream_turn_with_approvals(
                     &provider_name,
                     &model_name,
                     &effort_name,
@@ -2116,6 +2524,7 @@ impl BrainEngine {
                     &request,
                     &refs_clone,
                     &cancel_clone,
+                    Some(&control_handler),
                     |chunk| {
                         let _ = chunk_tx.send(chunk);
                     },
@@ -2354,6 +2763,8 @@ impl BrainEngine {
                             if !model.is_empty() {
                                 active_model = model;
                             }
+                            self.approval_sink
+                                .set_turn_meta(&turn_id, &active_provider, &active_model);
                             if changed && (current_phase != "starting" || session_state.is_some()) {
                                 emit_status(
                                     &current_phase,
@@ -2385,6 +2796,15 @@ impl BrainEngine {
                 "provider task panicked: {join_err}"
             ))),
         };
+        self.approvals.cancel_turn(
+            &turn_id,
+            if handle.user_cancelled.load(Ordering::Acquire) {
+                ApprovalResolutionReason::Cancelled
+            } else {
+                ApprovalResolutionReason::ProcessExit
+            },
+        );
+        self.approval_sink.clear_turn_meta(&turn_id);
 
         let completed_at = now_ms();
         let duration_ms = completed_at.saturating_sub(started_at);
@@ -4050,6 +4470,80 @@ for raw in sys.stdin:
             .unwrap_err();
         assert!(matches!(err, CoreError::InvalidInput(_)));
         assert!(err.to_string().contains("model.extra_allowed_tools"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decide_approval_hot_downgrade_denies_pending_and_returns_409() {
+        let root = std::env::temp_dir().join(format!(
+            "herdr-hot-downgrade-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let config_dir = root.join("config");
+        let state_dir = root.join("state");
+        let main_bot_dir = config_dir.join("bots/main");
+        fs::create_dir_all(&main_bot_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        let toml_path = main_bot_dir.join("bot.toml");
+        fs::write(
+            &toml_path,
+            "name = \"Main\"\n[model]\nprovider = \"claude\"\npermission_mode = \"ask\"\n",
+        )
+        .unwrap();
+
+        let core = CoreConfig {
+            state_dir: state_dir.clone(),
+            config_dir: config_dir.clone(),
+            cwd: root.clone(),
+            env: BTreeMap::from([
+                ("HOME".into(), root.display().to_string()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+            ]),
+        };
+        let bot_cfg = load_bot_config(&config_dir, &state_dir, "main").unwrap();
+        let desc = describe_bot(&bot_cfg.bot_dir, "main").unwrap();
+        let db = DbHandle::open(&state_dir.join("herdr-bot.db")).unwrap();
+        let (wakeups, _) = broadcast::channel(8);
+        let engine = BrainEngine::new(&core, &bot_cfg, &desc, db, wakeups).unwrap();
+
+        let req = crate::adapters::ControlCanUseToolRequest {
+            request_id: "req-hot-1".to_string(),
+            tool_name: "Bash".to_string(),
+            display_name: "Bash".to_string(),
+            input: json!({ "command": "curl -sI https://example.com" }),
+            description: None,
+            decision_reason: None,
+            tool_use_id: None,
+        };
+        let ApprovalRegistration::Pending { payload, rx } =
+            engine
+                .approvals
+                .register_or_auto_allow("default", "t-hot-1", &req, 60_000)
+        else {
+            panic!("expected pending");
+        };
+
+        // Hot-edit bot.toml on disk to downgrade permission_mode -> none.
+        fs::write(
+            &toml_path,
+            "name = \"Main\"\n[model]\nprovider = \"claude\"\npermission_mode = \"none\"\n",
+        )
+        .unwrap();
+
+        let res = engine.decide_approval(&DecideApprovalRequest {
+            chat_id: "default".to_string(),
+            approval_id: payload.approval_id,
+            turn_id: Some("t-hot-1".to_string()),
+            decision: ApprovalDecision::AllowOnce,
+            message: None,
+        });
+        assert!(matches!(
+            res,
+            Err(CoreError::Conflict { code: "mode_downgrade", .. })
+        ));
+        assert_eq!(rx.blocking_recv().unwrap().decision, ApprovalDecision::Deny);
+        assert!(engine.approvals.list_pending("default").is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

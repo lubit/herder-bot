@@ -262,6 +262,13 @@ async fn core_errors_map_to_json_statuses() {
             "forbidden",
         ),
         (
+            CoreError::Forbidden(
+                "approval_chat_mismatch: Approval request belongs to a different chat".into(),
+            ),
+            StatusCode::FORBIDDEN,
+            "approval_chat_mismatch",
+        ),
+        (
             CoreError::NotFound("test".into()),
             StatusCode::NOT_FOUND,
             "not_found",
@@ -1022,4 +1029,125 @@ for raw in sys.stdin:
     timeout(DEADLINE, task).await.unwrap().unwrap().unwrap();
     core.shutdown().await.unwrap();
     let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn approvals_and_permissions_http_routes_enforce_auth_validation_and_persistence() {
+    let mut daemon = TestDaemon::start().await;
+    let rpc = herdr_bot_protocol::DaemonClient::new(herdr_bot_protocol::EndpointFile {
+        port: daemon.port,
+        token: TOKEN.into(),
+        pid: std::process::id(),
+        generation: 7,
+    })
+    .unwrap();
+
+    // 1. Missing/invalid/bot token auth must be rejected with 401 on all 4 routes.
+    for path in [
+        "/v1/chat/approvals?chat_id=default",
+        "/v1/permissions?bot_id=main",
+    ] {
+        let resp = daemon
+            .client
+            .get(format!("http://127.0.0.1:{}{path}", daemon.port))
+            .header("x-bot-token", TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "GET {path} must reject x-bot-token");
+    }
+    for (path, body) in [
+        (
+            "/v1/chat/approvals/decide",
+            json!({"chat_id":"default","approval_id":"a1","decision":"allow_once"}),
+        ),
+        (
+            "/v1/permissions",
+            json!({"bot_id":"main","permission_mode":"ask"}),
+        ),
+    ] {
+        let resp = daemon
+            .client
+            .post(format!("http://127.0.0.1:{}{path}", daemon.port))
+            .header("x-bot-token", TOKEN)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "POST {path} must reject x-bot-token");
+    }
+
+    // 2. Empty approvals + 409 mode_downgrade while permission_mode is still none.
+    let approvals = rpc.get_approvals("default").await.unwrap();
+    assert!(approvals.ok);
+    assert_eq!(approvals.chat_id, "default");
+    assert!(approvals.approvals.is_empty());
+
+    let downgraded_err = request(
+        daemon
+            .post(
+                "/v1/chat/approvals/decide",
+                json!({"chat_id":"default","approval_id":"missing","decision":"deny"}),
+            )
+            .bearer_auth(TOKEN),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(downgraded_err["error"], "mode_downgrade");
+
+    // 3. Permissions GET defaults + non-main ask rejected with 400 + main ask persisted.
+    let perms = rpc.get_permissions(Some("main")).await.unwrap();
+    assert!(perms.ok);
+    assert_eq!(perms.bot_id, "main");
+    assert_eq!(perms.permission_mode, herdr_bot_protocol::PermissionMode::None);
+    assert_eq!(perms.supported_providers, vec!["claude", "claude-carbon"]);
+
+    let bad = request(
+        daemon
+            .post(
+                "/v1/permissions",
+                json!({"bot_id":"worker","permission_mode":"ask"}),
+            )
+            .bearer_auth(TOKEN),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(bad["ok"], false);
+
+    let updated = rpc
+        .set_permission_mode(&herdr_bot_protocol::SetPermissionModeRequest {
+            bot_id: Some("main".into()),
+            permission_mode: herdr_bot_protocol::PermissionMode::Ask,
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated.permission_mode, herdr_bot_protocol::PermissionMode::Ask);
+    assert_eq!(
+        rpc.get_permissions(Some("main")).await.unwrap().permission_mode,
+        herdr_bot_protocol::PermissionMode::Ask
+    );
+
+    // 4. With permission_mode = ask, unknown approval decision returns 404.
+    let not_found = request(
+        daemon
+            .post(
+                "/v1/chat/approvals/decide",
+                json!({"chat_id":"default","approval_id":"missing","decision":"deny"}),
+            )
+            .bearer_auth(TOKEN),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(not_found["ok"], false);
+
+    let downgraded = rpc
+        .set_permission_mode(&herdr_bot_protocol::SetPermissionModeRequest {
+            bot_id: Some("main".into()),
+            permission_mode: herdr_bot_protocol::PermissionMode::None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(downgraded.permission_mode, herdr_bot_protocol::PermissionMode::None);
+
+    daemon.shutdown().await;
 }

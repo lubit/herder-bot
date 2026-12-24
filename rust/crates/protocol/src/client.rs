@@ -385,6 +385,50 @@ impl DaemonClient {
         self.post_json("/v1/worker/dispatch", req, Duration::from_secs(15))
             .await
     }
+
+    pub async fn get_approvals(
+        &self,
+        chat_id: &str,
+    ) -> Result<ChatApprovalsResponse, ProtocolError> {
+        self.get_json(
+            "/v1/chat/approvals",
+            &[("chat_id", chat_id.to_string())],
+            Duration::from_secs(5),
+        )
+        .await
+    }
+
+    pub async fn decide_approval(
+        &self,
+        req: &DecideApprovalRequest,
+    ) -> Result<DecideApprovalResponse, ProtocolError> {
+        self.post_json("/v1/chat/approvals/decide", req, Duration::from_secs(5))
+            .await
+    }
+
+    pub async fn get_permissions(
+        &self,
+        bot_id: Option<&str>,
+    ) -> Result<PermissionsResponse, ProtocolError> {
+        let target = bot_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main");
+        self.get_json(
+            "/v1/permissions",
+            &[("bot_id", target.to_string())],
+            Duration::from_secs(5),
+        )
+        .await
+    }
+
+    pub async fn set_permission_mode(
+        &self,
+        req: &SetPermissionModeRequest,
+    ) -> Result<PermissionsResponse, ProtocolError> {
+        self.post_json("/v1/permissions", req, Duration::from_secs(5))
+            .await
+    }
 }
 
 async fn parse_response<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, ProtocolError> {

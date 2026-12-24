@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
 
 use herdr_bot_protocol::{
-    BoardBotEntry, ChatEnsureRequest, ChatEventRecord, ChatThreadSummary, ChatTurnRecord,
-    DaemonClient, EvolutionStatsReport, ModelCatalog, ModelSelection, ModelSelectionPatch,
-    OrcaBoardResponse, OrcaItemActionRequest, ProtocolError, RunAnswerRequest, RunCancelRequest,
-    RunSnapshotView, SelectModelRequest, WorkerDispatchRequest, WorkerKeepRequest,
+    ApprovalDecision, BoardBotEntry, ChatEnsureRequest, ChatEventRecord, ChatThreadSummary,
+    ChatTurnRecord, DaemonClient, DecideApprovalRequest, EvolutionStatsReport, ModelCatalog,
+    ModelSelection, ModelSelectionPatch, OrcaBoardResponse, OrcaItemActionRequest, PermissionMode,
+    ProtocolError, RunAnswerRequest, RunCancelRequest, RunSnapshotView, SelectModelRequest,
+    SetPermissionModeRequest, ToolApprovalRequestPayload, WorkerDispatchRequest, WorkerKeepRequest,
 };
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -48,6 +49,9 @@ Commands
   /effort <level>    Set reasoning effort (or default)
   /dispatch [agent] <repo_or_path> <task...>
   /thinking [summary|on|off] Show or toggle thinking mode (default: summary)
+  /approve [once|session]    Approve pending tool request (or press y / a)
+  /deny [reason...]          Deny pending tool request (or press n)
+  /permission [ask|none]     Show or set tool approval mode (main bot, Claude)
   /copy [reply|code] Copy latest reply or last code block to clipboard
   /files [path]      Browse files with yazi and insert selected paths
   /edit [path]       Edit a file or draft in an external editor
@@ -484,6 +488,7 @@ pub struct CommandContext {
     pub thinking_mode: ThinkingMode,
     pub active_model: ModelSelection,
     pub cached_threads: Vec<String>,
+    pub head_approval: Option<ToolApprovalRequestPayload>,
 }
 
 pub async fn execute_slash_command(
@@ -518,6 +523,125 @@ pub async fn execute_slash_command(
                 mode,
                 lines: vec![Line::from(format!("Thinking: {}", mode.as_str()))],
             })
+        }
+        "/approve" => {
+            let decision = match arg.to_ascii_lowercase().as_str() {
+                "" | "once" => ApprovalDecision::AllowOnce,
+                "session" => ApprovalDecision::AllowSession,
+                _ => return Err("Usage: /approve [once|session]".to_string()),
+            };
+            let Some(req) = ctx.head_approval.as_ref() else {
+                return Err("当前没有待审批的工具请求。".to_string());
+            };
+            if decision == ApprovalDecision::AllowSession && !req.allow_session_supported {
+                return Err("此请求不支持本会话放行，请使用 /approve once 或 /deny。".to_string());
+            }
+            let resp = ctx
+                .client
+                .decide_approval(&DecideApprovalRequest {
+                    chat_id: ctx.chat_id.clone(),
+                    approval_id: req.approval_id.clone(),
+                    turn_id: (!req.turn_id.is_empty()).then(|| req.turn_id.clone()),
+                    decision,
+                    message: None,
+                })
+                .await
+                .map_err(|e| format!("审批失败: {e}"))?;
+            let text = if resp.already_resolved {
+                format!("审批请求 {} 已处理（{}）。", resp.approval_id, resp.decision.as_str())
+            } else {
+                match decision {
+                    ApprovalDecision::AllowSession => {
+                        format!("已提交本会话放行：{}", req.tool_name)
+                    }
+                    _ => format!("已提交允许一次：{}", req.tool_name),
+                }
+            };
+            Ok(CommandOutcome::Print(vec![Line::from(Span::styled(
+                text,
+                palette.dim(),
+            ))]))
+        }
+        "/deny" => {
+            let Some(req) = ctx.head_approval.as_ref() else {
+                return Err("当前没有待审批的工具请求。".to_string());
+            };
+            let message = (!arg.is_empty()).then(|| arg.to_string());
+            let resp = ctx
+                .client
+                .decide_approval(&DecideApprovalRequest {
+                    chat_id: ctx.chat_id.clone(),
+                    approval_id: req.approval_id.clone(),
+                    turn_id: (!req.turn_id.is_empty()).then(|| req.turn_id.clone()),
+                    decision: ApprovalDecision::Deny,
+                    message,
+                })
+                .await
+                .map_err(|e| format!("拒绝失败: {e}"))?;
+            let text = if resp.already_resolved {
+                format!("审批请求 {} 已处理（{}）。", resp.approval_id, resp.decision.as_str())
+            } else {
+                format!("已提交拒绝：{}", req.tool_name)
+            };
+            Ok(CommandOutcome::Print(vec![Line::from(Span::styled(
+                text,
+                palette.dim(),
+            ))]))
+        }
+        "/permission" => {
+            if arg.is_empty() {
+                let perms = ctx
+                    .client
+                    .get_permissions(Some(&ctx.bot_id))
+                    .await
+                    .map_err(|e| format!("读取权限模式失败: {e}"))?;
+                let providers = if perms.supported_providers.is_empty() {
+                    "claude, claude-carbon".to_string()
+                } else {
+                    perms.supported_providers.join(", ")
+                };
+                return Ok(CommandOutcome::Print(vec![
+                    Line::from(format!(
+                        "Permission mode ({}): {}",
+                        perms.bot_id,
+                        perms.permission_mode.as_str()
+                    )),
+                    Line::from(Span::styled(
+                        format!(
+                            "  生效引擎: {providers} · 审批超时: {}s · 免审规则: {} 条",
+                            perms.approval_timeout_ms / 1000,
+                            perms.extra_allowed_tools.len()
+                        ),
+                        palette.dim(),
+                    )),
+                ]));
+            }
+            let mode = match arg.to_ascii_lowercase().as_str() {
+                "ask" => PermissionMode::Ask,
+                "none" => PermissionMode::None,
+                _ => return Err("Usage: /permission [ask|none]".to_string()),
+            };
+            let perms = ctx
+                .client
+                .set_permission_mode(&SetPermissionModeRequest {
+                    bot_id: Some(ctx.bot_id.clone()),
+                    permission_mode: mode,
+                })
+                .await
+                .map_err(|e| format!("设置权限模式失败: {e}"))?;
+            let note = if perms.permission_mode == PermissionMode::Ask {
+                "将在下一轮 Claude/Claude Carbon 对话生效（非 Claude 引擎不受影响）。"
+            } else {
+                "已切换为无审批模式，已拒绝当前挂起审批并清空本会话放行规则。"
+            };
+            Ok(CommandOutcome::Print(vec![
+                Line::from(format!(
+                    "Permission mode ({}): {}",
+                    perms.bot_id,
+                    perms.permission_mode.as_str()
+                )),
+                Line::from(Span::styled(format!("  {note}"), palette.dim())),
+            ]))
         }
         "/model" if arg.is_empty() => {
             let catalog = ctx
@@ -2745,6 +2869,7 @@ mod tests {
             thinking_mode: ThinkingMode::Summary,
             active_model: ModelSelection::default(),
             cached_threads: vec!["default".into(), "main:topic-b".into()],
+            head_approval: None,
         };
         let palette = Palette::new(false);
 

@@ -503,13 +503,34 @@ impl DbHandle {
         })
     }
 
+    pub fn latest_event_seq(&self, chat_id: &str) -> CoreResult<u64> {
+        self.with_conn(|conn| latest_event_seq_in(conn, chat_id))
+    }
+
+    pub fn set_turn_status_if_matches(
+        &self,
+        turn_id: &str,
+        expected_status: &str,
+        next_status: &str,
+    ) -> CoreResult<bool> {
+        self.with_conn(|conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE chat_turns SET status = ?1 WHERE turn_id = ?2 AND status = ?3",
+                    params![next_status, turn_id, expected_status],
+                )
+                .map_err(sqlite_err)?;
+            Ok(changed > 0)
+        })
+    }
+
     pub fn has_running_or_queued_user_turn(&self, chat_id: &str) -> CoreResult<bool> {
         self.with_conn(|conn| {
             let found: Option<i64> = conn
                 .query_row(
                     "SELECT 1 FROM chat_turns
                      WHERE chat_id = ?1
-                       AND (status = 'running' OR (status = 'queued' AND turn_kind = 'user'))
+                       AND (status IN ('running', 'needs_you') OR (status = 'queued' AND turn_kind = 'user'))
                      LIMIT 1",
                     params![chat_id],
                     |r| r.get(0),
@@ -553,7 +574,7 @@ impl DbHandle {
                 .query_row(
                     "SELECT 1 FROM chat_turns
                      WHERE chat_id = ?1
-                       AND (status = 'running' OR (status = 'queued' AND turn_kind = 'user'))
+                       AND (status IN ('running', 'needs_you') OR (status = 'queued' AND turn_kind = 'user'))
                      LIMIT 1",
                     params![chat.chat_id],
                     |r| r.get(0),
@@ -893,7 +914,7 @@ impl DbHandle {
                     "SELECT t.turn_id, t.chat_id
                      FROM chat_turns t
                      JOIN chats c USING(chat_id)
-                     WHERE t.status IN ('queued', 'running')
+                     WHERE t.status IN ('queued', 'running', 'needs_you')
                        AND t.turn_kind = 'user'
                        AND (?1 IS NULL OR c.bot_id = ?1)",
                 )

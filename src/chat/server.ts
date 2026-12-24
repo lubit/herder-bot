@@ -22,6 +22,7 @@ import type { BrainEngine, ProviderRegistry } from "./brain.ts";
 import type { HerdrLocalChannelAdapter, InboundHub } from "./channel.ts";
 import { registerChatContextRoutes } from "./routes/chat-context.ts";
 import { registerModelRoutes, selectModelForServer, type ModelRoutesDeps } from "./routes/model-routes.ts";
+import { registerPermissionRoutes } from "./routes/permission-routes.ts";
 import { handleStrictWorkerKeep, registerOrcaRunRoutes } from "./routes/orca-runs.ts";
 import {
   ChatCancelRequestSchema, CorrectionRequestSchema, EndpointFileSchema, EventsQuerySchema,
@@ -197,6 +198,7 @@ export class ChatServer {
         data.authenticated && data.chatId !== undefined ? [data.chatId] : []),
     };
     registerModelRoutes(this, this.modelRoutes);
+    registerPermissionRoutes(this, options, jsonResponse);
     if (this.runStore) {
       registerOrcaRunRoutes(this, {
         store: this.runStore,
@@ -208,6 +210,11 @@ export class ChatServer {
 
   async start(): Promise<StartedServerInfo> {
     if (this.server) throw new Error("ChatServer is already started");
+    // A main Bot with only a waiting approval is absent from the runtime manager's startup scan.
+    if (this.runtimes && this.db?.query("SELECT 1 FROM chat_turns t JOIN chats c USING(chat_id)"
+      + " WHERE c.bot_id = 'main' AND t.turn_kind = 'user' AND t.status = 'needs_you' LIMIT 1").get()) {
+      this.runtimes.get("main").brain.recoverInterruptedTurns();
+    }
     await this.hub.startAll();
     this.unsubscribeAdapter = this.localAdapter.subscribe((envelope) => this.broadcastEvent(envelope.event));
 

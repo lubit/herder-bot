@@ -7,11 +7,13 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use herdr_bot_core::CoreError;
 use herdr_bot_protocol::{
-    CancelChatRequest, CancelChatResponse, ChatClearRequest, ChatClearResponse, ChatEnsureRequest,
-    ChatEnsureResponse, ChatThreadsResponse, ChatTurnsResponse, ContextRef, CorrectionRequest,
-    EventsPage, HealthResponse, MemoryRecallResponse, ModelSelectionPatch, OrcaBoardResponse,
-    OrcaItemActionInput, OrcaItemActionResponse, SelectModelRequest, SelectModelResponse,
-    SendChatInput, SendChatResponse, StatsResponse, SummaryResponse,
+    CancelChatRequest, CancelChatResponse, ChatApprovalsResponse, ChatClearRequest,
+    ChatClearResponse, ChatEnsureRequest, ChatEnsureResponse, ChatThreadsResponse,
+    ChatTurnsResponse, ContextRef, CorrectionRequest, DecideApprovalRequest,
+    DecideApprovalResponse, EventsPage, HealthResponse, MemoryRecallResponse, ModelSelectionPatch,
+    OrcaBoardResponse, OrcaItemActionInput, OrcaItemActionResponse, PermissionsResponse,
+    SelectModelRequest, SelectModelResponse, SendChatInput, SendChatResponse,
+    SetPermissionModeRequest, StatsResponse, SummaryResponse,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -55,6 +57,9 @@ pub(crate) fn router(state: ServerState) -> Router {
         .route("/v1/chat/ensure", post(chat_ensure))
         .route("/v1/chat/clear", post(chat_clear))
         .route("/v1/chat/threads", get(chat_threads))
+        .route("/v1/chat/approvals", get(chat_approvals))
+        .route("/v1/chat/approvals/decide", post(decide_chat_approval))
+        .route("/v1/permissions", get(get_permissions).post(set_permission_mode))
         .route("/v1/models", get(models))
         .route("/v1/models/select", post(select_model))
         .route("/v1/orca/board", get(orca_board))
@@ -166,7 +171,16 @@ impl From<CoreError> for ApiError {
             }
             CoreError::Unauthorized => Self::new(StatusCode::UNAUTHORIZED, "unauthorized"),
             CoreError::Forbidden(message) => {
-                Self::new(StatusCode::FORBIDDEN, "forbidden").with_message(message)
+                let code = ["approval_chat_mismatch"]
+                    .into_iter()
+                    .find(|code| {
+                        message == *code
+                            || message
+                                .strip_prefix(code)
+                                .is_some_and(|rest| rest.starts_with(':'))
+                    })
+                    .unwrap_or("forbidden");
+                Self::new(StatusCode::FORBIDDEN, code).with_message(message)
             }
             CoreError::NotFound(message) => {
                 let code = ["bot_not_found", "item_not_found", "run_not_found"]
@@ -545,6 +559,75 @@ async fn chat_threads(
             .await
             .map_err(compact_api_error)?,
     ))
+}
+
+#[derive(Deserialize)]
+struct ApprovalsQuery {
+    chat_id: Option<String>,
+}
+
+async fn chat_approvals(
+    State(state): State<ServerState>,
+    Params(query): Params<ApprovalsQuery>,
+) -> ApiResult<Json<ChatApprovalsResponse>> {
+    let chat_id = query
+        .chat_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::invalid_query("chat_id"))?;
+    if !valid_scope_id(chat_id) {
+        return Err(ApiError::invalid_query("chat_id"));
+    }
+    Ok(Json(state.core().get_approvals(chat_id).await?))
+}
+
+async fn decide_chat_approval(
+    State(state): State<ServerState>,
+    Payload(input): Payload<DecideApprovalRequest>,
+) -> ApiResult<Json<DecideApprovalResponse>> {
+    if input.chat_id.trim().is_empty()
+        || !valid_scope_id(input.chat_id.trim())
+        || input.approval_id.trim().is_empty()
+    {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_payload"));
+    }
+    Ok(Json(state.core().decide_approval(input).await?))
+}
+
+#[derive(Deserialize)]
+struct PermissionsQuery {
+    bot_id: Option<String>,
+}
+
+async fn get_permissions(
+    State(state): State<ServerState>,
+    Params(query): Params<PermissionsQuery>,
+) -> ApiResult<Json<PermissionsResponse>> {
+    let bot_id = query
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if !bot_id.is_none_or(valid_bot) {
+        return Err(ApiError::invalid_query("bot_id"));
+    }
+    Ok(Json(state.core().get_permissions(bot_id).await?))
+}
+
+async fn set_permission_mode(
+    State(state): State<ServerState>,
+    Payload(input): Payload<SetPermissionModeRequest>,
+) -> ApiResult<Json<PermissionsResponse>> {
+    let bot_id = input
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if !bot_id.is_none_or(valid_bot) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_payload"));
+    }
+    Ok(Json(state.core().set_permission_mode(input).await?))
 }
 
 #[derive(Deserialize)]

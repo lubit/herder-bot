@@ -1008,6 +1008,168 @@ pub struct RunCancelResponse {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    #[default]
+    None,
+    Ask,
+}
+
+impl PermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PermissionMode::None => "none",
+            PermissionMode::Ask => "ask",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    AllowOnce,
+    AllowSession,
+    Deny,
+}
+
+impl ApprovalDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApprovalDecision::AllowOnce => "allow_once",
+            ApprovalDecision::AllowSession => "allow_session",
+            ApprovalDecision::Deny => "deny",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalResolutionReason {
+    User,
+    SessionRule,
+    Timeout,
+    Cancelled,
+    ProcessExit,
+    ModeDowngrade,
+}
+
+impl ApprovalResolutionReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApprovalResolutionReason::User => "user",
+            ApprovalResolutionReason::SessionRule => "session_rule",
+            ApprovalResolutionReason::Timeout => "timeout",
+            ApprovalResolutionReason::Cancelled => "cancelled",
+            ApprovalResolutionReason::ProcessExit => "process_exit",
+            ApprovalResolutionReason::ModeDowngrade => "mode_downgrade",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolApprovalRequestPayload {
+    pub approval_id: String,
+    #[serde(default)]
+    pub request_id: String,
+    #[serde(default)]
+    pub chat_id: String,
+    #[serde(default)]
+    pub turn_id: String,
+    #[serde(default)]
+    pub tool_name: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub decision_reason: Option<String>,
+    #[serde(default)]
+    pub rule_key: Option<String>,
+    #[serde(default)]
+    pub allow_session_supported: bool,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolApprovalResolvedPayload {
+    pub approval_id: String,
+    #[serde(default)]
+    pub request_id: String,
+    #[serde(default)]
+    pub chat_id: String,
+    #[serde(default)]
+    pub turn_id: String,
+    #[serde(default)]
+    pub tool_name: String,
+    #[serde(default)]
+    pub summary: String,
+    pub decision: ApprovalDecision,
+    pub reason: ApprovalResolutionReason,
+    #[serde(default)]
+    pub rule_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatApprovalsResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub chat_id: String,
+    #[serde(default)]
+    pub last_seq: u64,
+    #[serde(default)]
+    pub approvals: Vec<ToolApprovalRequestPayload>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecideApprovalRequest {
+    pub chat_id: String,
+    pub approval_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    pub decision: ApprovalDecision,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecideApprovalResponse {
+    #[serde(default)]
+    pub ok: bool,
+    pub approval_id: String,
+    pub decision: ApprovalDecision,
+    #[serde(default)]
+    pub already_resolved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionsResponse {
+    #[serde(default)]
+    pub ok: bool,
+    pub bot_id: String,
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
+    #[serde(default)]
+    pub approval_timeout_ms: u64,
+    #[serde(default)]
+    pub extra_allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub supported_providers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPermissionModeRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    pub permission_mode: PermissionMode,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProposalAction {

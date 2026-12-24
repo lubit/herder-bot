@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use herdr_bot_protocol::{ModelSelection, ModelSelectionPatch};
+use herdr_bot_protocol::{ModelSelection, ModelSelectionPatch, PermissionMode};
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item, Table, value};
 use uuid::Uuid;
@@ -16,6 +16,9 @@ use crate::{CoreError, CoreResult};
 pub const DEFAULT_TIMEOUT_MS: u64 = 180_000;
 pub const MAX_TIMEOUT_MS: u64 = 2_147_483_647;
 pub const DEFAULT_SESSION_IDLE_MS: u64 = 1_800_000;
+pub const DEFAULT_APPROVAL_TIMEOUT_MS: u64 = 300_000;
+pub const MIN_APPROVAL_TIMEOUT_MS: u64 = 5_000;
+pub const MAX_APPROVAL_TIMEOUT_MS: u64 = 3_600_000;
 pub const MAX_EXTRA_ALLOWED_TOOLS_COUNT: usize = 32;
 pub const MAX_EXTRA_ALLOWED_TOOL_BYTES: usize = 512;
 pub const MAX_EXTRA_ALLOWED_TOOLS_TOTAL_BYTES: usize = 8192;
@@ -93,6 +96,10 @@ pub struct ModelConfig {
     pub strict_mcp: bool,
     #[serde(default)]
     pub extra_allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
+    #[serde(default = "default_approval_timeout_ms")]
+    pub approval_timeout_ms: u64,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default = "default_session_idle_ms")]
@@ -110,6 +117,8 @@ impl Default for ModelConfig {
             by_agent: BTreeMap::new(),
             strict_mcp: true,
             extra_allowed_tools: Vec::new(),
+            permission_mode: PermissionMode::None,
+            approval_timeout_ms: DEFAULT_APPROVAL_TIMEOUT_MS,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             session_idle_ms: DEFAULT_SESSION_IDLE_MS,
             env: BTreeMap::new(),
@@ -123,6 +132,10 @@ fn default_auto() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_approval_timeout_ms() -> u64 {
+    DEFAULT_APPROVAL_TIMEOUT_MS
 }
 
 fn default_timeout_ms() -> u64 {
@@ -564,6 +577,40 @@ pub fn validate_bot_extra_allowed_tools(
     Ok(())
 }
 
+pub fn validate_bot_permission_mode(bot_id: &str, mode: PermissionMode) -> CoreResult<()> {
+    if bot_id != "main" && mode == PermissionMode::Ask {
+        return Err(CoreError::InvalidInput(format!(
+            "model.permission_mode = \"ask\" is only supported for the main bot (bot_id={bot_id})"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_approval_timeout_ms(timeout_ms: u64) -> CoreResult<u64> {
+    if !(MIN_APPROVAL_TIMEOUT_MS..=MAX_APPROVAL_TIMEOUT_MS).contains(&timeout_ms) {
+        return Err(CoreError::InvalidInput(format!(
+            "Invalid model.approval_timeout_ms: expected {MIN_APPROVAL_TIMEOUT_MS}..={MAX_APPROVAL_TIMEOUT_MS} (got {timeout_ms})"
+        )));
+    }
+    Ok(timeout_ms)
+}
+
+pub fn effective_permission_mode(
+    bot_id: &str,
+    turn_kind: &str,
+    provider: &str,
+    configured: PermissionMode,
+) -> PermissionMode {
+    if bot_id == "main"
+        && turn_kind == "user"
+        && matches!(provider, "claude" | "claude-carbon")
+    {
+        configured
+    } else {
+        PermissionMode::None
+    }
+}
+
 pub fn read_bot_settings(bot_dir: &Path) -> CoreResult<BotSettings> {
     let raw = read_bot_file(&bot_dir.join("bot.toml"))?.unwrap_or_default();
     let mut settings: BotSettings = toml::from_str(&raw)
@@ -591,6 +638,8 @@ pub fn read_bot_settings(bot_dir: &Path) -> CoreResult<BotSettings> {
     }
     settings.model.extra_allowed_tools =
         normalize_extra_allowed_tools(&settings.model.extra_allowed_tools)?;
+    settings.model.approval_timeout_ms =
+        validate_approval_timeout_ms(settings.model.approval_timeout_ms)?;
     if settings.model.timeout_ms > 0 {
         settings.model.timeout_ms = settings.model.timeout_ms.min(MAX_TIMEOUT_MS);
     }
@@ -724,6 +773,7 @@ pub fn load_bot_config(
 
     let bot = read_bot_settings(&bot_dir)?;
     validate_bot_extra_allowed_tools(bot_id, &bot.model.extra_allowed_tools)?;
+    validate_bot_permission_mode(bot_id, bot.model.permission_mode)?;
     let home = match bot.home.as_deref() {
         Some(rel) => bot_dir.join(rel),
         None => bot_dir.clone(),
@@ -744,6 +794,7 @@ pub fn load_bot_config(
 pub fn describe_bot(bot_dir: &Path, bot_id: &str) -> CoreResult<BotDescriptor> {
     let settings = read_bot_settings(bot_dir)?;
     validate_bot_extra_allowed_tools(bot_id, &settings.model.extra_allowed_tools)?;
+    validate_bot_permission_mode(bot_id, settings.model.permission_mode)?;
     let soul = read_bot_file(&bot_dir.join("SOUL.md"))?
         .unwrap_or_default()
         .trim()
@@ -1239,6 +1290,8 @@ pub fn write_model_selection(
         || reparsed.model.model != next_sel.model
         || reparsed.model.effort != next_sel.effort
         || reparsed.model.extra_allowed_tools != current_settings.model.extra_allowed_tools
+        || reparsed.model.permission_mode != current_settings.model.permission_mode
+        || reparsed.model.approval_timeout_ms != current_settings.model.approval_timeout_ms
     {
         return Err(CoreError::Internal(
             "Updated bot.toml did not preserve expected [model] fields".to_string(),
@@ -1260,6 +1313,77 @@ pub fn write_model_selection(
         written_ino: written.ino(),
     };
     Ok((next_sel, next_by_agent, Some(rollback)))
+}
+
+/// Atomically updates `[model].permission_mode` in `bot.toml` using `toml_edit`, preserving all
+/// comments, formatting, and unrelated fields/tables.
+pub fn write_permission_mode(
+    bot_dir: &Path,
+    bot_id: &str,
+    mode: PermissionMode,
+) -> CoreResult<(PermissionMode, Option<ModelConfigRollback>)> {
+    validate_bot_permission_mode(bot_id, mode)?;
+    let path = bot_dir.join("bot.toml");
+    let prev_meta = fs::symlink_metadata(&path).ok();
+    let prev_mode = prev_meta
+        .as_ref()
+        .map(|m| m.mode() & 0o777)
+        .unwrap_or(0o600);
+    let previous_source = read_bot_file(&path)?;
+    let source = previous_source.as_deref().unwrap_or("");
+
+    let current_settings: BotSettings = toml::from_str(source)
+        .map_err(|e| CoreError::InvalidInput(format!("Invalid bot.toml: {e}")))?;
+    let mut doc: DocumentMut = source
+        .parse::<DocumentMut>()
+        .map_err(|e| CoreError::Internal(format!("Parse bot.toml with toml_edit: {e}")))?;
+
+    if !doc.contains_key("model") {
+        let mut tbl = Table::new();
+        tbl.set_implicit(false);
+        doc["model"] = Item::Table(tbl);
+    }
+    if let Some(inline) = doc["model"].as_inline_table_mut() {
+        inline.insert("permission_mode", mode.as_str().into());
+    } else if let Some(tbl) = doc["model"].as_table_mut() {
+        tbl["permission_mode"] = value(mode.as_str());
+    } else {
+        return Err(CoreError::Internal(
+            "Expected [model] in bot.toml to be a table".to_string(),
+        ));
+    }
+
+    let rendered = doc.to_string();
+    let reparsed: BotSettings = toml::from_str(&rendered).map_err(|e| {
+        CoreError::Internal(format!("Round-trip validation of bot.toml failed: {e}"))
+    })?;
+    if reparsed.model.permission_mode != mode
+        || reparsed.model.provider != current_settings.model.provider
+        || reparsed.model.model != current_settings.model.model
+        || reparsed.model.effort != current_settings.model.effort
+        || reparsed.model.extra_allowed_tools != current_settings.model.extra_allowed_tools
+        || reparsed.model.approval_timeout_ms != current_settings.model.approval_timeout_ms
+    {
+        return Err(CoreError::Internal(
+            "Updated bot.toml did not preserve expected [model] fields".to_string(),
+        ));
+    }
+
+    if previous_source.as_deref() == Some(rendered.as_str()) {
+        return Ok((mode, None));
+    }
+
+    write_file_atomic(&path, rendered.as_bytes(), prev_mode)?;
+    let written = fs::symlink_metadata(&path)
+        .map_err(|e| CoreError::Internal(format!("Stat written {}: {e}", path.display())))?;
+    let rollback = ModelConfigRollback {
+        path,
+        previous_source,
+        previous_mode: prev_mode,
+        written_dev: written.dev(),
+        written_ino: written.ino(),
+    };
+    Ok((mode, Some(rollback)))
 }
 
 #[cfg(test)]
@@ -1632,6 +1756,90 @@ extra_allowed_tools = [
         // Negative values are rejected.
         fs::write(dir.join("bot.toml"), "[model]\ntimeout_ms = -1\n").unwrap();
         assert!(matches!(read_bot_settings(&dir), Err(CoreError::InvalidInput(_))));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_mode_validation_bounds_and_atomic_write() {
+        let dir = std::env::temp_dir().join(format!("herdr-perm-cfg-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Default when omitted.
+        fs::write(dir.join("bot.toml"), "# comment\n[model]\nprovider = \"claude\"\nmodel = \"sonnet\"\n").unwrap();
+        let settings = read_bot_settings(&dir).unwrap();
+        assert_eq!(settings.model.permission_mode, PermissionMode::None);
+        assert_eq!(settings.model.approval_timeout_ms, DEFAULT_APPROVAL_TIMEOUT_MS);
+
+        // Non-main bots cannot enable ask.
+        assert!(validate_bot_permission_mode("main", PermissionMode::Ask).is_ok());
+        assert!(validate_bot_permission_mode("worker", PermissionMode::None).is_ok());
+        assert!(matches!(
+            validate_bot_permission_mode("worker", PermissionMode::Ask),
+            Err(CoreError::InvalidInput(_))
+        ));
+
+        // Approval timeout bounds: 5_000..=3_600_000.
+        assert!(validate_approval_timeout_ms(MIN_APPROVAL_TIMEOUT_MS - 1).is_err());
+        assert_eq!(
+            validate_approval_timeout_ms(MIN_APPROVAL_TIMEOUT_MS).unwrap(),
+            MIN_APPROVAL_TIMEOUT_MS
+        );
+        assert_eq!(
+            validate_approval_timeout_ms(MAX_APPROVAL_TIMEOUT_MS).unwrap(),
+            MAX_APPROVAL_TIMEOUT_MS
+        );
+        assert!(validate_approval_timeout_ms(MAX_APPROVAL_TIMEOUT_MS + 1).is_err());
+
+        // Effective mode requires main + user turn + claude/claude-carbon.
+        assert_eq!(
+            effective_permission_mode("main", "user", "claude", PermissionMode::Ask),
+            PermissionMode::Ask
+        );
+        assert_eq!(
+            effective_permission_mode("main", "user", "claude-carbon", PermissionMode::Ask),
+            PermissionMode::Ask
+        );
+        assert_eq!(
+            effective_permission_mode("main", "user", "codex", PermissionMode::Ask),
+            PermissionMode::None
+        );
+        assert_eq!(
+            effective_permission_mode("main", "reflection", "claude", PermissionMode::Ask),
+            PermissionMode::None
+        );
+        assert_eq!(
+            effective_permission_mode("worker", "user", "claude", PermissionMode::Ask),
+            PermissionMode::None
+        );
+
+        // write_permission_mode preserves comments/fields and write_model_selection keeps permission_mode + approval_timeout_ms.
+        fs::write(
+            dir.join("bot.toml"),
+            "# keep comment\n[model]\nprovider = \"claude\"\nmodel = \"sonnet\"\napproval_timeout_ms = 60000\nextra_allowed_tools = [\"WebSearch\"]\n",
+        )
+        .unwrap();
+        let (mode, rb) = write_permission_mode(&dir, "main", PermissionMode::Ask).unwrap();
+        assert_eq!(mode, PermissionMode::Ask);
+        assert!(rb.is_some());
+        let raw = fs::read_to_string(dir.join("bot.toml")).unwrap();
+        assert!(raw.contains("# keep comment"));
+        let after = read_bot_settings(&dir).unwrap();
+        assert_eq!(after.model.permission_mode, PermissionMode::Ask);
+        assert_eq!(after.model.approval_timeout_ms, 60_000);
+        assert_eq!(after.model.extra_allowed_tools, vec!["WebSearch"]);
+
+        let patch = ModelSelectionPatch {
+            provider: Some("claude-carbon".into()),
+            model: Some("opus".into()),
+            effort: None,
+        };
+        let _ = write_model_selection(&dir, &patch).unwrap();
+        let after_model = read_bot_settings(&dir).unwrap();
+        assert_eq!(after_model.model.provider, "claude-carbon");
+        assert_eq!(after_model.model.model, "opus");
+        assert_eq!(after_model.model.permission_mode, PermissionMode::Ask);
+        assert_eq!(after_model.model.approval_timeout_ms, 60_000);
 
         let _ = fs::remove_dir_all(&dir);
     }

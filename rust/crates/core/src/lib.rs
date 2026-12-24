@@ -1,5 +1,6 @@
 mod adapters;
 mod agents;
+mod approval;
 mod board;
 mod brain;
 mod config;
@@ -21,11 +22,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use herdr_bot_protocol::{
-    CancelChatResponse, ChatClearResponse, ChatEnsureRequest, ChatEnsureResponse,
-    ChatThreadsResponse, ChatTurnsResponse, CorrectionRecord, CorrectionRequest, EndpointFile,
-    EventsPage, ListRunsResponse, MemoryRecallResponse, ModelCatalog, ModelSelection,
-    OrcaBoardResponse, OrcaItemActionInput, OrcaItemActionResponse, SelectModelRequest,
-    SelectModelResponse, SendChatInput, SendChatResponse, StatsResponse, SummaryResponse,
+    CancelChatResponse, ChatApprovalsResponse, ChatClearResponse, ChatEnsureRequest,
+    ChatEnsureResponse, ChatThreadsResponse, ChatTurnsResponse, CorrectionRecord,
+    CorrectionRequest, DecideApprovalRequest, DecideApprovalResponse, EndpointFile, EventsPage,
+    ListRunsResponse, MemoryRecallResponse, ModelCatalog, ModelSelection, OrcaBoardResponse,
+    OrcaItemActionInput, OrcaItemActionResponse, PermissionsResponse, SelectModelRequest,
+    SelectModelResponse, SendChatInput, SendChatResponse, SetPermissionModeRequest, StatsResponse,
+    SummaryResponse,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -510,6 +513,64 @@ impl CoreHandle {
         let runtimes = Arc::clone(&self.inner.runtimes);
         let subs = subscribed_chat_ids.to_vec();
         run_blocking(move || runtimes.select_model(input, &subs)).await
+    }
+
+    pub async fn get_approvals(&self, chat_id: &str) -> CoreResult<ChatApprovalsResponse> {
+        let runtimes = Arc::clone(&self.inner.runtimes);
+        let chat_owned = chat_id.to_string();
+        run_blocking(move || {
+            let bot_id = runtimes.resolve_bot_id_for_chat(Some(&chat_owned))?;
+            let engine = runtimes.get_or_init(&bot_id)?;
+            engine.get_approvals(&chat_owned)
+        })
+        .await
+    }
+
+    pub async fn decide_approval(
+        &self,
+        req: DecideApprovalRequest,
+    ) -> CoreResult<DecideApprovalResponse> {
+        let runtimes = Arc::clone(&self.inner.runtimes);
+        run_blocking(move || {
+            let bot_id = runtimes.resolve_bot_id_for_chat(Some(&req.chat_id))?;
+            let engine = runtimes.get_or_init(&bot_id)?;
+            engine.decide_approval(&req)
+        })
+        .await
+    }
+
+    pub async fn get_permissions(&self, bot_id: Option<&str>) -> CoreResult<PermissionsResponse> {
+        let runtimes = Arc::clone(&self.inner.runtimes);
+        let bid = bot_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main")
+            .to_string();
+        run_blocking(move || {
+            let engine = runtimes.get_or_init(&bid)?;
+            Ok(engine.get_permissions())
+        })
+        .await
+    }
+
+    pub async fn set_permission_mode(
+        &self,
+        req: SetPermissionModeRequest,
+    ) -> CoreResult<PermissionsResponse> {
+        let runtimes = Arc::clone(&self.inner.runtimes);
+        run_blocking(move || {
+            let bid = req
+                .bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("main")
+                .to_string();
+            config::validate_bot_permission_mode(&bid, req.permission_mode)?;
+            let engine = runtimes.get_or_init(&bid)?;
+            engine.set_permission_mode(req.permission_mode)
+        })
+        .await
     }
 
     pub async fn orca_board(

@@ -52,6 +52,9 @@ export const ModelSelectionPatchSchema = z.union([
 export type ModelSelectionPatchInput = Readonly<z.input<typeof ModelSelectionPatchSchema>>;
 export type ModelSelectionPatch = Readonly<z.output<typeof ModelSelectionPatchSchema>>;
 
+export const PermissionModeSchema = z.enum(["none", "ask"]);
+export type PermissionMode = z.infer<typeof PermissionModeSchema>;
+
 const cliCredentialKeys = z.enum([
   "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL",
   "GEMINI_API_KEY", "GOOGLE_API_KEY",
@@ -108,6 +111,8 @@ export function normalizeExtraAllowedTools(raw: readonly string[]): readonly str
 
 export const modelConfigSchema = persistedModelSelectionSchema.extend({
   strict_mcp: z.boolean().default(true),
+  permission_mode: PermissionModeSchema.default("none"),
+  approval_timeout_ms: z.number().int().min(5_000).max(3_600_000).default(300_000),
   extra_allowed_tools: z.array(z.string()).default([]).transform((raw, ctx) => {
     try { return normalizeExtraAllowedTools(raw); }
     catch (error) {
@@ -121,6 +126,7 @@ export const modelConfigSchema = persistedModelSelectionSchema.extend({
   env: z.record(cliCredentialKeys, z.string().max(4096)).readonly().optional(),
 }).passthrough();
 export type ModelConfig = Readonly<z.infer<typeof modelConfigSchema>>;
+export type PermissionSettings = Pick<ModelConfig, "permission_mode" | "approval_timeout_ms" | "extra_allowed_tools">;
 
 type ModelsByAgent = NonNullable<ModelConfig["by_agent"]>;
 type RememberedSelection = ModelSelection & { readonly by_agent?: Readonly<ModelsByAgent> };
@@ -258,6 +264,9 @@ export function parseBotSettings(source: Uint8Array | undefined, botId: string):
   const settings = botSchema.parse(Bun.TOML.parse(text));
   if (botId !== "main" && settings.model.extra_allowed_tools.length > 0) {
     throw new Error("model.extra_allowed_tools is only supported for the main bot (bot_id=" + botId + ")");
+  }
+  if (botId !== "main" && settings.model.permission_mode === "ask") {
+    throw new Error('model.permission_mode = "ask" is only supported for the main bot (bot_id=' + botId + ")");
   }
   return { ...settings, worker: { isolation: settings.worker.isolation ?? (botId === "main" ? "host" : "sandbox") } };
 }
@@ -493,7 +502,8 @@ function renderModelSelection(source: string, selection: ModelSelection, byAgent
 
 export function writeModelSelection(botDir: string, input: ModelSelectionPatchInput): ModelSelection {
   const path = join(botDir, "bot.toml");
-  const source = readBotFile(path) ?? "";
+  const previous = readBotFile(path);
+  const source = previous ?? "";
   const original = Bun.TOML.parse(source) as { model?: Record<string, unknown> };
   const { by_agent, ...selection } = mergeModelSelectionPatch(persistedModelSelectionSchema.parse(original.model ?? {}), input);
   const expected = { ...original, model: { ...original.model, ...selection, by_agent } };
@@ -503,17 +513,87 @@ export function writeModelSelection(botDir: string, input: ModelSelectionPatchIn
     throw new Error("Could not update [model] without changing other bot.toml settings");
   }
 
+  replaceBotToml(path, previous, updated);
+  return selection;
+}
+
+function replaceBotToml(path: string, previous: string | undefined, updated: string): void {
   const temporary = path + ".tmp." + randomUUID();
   const fd = openSync(temporary, "wx", 0o600);
   try {
     try { writeFileSync(fd, updated); }
     finally { closeSync(fd); }
+    if (readBotFile(path) !== previous) throw new Error("bot.toml changed while being updated");
     renameSync(temporary, path);
   } catch (error) {
     unlinkSync(temporary);
     throw error;
   }
-  return selection;
+}
+
+function renderPermissionMode(source: string, mode: PermissionMode, replacing: boolean): string {
+  const newline = source.includes("\r\n") ? "\r\n" : "\n";
+  const value = JSON.stringify(mode);
+  const assignment = "permission_mode = " + value;
+  const lineBreak = (text: string) => text && !text.endsWith("\n") ? newline : "";
+  const replaceValue = (part: string, offset: number) => {
+    const token = part.slice(offset).matchAll(tomlTokens).next().value;
+    if (token?.index !== 0 || !/^["']/u.test(token[0])) throw new Error("Expected a TOML string for model.permission_mode");
+    return part.slice(0, offset) + value + part.slice(offset + token[0].length);
+  };
+  let table: readonly string[] | null = [];
+  let written = false;
+  let dottedModel = false;
+  const updated = splitToml(source).parts.map((line) => {
+    const header = tomlHeader.exec(line);
+    if (header) {
+      table = tomlKeys(header[1]!);
+      if (!replacing && table.length === 1 && table[0] === "model") {
+        written = true;
+        return line + lineBreak(line) + assignment + newline;
+      }
+      return line;
+    }
+    if (line.trimStart().startsWith("[[")) table = null;
+    const pair = tomlAssignment.exec(line);
+    if (!pair || !table) return line;
+    const path = [...table, ...tomlKeys(pair[1]!)];
+    if (path[0] !== "model") return line;
+    if (path.length === 1 && line[pair[0].length] === "{") {
+      const offset = pair[0].length + 1;
+      const { parts, end } = splitToml(line.slice(offset), true);
+      const content = line.slice(offset, offset + end);
+      const fields = replacing ? parts.map((part) => {
+        const field = tomlAssignment.exec(part);
+        return field && tomlKeys(field[1]!).join("\0") === "permission_mode" ? replaceValue(part, field[0].length) : part;
+      }).join(",") : " " + assignment + (content.trim() ? "," + content : " ");
+      written = true;
+      return line.slice(0, offset) + fields + line.slice(offset + end);
+    }
+    if (table.length === 0) dottedModel = true;
+    if (path.length !== 2 || path[1] !== "permission_mode") return line;
+    written = true;
+    return replaceValue(line, pair[0].length);
+  }).join("");
+  if (written) return updated;
+  if (dottedModel) return "model." + assignment + newline + updated;
+  return updated + lineBreak(updated) + "[model]" + newline + assignment + newline;
+}
+
+export function writePermissionMode(botDir: string, input: PermissionMode, botId = basename(resolve(botDir))): ModelConfig {
+  const mode = PermissionModeSchema.parse(input);
+  const path = join(botDir, "bot.toml");
+  const previous = readBotFile(path);
+  const source = previous ?? "";
+  const original = Bun.TOML.parse(source) as { model?: Record<string, unknown> };
+  const expected = { ...original, model: { ...original.model, permission_mode: mode } };
+  const updated = isDeepStrictEqual(original, expected) ? source : renderPermissionMode(source, mode, Object.hasOwn(original.model ?? {}, "permission_mode"));
+  if (!isDeepStrictEqual(Bun.TOML.parse(updated), expected)) {
+    throw new Error("Could not update model.permission_mode without changing other bot.toml settings");
+  }
+  const { model } = parseBotSettings(Buffer.from(updated), botId);
+  if (source !== updated) replaceBotToml(path, previous, updated);
+  return model;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env, botId = "main"): BotConfig {

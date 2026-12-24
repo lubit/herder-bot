@@ -1,14 +1,16 @@
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use herdr_bot_protocol::{
-    BoardBotEntry, CancelChatRequest, ChatEventRecord, DaemonClient, DeltaPayload, EndpointFile,
-    ModelSelection, SendChatRequest, SeqDeduplicator, TurnDonePayload, WsConnectionState, WsHandle,
-    WsMessage, spawn_ws_client,
+    ApprovalDecision, BoardBotEntry, CancelChatRequest, ChatEventRecord, DaemonClient,
+    DecideApprovalRequest, DeltaPayload, EndpointFile, ModelSelection, SendChatRequest,
+    SeqDeduplicator, ToolApprovalRequestPayload, ToolApprovalResolvedPayload, TurnDonePayload,
+    WsConnectionState, WsHandle, WsMessage, spawn_ws_client,
 };
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -30,7 +32,9 @@ use crate::files::{
     run_draft_editor, run_external_file_editor, run_yazi_chooser, scan_workspace,
 };
 use crate::inline_term::InlineTerminal;
-use crate::live_region::ActiveTurnRenderer;
+use crate::live_region::{
+    ActiveTurnRenderer, format_approval_resolved_line, render_approval_card,
+};
 use crate::text::{
     Palette, display_width, osc_7501, single_line, truncate_display_width, turn_separator_lines,
     wrap_styled_line,
@@ -194,12 +198,88 @@ fn drain_stale_ws_messages(
     kept_events
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OscStatus {
+    Idle,
+    Working,
+    Blocked,
+}
+
+impl OscStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            OscStatus::Idle => "idle",
+            OscStatus::Working => "working",
+            OscStatus::Blocked => "blocked",
+        }
+    }
+}
+
+fn compute_osc_status(has_active_turn: bool, has_pending_approval: bool) -> OscStatus {
+    if has_pending_approval {
+        OscStatus::Blocked
+    } else if has_active_turn {
+        OscStatus::Working
+    } else {
+        OscStatus::Idle
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn spawn_approvals_sync(
+    client: DaemonClient,
+    chat_id: String,
+    cmd_tx: mpsc::UnboundedSender<CmdTaskMsg>,
+) {
+    tokio::spawn(async move {
+        if let Ok(resp) = client.get_approvals(&chat_id).await {
+            let _ = cmd_tx.send(CmdTaskMsg::ApprovalsSynced {
+                chat_id,
+                approvals: resp.approvals,
+            });
+        }
+    });
+}
+
+fn spawn_approval_decision(
+    client: DaemonClient,
+    req: DecideApprovalRequest,
+    cmd_tx: mpsc::UnboundedSender<CmdTaskMsg>,
+) {
+    tokio::spawn(async move {
+        let approval_id = req.approval_id.clone();
+        let result = client
+            .decide_approval(&req)
+            .await
+            .map(|r| r.already_resolved)
+            .map_err(|e| e.to_string());
+        let _ = cmd_tx.send(CmdTaskMsg::ApprovalDecided {
+            approval_id,
+            result,
+        });
+    });
+}
+
 enum CmdTaskMsg {
     Finished(Result<CommandOutcome, String>),
     FilesScanned(io::Result<FileIndex>),
     TurnSubmitted {
         client_msg_id: String,
         result: Result<Option<String>, String>,
+    },
+    ApprovalsSynced {
+        chat_id: String,
+        approvals: Vec<ToolApprovalRequestPayload>,
+    },
+    ApprovalDecided {
+        approval_id: String,
+        result: Result<bool, String>,
     },
 }
 
@@ -338,8 +418,16 @@ pub(crate) async fn run_app<W: Write>(
         spawn_ws_client(config.state_dir.clone(), endpoint, dedup.clone());
     let mut ws_state = WsConnectionState::Connecting;
 
-    // 4. Emit initial OSC 7501 idle + status header + recent 6 turns to native scrollback.
-    term.write_raw(osc_7501("idle").as_bytes())?;
+    let mut pending_approvals: VecDeque<ToolApprovalRequestPayload> = client
+        .get_approvals(&chat_id)
+        .await
+        .ok()
+        .map(|r| r.approvals.into_iter().collect())
+        .unwrap_or_default();
+
+    // 4. Emit initial OSC 7501 status + status header + recent 6 turns to native scrollback.
+    let mut last_osc_status = compute_osc_status(false, !pending_approvals.is_empty());
+    term.write_raw(osc_7501(last_osc_status.as_str()).as_bytes())?;
     if let Some((real_w, real_h)) = current_tty_size(config.poll_tty_size)
         && (real_w, real_h) != term.size()
     {
@@ -398,6 +486,7 @@ pub(crate) async fn run_app<W: Write>(
         current_tty_size(config.poll_tty_size),
         &mut pending_commit,
         active_turn.as_ref(),
+        &pending_approvals,
         &editor,
         &completion_sources,
         &display_model,
@@ -419,7 +508,8 @@ pub(crate) async fn run_app<W: Write>(
 
     loop {
         let has_turn = active_turn.is_some();
-        let needs_poll = has_turn && ws_state != WsConnectionState::Connected;
+        let has_approvals = !pending_approvals.is_empty();
+        let needs_poll = (has_turn || has_approvals) && ws_state != WsConnectionState::Connected;
         let mut resumed_external_tty = false;
 
         tokio::select! {
@@ -447,6 +537,7 @@ pub(crate) async fn run_app<W: Write>(
                                 last_reply_md.as_deref(),
                                 &last_thread_list,
                                 &mut active_turn,
+                                &mut pending_approvals,
                                 &mut last_ctrl_c,
                                 &mut pending_commit,
                                 &mut exiting,
@@ -575,6 +666,9 @@ pub(crate) async fn run_app<W: Write>(
                 match ws_msg {
                     WsMessage::State(st) => {
                         ws_state = st;
+                        if ws_state == WsConnectionState::Connected {
+                            spawn_approvals_sync(client.clone(), chat_id.clone(), cmd_tx.clone());
+                        }
                     }
                     WsMessage::EndpointUpdated(new_ep) => {
                         if let Ok(new_client) = DaemonClient::new(new_ep) {
@@ -605,6 +699,7 @@ pub(crate) async fn run_app<W: Write>(
                             &bot_id,
                             min_event_seq,
                             &mut active_turn,
+                            &mut pending_approvals,
                             &mut last_reply_md,
                             &mut active_model,
                             &mut explicit_provider,
@@ -662,6 +757,32 @@ pub(crate) async fn run_app<W: Write>(
                             }
                         }
                     }
+                    CmdTaskMsg::ApprovalsSynced {
+                        chat_id: synced_chat,
+                        approvals,
+                    } => {
+                        if synced_chat == chat_id {
+                            pending_approvals = approvals.into_iter().collect();
+                        }
+                    }
+                    CmdTaskMsg::ApprovalDecided {
+                        approval_id,
+                        result,
+                    } => match result {
+                        Ok(true) => {
+                            pending_approvals.retain(|p| p.approval_id != approval_id);
+                        }
+                        Ok(false) => {}
+                        Err(err_msg) => {
+                            pending_commit.push(Line::from(vec![
+                                Span::styled("Error: ".to_string(), config.palette.red_bold()),
+                                Span::styled(
+                                    format!("审批操作失败: {err_msg}"),
+                                    config.palette.red(),
+                                ),
+                            ]));
+                        }
+                    },
                     CmdTaskMsg::Finished(result) => {
                 running_cmd = false;
                 switching_thread = false;
@@ -704,6 +825,7 @@ pub(crate) async fn run_app<W: Write>(
                         let width = live_width(&term, config.poll_tty_size);
                         clear_screen = true;
                         pending_commit.clear();
+                        pending_approvals.clear();
                         chat_id = cleared_chat.clone();
                         has_established_session = false;
                         has_conversation_history = false;
@@ -744,6 +866,7 @@ pub(crate) async fn run_app<W: Write>(
                                 &bot_id,
                                 min_event_seq,
                                 &mut active_turn,
+                                &mut pending_approvals,
                                 &mut last_reply_md,
                                 &mut active_model,
                                 &mut explicit_provider,
@@ -770,6 +893,7 @@ pub(crate) async fn run_app<W: Write>(
                     }) => {
                         let width = live_width(&term, config.poll_tty_size);
                         let prev_bot = bot_id.clone();
+                        pending_approvals.clear();
                         chat_id = next_chat.clone();
                         bot_id = if next_bot.is_empty() {
                             infer_bot_id(&chat_id)
@@ -796,6 +920,7 @@ pub(crate) async fn run_app<W: Write>(
                         completion_sources.spaces = spaces;
                         min_event_seq = last_seq;
                         sub_gen = ws_handle.subscribe(next_chat, last_seq);
+                        spawn_approvals_sync(client.clone(), chat_id.clone(), cmd_tx.clone());
                         let post_switch_events = drain_stale_ws_messages(
                             &mut ws_rx,
                             &mut ws_state,
@@ -819,6 +944,7 @@ pub(crate) async fn run_app<W: Write>(
                                 &bot_id,
                                 min_event_seq,
                                 &mut active_turn,
+                                &mut pending_approvals,
                                 &mut last_reply_md,
                                 &mut active_model,
                                 &mut explicit_provider,
@@ -863,7 +989,7 @@ pub(crate) async fn run_app<W: Write>(
                     }
                 }
             }
-            _ = spinner_ticker.tick(), if has_turn && active_external_tty.is_none() => {
+            _ = spinner_ticker.tick(), if (has_turn || has_approvals) && active_external_tty.is_none() => {
                 if let Some(turn) = active_turn.as_mut() {
                     turn.renderer.tick_spinner();
                 }
@@ -884,6 +1010,7 @@ pub(crate) async fn run_app<W: Write>(
                                 &bot_id,
                                 min_event_seq,
                                 &mut active_turn,
+                                &mut pending_approvals,
                                 &mut last_reply_md,
                                 &mut active_model,
                                 &mut explicit_provider,
@@ -946,6 +1073,7 @@ pub(crate) async fn run_app<W: Write>(
             live_size,
             &mut pending_commit,
             active_turn.as_ref(),
+            &pending_approvals,
             &editor,
             &completion_sources,
             &disp,
@@ -955,13 +1083,10 @@ pub(crate) async fn run_app<W: Write>(
             config.palette,
             Instant::now(),
         )?;
-        if resumed_external_tty || has_turn != active_turn.is_some() {
-            let status = if active_turn.is_some() {
-                "working"
-            } else {
-                "idle"
-            };
-            term.write_raw(osc_7501(status).as_bytes())?;
+        let desired_osc = compute_osc_status(active_turn.is_some(), !pending_approvals.is_empty());
+        if resumed_external_tty || desired_osc != last_osc_status {
+            last_osc_status = desired_osc;
+            term.write_raw(osc_7501(desired_osc.as_str()).as_bytes())?;
         }
     }
 
@@ -979,6 +1104,7 @@ async fn handle_key_event(
     last_reply_md: Option<&str>,
     cached_threads: &[String],
     active_turn: &mut Option<ActiveTurn>,
+    pending_approvals: &mut VecDeque<ToolApprovalRequestPayload>,
     last_ctrl_c: &mut Option<Instant>,
     pending_commit: &mut Vec<Line<'static>>,
     exiting: &mut bool,
@@ -1041,6 +1167,16 @@ async fn handle_key_event(
             cancel_active_turn(active_turn, client, ws_handle, chat_id, pending_commit, width);
             return KeyAction::default();
         }
+        if let Some(front) = pending_approvals.front() {
+            *last_ctrl_c = None;
+            send_cancel_async(
+                client.clone(),
+                ws_handle,
+                chat_id,
+                (!front.turn_id.is_empty()).then(|| front.turn_id.clone()),
+            );
+            return KeyAction::default();
+        }
         if !editor.is_empty() {
             *last_ctrl_c = None;
             editor.clear();
@@ -1073,6 +1209,15 @@ async fn handle_key_event(
             cancel_active_turn(active_turn, client, ws_handle, chat_id, pending_commit, width);
             return KeyAction::default();
         }
+        if let Some(front) = pending_approvals.front() {
+            send_cancel_async(
+                client.clone(),
+                ws_handle,
+                chat_id,
+                (!front.turn_id.is_empty()).then(|| front.turn_id.clone()),
+            );
+            return KeyAction::default();
+        }
         if popup_allowed && editor.active_completion(completion_sources).is_some() {
             editor.dismiss_popup();
             return KeyAction::default();
@@ -1081,6 +1226,35 @@ async fn handle_key_event(
     }
 
     *last_ctrl_c = None;
+
+    if !pending_approvals.is_empty() && editor.is_empty() && !ctrl && !alt && !shift {
+        let decision = match key.code {
+            KeyCode::Char('y' | 'Y') => Some(ApprovalDecision::AllowOnce),
+            KeyCode::Char('a' | 'A') => Some(ApprovalDecision::AllowSession),
+            KeyCode::Char('n' | 'N') => Some(ApprovalDecision::Deny),
+            _ => None,
+        };
+        if let Some(decision) = decision
+            && let Some(front) = pending_approvals.front()
+        {
+            if decision == ApprovalDecision::AllowSession && !front.allow_session_supported {
+                pending_commit.push(Line::from(Span::styled(
+                    "此命令不支持本会话放行，请按 y 允许一次或 n 拒绝。".to_string(),
+                    config.palette.yellow(),
+                )));
+                return KeyAction::default();
+            }
+            let req = DecideApprovalRequest {
+                chat_id: chat_id.to_string(),
+                approval_id: front.approval_id.clone(),
+                turn_id: (!front.turn_id.is_empty()).then(|| front.turn_id.clone()),
+                decision,
+                message: None,
+            };
+            spawn_approval_decision(client.clone(), req, cmd_tx.clone());
+            return KeyAction::default();
+        }
+    }
 
     match key.code {
         KeyCode::Enter if shift || alt => {
@@ -1193,7 +1367,10 @@ async fn handle_key_event(
             }
             if trimmed.starts_with('/') {
                 if active_turn.is_some()
-                    && !matches!(trimmed.split_whitespace().next(), Some("/thinking" | "/help"))
+                    && !matches!(
+                        trimmed.split_whitespace().next(),
+                        Some("/thinking" | "/help" | "/approve" | "/deny" | "/permission")
+                    )
                 {
                     pending_commit.push(Line::from(Span::styled(
                         "当前回复进行中，请先等待完成或输入 /stop / 按 Ctrl+C 取消。".to_string(),
@@ -1217,6 +1394,7 @@ async fn handle_key_event(
                         explicit_model,
                     ),
                     cached_threads: cached_threads.to_vec(),
+                    head_approval: pending_approvals.front().cloned(),
                 };
                 let cmd_line = trimmed.to_string();
                 let tx = cmd_tx.clone();
@@ -1386,6 +1564,7 @@ fn process_chat_event(
     bot_id: &str,
     min_event_seq: u64,
     active_turn: &mut Option<ActiveTurn>,
+    pending_approvals: &mut VecDeque<ToolApprovalRequestPayload>,
     last_reply_md: &mut Option<String>,
     active_model: &mut ModelSelection,
     explicit_provider: &mut Option<String>,
@@ -1400,6 +1579,34 @@ fn process_chat_event(
         return false;
     }
     if !event.chat_id.is_empty() && event.chat_id != chat_id {
+        return false;
+    }
+
+    if event.kind == "tool_approval_request" {
+        if let Ok(req) =
+            serde_json::from_value::<ToolApprovalRequestPayload>(event.payload.clone())
+        {
+            if !pending_approvals
+                .iter()
+                .any(|p| p.approval_id == req.approval_id)
+            {
+                pending_approvals.push_back(req);
+            }
+        }
+        return false;
+    }
+    if event.kind == "tool_approval_resolved" {
+        if let Ok(ev) =
+            serde_json::from_value::<ToolApprovalResolvedPayload>(event.payload.clone())
+        {
+            pending_approvals.retain(|p| p.approval_id != ev.approval_id);
+            let line = format_approval_resolved_line(&ev, palette);
+            if let Some(turn) = active_turn.as_mut() {
+                pending_commit.extend(turn.renderer.push_async_notice(vec![line]));
+            } else {
+                pending_commit.push(line);
+            }
+        }
         return false;
     }
 
@@ -1483,6 +1690,7 @@ fn redraw_frame<W: Write>(
     live_size: Option<(u16, u16)>,
     pending_commit: &mut Vec<Line<'static>>,
     active_turn: Option<&ActiveTurn>,
+    pending_approvals: &VecDeque<ToolApprovalRequestPayload>,
     editor: &InputEditor,
     completion_sources: &CompletionSources,
     display_model: &ModelSelection,
@@ -1500,6 +1708,7 @@ fn redraw_frame<W: Write>(
 
     let (vp, cursor) = build_viewport(
         active_turn,
+        pending_approvals,
         editor,
         completion_sources,
         display_model,
@@ -1529,6 +1738,7 @@ fn redraw_frame<W: Write>(
 #[allow(clippy::too_many_arguments)]
 fn build_viewport(
     active_turn: Option<&ActiveTurn>,
+    pending_approvals: &VecDeque<ToolApprovalRequestPayload>,
     editor: &InputEditor,
     completion_sources: &CompletionSources,
     display_model: &ModelSelection,
@@ -1553,26 +1763,41 @@ fn build_viewport(
 
     let mut lines: Vec<Line<'static>> = Vec::new();
 
+    let card_lines = if let Some(head) = pending_approvals.front() {
+        render_approval_card(
+            head,
+            pending_approvals.len(),
+            width,
+            above_budget.min(4),
+            palette,
+            now_epoch_ms(),
+        )
+    } else {
+        Vec::new()
+    };
+    let remaining_above = above_budget.saturating_sub(card_lines.len());
+
     if let Some(turn) = active_turn {
         lines.extend(
             turn.renderer
-                .render_live_lines(width, above_budget.min(8), now),
+                .render_live_lines(width, remaining_above.min(8), now),
         );
-    } else if running_cmd && above_budget > 0 {
+    } else if running_cmd && remaining_above > 0 {
         lines.push(Line::from(Span::styled(
             "⠋ 执行命令中…".to_string(),
             palette.dim(),
         )));
-    } else if above_budget > 0
+    } else if remaining_above > 0
         && let Some(comp) = editor.active_completion(completion_sources)
     {
         lines.extend(render_completion_popup(
             &comp,
             safe_w,
-            above_budget.min(6),
+            remaining_above.min(6),
             palette,
         ));
     }
+    lines.extend(card_lines);
 
     // Subtle divider line with right-aligned engine, WS indicator, and multiline scroll badge.
     let ws_badge = match ws_state {
@@ -1594,7 +1819,13 @@ fn build_viewport(
     } else {
         String::new()
     };
-    let status_badge = if active_turn.is_some() {
+    let status_badge = if let Some(head) = pending_approvals.front() {
+        if head.allow_session_supported {
+            format!(" Needs you · y/a/n 审批 · Esc 取消{line_tag} ")
+        } else {
+            format!(" Needs you · y/n 审批 · Esc 取消{line_tag} ")
+        }
+    } else if active_turn.is_some() {
         format!(
             " {} · Esc/Ctrl+C 取消{line_tag} ",
             display_model.engine_label()
@@ -1857,11 +2088,13 @@ mod tests {
             200,
             now,
         );
+        let empty_approvals = VecDeque::new();
         redraw_frame(
             &mut term,
             Some((200, 20)),
             &mut pending,
             Some(&turn),
+            &empty_approvals,
             &editor,
             &sources,
             &model,
@@ -1883,6 +2116,7 @@ mod tests {
             Some((161, 20)),
             &mut pending,
             Some(&turn),
+            &empty_approvals,
             &editor,
             &sources,
             &model,
@@ -1906,6 +2140,7 @@ mod tests {
             Some((161, 20)),
             &mut pending,
             Some(&turn),
+            &empty_approvals,
             &editor,
             &sources,
             &model,
@@ -1939,6 +2174,7 @@ mod tests {
             Some((161, 20)),
             &mut pending,
             None,
+            &empty_approvals,
             &editor,
             &sources,
             &model,
@@ -1987,8 +2223,10 @@ mod tests {
         editor.popup_next(&sources);
         editor.popup_next(&sources);
 
+        let empty_approvals = VecDeque::new();
         let (vp, cursor) = build_viewport(
             None,
+            &empty_approvals,
             &editor,
             &sources,
             &model,
@@ -2013,6 +2251,7 @@ mod tests {
         // Short terminal (`rows = 8`) compresses popup automatically to `max_total - dock = 5 - 2 = 3` rows.
         let (vp_short, _) = build_viewport(
             None,
+            &empty_approvals,
             &editor,
             &sources,
             &model,
@@ -2042,8 +2281,10 @@ mod tests {
         // Width 20 -> safe_w = 19, prompt = 5 (`you> `), input_avail = 14 (7 CJK chars per row).
         let mut editor = InputEditor::new();
         editor.insert_str("第一行\n第二行\n第三行\n第四行\n第五行");
+        let empty_approvals = VecDeque::new();
         let (vp, cursor) = build_viewport(
             None,
+            &empty_approvals,
             &editor,
             &sources,
             &model,
@@ -2097,12 +2338,14 @@ mod tests {
             reply_buf: String::new(),
         });
 
+        let mut approvals = VecDeque::new();
         process_chat_event(
             &mk(1, "delta", json!({"text": "```rs\nfn ok() {}\n```"})),
             "default",
             "main",
             0,
             &mut active_turn,
+            &mut approvals,
             &mut last_reply_md,
             &mut active_model,
             &mut explicit_provider,
@@ -2119,6 +2362,7 @@ mod tests {
             "main",
             0,
             &mut active_turn,
+            &mut approvals,
             &mut last_reply_md,
             &mut active_model,
             &mut explicit_provider,
@@ -2141,9 +2385,11 @@ mod tests {
         let mut editor = InputEditor::new();
         editor.insert_str("草稿内容");
 
+        let empty_approvals = VecDeque::new();
         for palette in [Palette::new(true), Palette::new(false)] {
             let (viewport, _) = build_viewport(
                 None,
+                &empty_approvals,
                 &editor,
                 &sources,
                 &model,
@@ -2215,6 +2461,7 @@ mod tests {
         let mut switching_thread = false;
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
 
+        let mut approvals = VecDeque::new();
         // 1. Ctrl+L requests local clear screen + header redraw while keeping editor & active_turn intact.
         let action = handle_key_event(
             KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
@@ -2223,6 +2470,7 @@ mod tests {
             Some("prev reply"),
             &[],
             &mut active_turn,
+            &mut approvals,
             &mut last_ctrl_c,
             &mut pending,
             &mut exiting,
@@ -2263,6 +2511,7 @@ mod tests {
             Some("prev reply"),
             &[],
             &mut active_turn,
+            &mut approvals,
             &mut last_ctrl_c,
             &mut pending,
             &mut exiting,
@@ -2307,6 +2556,7 @@ mod tests {
             None,
             &[],
             &mut active_turn,
+            &mut approvals,
             &mut last_ctrl_c,
             &mut pending,
             &mut exiting,
@@ -2451,6 +2701,7 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].seq, 13);
 
+        let mut approvals = VecDeque::new();
         // process_chat_event also directly enforces min_event_seq watermark.
         process_chat_event(
             &mk_notice(11, "must ignore"),
@@ -2458,6 +2709,7 @@ mod tests {
             "main",
             11,
             &mut active_turn,
+            &mut approvals,
             &mut last_reply_md,
             &mut active_model,
             &mut explicit_provider,
@@ -2476,6 +2728,7 @@ mod tests {
             "main",
             11,
             &mut active_turn,
+            &mut approvals,
             &mut last_reply_md,
             &mut active_model,
             &mut explicit_provider,
@@ -2591,6 +2844,7 @@ mod tests {
         let mut switching_thread = false;
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
 
+        let mut approvals = VecDeque::new();
         let action = handle_key_event(
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut editor,
@@ -2598,6 +2852,7 @@ mod tests {
             None,
             &[],
             &mut active_turn,
+            &mut approvals,
             &mut last_ctrl_c,
             &mut pending,
             &mut exiting,
@@ -2638,5 +2893,544 @@ mod tests {
 
         ws_handle.shutdown();
         server.abort();
+    }
+
+    fn sample_approval(id: &str, allow_session_supported: bool) -> ToolApprovalRequestPayload {
+        ToolApprovalRequestPayload {
+            approval_id: id.into(),
+            request_id: format!("req-{id}"),
+            chat_id: "default".into(),
+            turn_id: "t-app-1".into(),
+            tool_name: "Bash".into(),
+            display_name: "Bash".into(),
+            summary: "curl -sI https://example.com".into(),
+            description: Some("Check headers".into()),
+            decision_reason: None,
+            rule_key: allow_session_supported
+                .then(|| "Bash(curl -sI https://example.com)".to_string()),
+            allow_session_supported,
+            created_at: now_epoch_ms(),
+            expires_at: now_epoch_ms() + 120_000,
+        }
+    }
+
+    #[test]
+    fn osc_status_three_state_transitions() {
+        assert_eq!(compute_osc_status(false, false), OscStatus::Idle);
+        assert_eq!(compute_osc_status(false, false).as_str(), "idle");
+        assert_eq!(compute_osc_status(true, false), OscStatus::Working);
+        assert_eq!(compute_osc_status(true, false).as_str(), "working");
+        assert_eq!(compute_osc_status(true, true), OscStatus::Blocked);
+        assert_eq!(compute_osc_status(true, true).as_str(), "blocked");
+        assert_eq!(compute_osc_status(false, true), OscStatus::Blocked);
+    }
+
+    #[test]
+    fn viewport_approval_card_priority_queue_and_session_rule_visibility() {
+        let now = Instant::now();
+        let palette = Palette::new(false);
+        let sources = CompletionSources::default();
+        let model = ModelSelection {
+            provider: "claude".into(),
+            model: "sonnet".into(),
+            effort: String::new(),
+        };
+        let editor = InputEditor::new();
+        let mut turn = ActiveTurn {
+            client_msg_id: "m1".into(),
+            turn_id: Some("t-app-1".into()),
+            renderer: ActiveTurnRenderer::new(
+                palette,
+                ThinkingMode::Summary,
+                "claude".into(),
+                "sonnet".into(),
+                true,
+                now,
+            ),
+            cancelling: false,
+            reply_buf: String::new(),
+        };
+        turn.renderer.handle_event(
+            &ChatEventRecord {
+                seq: 1,
+                chat_id: "default".into(),
+                turn_id: Some("t-app-1".into()),
+                kind: "delta".into(),
+                payload: json!({"text": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8"}),
+                created_at: None,
+            },
+            100,
+            now,
+        );
+
+        let mut approvals = VecDeque::new();
+        approvals.push_back(sample_approval("a1", false));
+        approvals.push_back(sample_approval("a2", true));
+
+        let (vp, _cursor) = build_viewport(
+            Some(&turn),
+            &approvals,
+            &editor,
+            &sources,
+            &model,
+            &WsConnectionState::Connected,
+            ThinkingMode::Summary,
+            false,
+            100,
+            24,
+            palette,
+            now,
+        );
+        // Divider + 1 input row = 2 dock rows; above rows must remain <= 8 (max_total=12, dock=2, wait: above_budget = 10, turn live lines capped by remaining_above.min(8)).
+        let rendered = vp
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("(1/2)"), "expected queue count in:\n{rendered}");
+        assert!(rendered.contains("Needs you"), "expected Needs you badge in:\n{rendered}");
+        assert!(
+            !rendered.contains("[a] 本会话放行"),
+            "must hide [a] when allow_session_supported=false:\n{rendered}"
+        );
+        assert!(rendered.contains("y/n 审批"), "expected y/n badge:\n{rendered}");
+        // Verify approval card sits directly above the divider.
+        let divider_idx = vp
+            .iter()
+            .position(|l| l.to_string().contains("Needs you"))
+            .unwrap();
+        assert!(
+            vp[divider_idx - 1].to_string().contains("[y] 允许一次"),
+            "expected approval card directly above divider:\n{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_shortcuts_gate_on_empty_editor_modifiers_and_supported_flag() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (body_tx, mut body_rx) = mpsc::unbounded_channel::<String>();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let body_tx = body_tx.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                    let content_len = header_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_len {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let first_line = header_str.lines().next().unwrap_or("");
+                    if first_line.starts_with("POST /v1/chat/approvals/decide ") {
+                        let body =
+                            String::from_utf8_lossy(&raw[header_end..header_end + content_len])
+                                .into_owned();
+                        let _ = body_tx.send(body);
+                        let resp_body = r#"{"ok":true,"approval_id":"a1","decision":"allow_once","already_resolved":false}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let now = Instant::now();
+        let palette = Palette::new(false);
+        let endpoint = EndpointFile {
+            port,
+            token: "test-token".into(),
+            pid: 1,
+            generation: 1,
+        };
+        let client = DaemonClient::new(endpoint.clone()).unwrap();
+        let dedup = SeqDeduplicator::new("default", 0);
+        let (ws_handle, _ws_rx) = spawn_ws_client(PathBuf::from("/tmp"), endpoint, dedup);
+        let cfg = AppConfig {
+            chat_id: "default".into(),
+            repo_slug: "herdr-bot".into(),
+            cwd: PathBuf::from("/tmp"),
+            state_dir: PathBuf::from("/tmp"),
+            config_dir: PathBuf::from("/tmp"),
+            explicit_provider: None,
+            explicit_model: None,
+            palette,
+            poll_tty_size: false,
+        };
+        let sources = CompletionSources::default();
+        let model = ModelSelection::default();
+        let mut editor = InputEditor::new();
+        let mut active_turn = None;
+        let mut approvals = VecDeque::from([sample_approval("a1", false)]);
+        let mut last_ctrl_c = None;
+        let mut pending = Vec::new();
+        let mut exiting = false;
+        let mut running_cmd = false;
+        let mut switching_thread = false;
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+
+        // 1. Ctrl+A must NOT approve.
+        handle_key_event(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            &mut editor,
+            &sources,
+            None,
+            &[],
+            &mut active_turn,
+            &mut approvals,
+            &mut last_ctrl_c,
+            &mut pending,
+            &mut exiting,
+            &client,
+            &ws_handle,
+            "default",
+            "main",
+            "herdr-bot",
+            None,
+            &cfg,
+            &model,
+            &None,
+            &None,
+            ThinkingMode::Summary,
+            false,
+            false,
+            &mut running_cmd,
+            &mut switching_thread,
+            &cmd_tx,
+            80,
+            now,
+        )
+        .await;
+        assert!(body_rx.try_recv().is_err());
+
+        // 2. `a` on unsupported approval warns and does NOT send request.
+        handle_key_event(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &mut editor,
+            &sources,
+            None,
+            &[],
+            &mut active_turn,
+            &mut approvals,
+            &mut last_ctrl_c,
+            &mut pending,
+            &mut exiting,
+            &client,
+            &ws_handle,
+            "default",
+            "main",
+            "herdr-bot",
+            None,
+            &cfg,
+            &model,
+            &None,
+            &None,
+            ThinkingMode::Summary,
+            false,
+            false,
+            &mut running_cmd,
+            &mut switching_thread,
+            &cmd_tx,
+            80,
+            now,
+        )
+        .await;
+        assert!(pending.last().unwrap().to_string().contains("不支持本会话放行"));
+        assert!(body_rx.try_recv().is_err());
+
+        // 3. Non-empty editor inserts `y` instead of approving.
+        editor.insert_str("x");
+        handle_key_event(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &mut editor,
+            &sources,
+            None,
+            &[],
+            &mut active_turn,
+            &mut approvals,
+            &mut last_ctrl_c,
+            &mut pending,
+            &mut exiting,
+            &client,
+            &ws_handle,
+            "default",
+            "main",
+            "herdr-bot",
+            None,
+            &cfg,
+            &model,
+            &None,
+            &None,
+            ThinkingMode::Summary,
+            false,
+            false,
+            &mut running_cmd,
+            &mut switching_thread,
+            &cmd_tx,
+            80,
+            now,
+        )
+        .await;
+        assert_eq!(editor.text(), "xy");
+        assert!(body_rx.try_recv().is_err());
+
+        // 4. Empty editor + `y` without modifiers sends allow_once.
+        editor.clear();
+        handle_key_event(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &mut editor,
+            &sources,
+            None,
+            &[],
+            &mut active_turn,
+            &mut approvals,
+            &mut last_ctrl_c,
+            &mut pending,
+            &mut exiting,
+            &client,
+            &ws_handle,
+            "default",
+            "main",
+            "herdr-bot",
+            None,
+            &cfg,
+            &model,
+            &None,
+            &None,
+            ThinkingMode::Summary,
+            false,
+            false,
+            &mut running_cmd,
+            &mut switching_thread,
+            &cmd_tx,
+            80,
+            now,
+        )
+        .await;
+        let sent_raw = tokio::time::timeout(Duration::from_secs(3), body_rx.recv())
+            .await
+            .expect("timed out waiting for decide request")
+            .expect("missing decide body");
+        let sent_json: serde_json::Value = serde_json::from_str(&sent_raw).unwrap();
+        assert_eq!(sent_json["approval_id"], "a1");
+        assert_eq!(sent_json["decision"], "allow_once");
+
+        // 5. Supported approval + `a` sends allow_session; `n` sends deny.
+        approvals = VecDeque::from([sample_approval("a2", true)]);
+        handle_key_event(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &mut editor,
+            &sources,
+            None,
+            &[],
+            &mut active_turn,
+            &mut approvals,
+            &mut last_ctrl_c,
+            &mut pending,
+            &mut exiting,
+            &client,
+            &ws_handle,
+            "default",
+            "main",
+            "herdr-bot",
+            None,
+            &cfg,
+            &model,
+            &None,
+            &None,
+            ThinkingMode::Summary,
+            false,
+            false,
+            &mut running_cmd,
+            &mut switching_thread,
+            &cmd_tx,
+            80,
+            now,
+        )
+        .await;
+        let sent_raw2 = tokio::time::timeout(Duration::from_secs(3), body_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let sent_json2: serde_json::Value = serde_json::from_str(&sent_raw2).unwrap();
+        assert_eq!(sent_json2["approval_id"], "a2");
+        assert_eq!(sent_json2["decision"], "allow_session");
+
+        handle_key_event(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            &mut editor,
+            &sources,
+            None,
+            &[],
+            &mut active_turn,
+            &mut approvals,
+            &mut last_ctrl_c,
+            &mut pending,
+            &mut exiting,
+            &client,
+            &ws_handle,
+            "default",
+            "main",
+            "herdr-bot",
+            None,
+            &cfg,
+            &model,
+            &None,
+            &None,
+            ThinkingMode::Summary,
+            false,
+            false,
+            &mut running_cmd,
+            &mut switching_thread,
+            &cmd_tx,
+            80,
+            now,
+        )
+        .await;
+        let sent_raw3 = tokio::time::timeout(Duration::from_secs(3), body_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let sent_json3: serde_json::Value = serde_json::from_str(&sent_raw3).unwrap();
+        assert_eq!(sent_json3["approval_id"], "a2");
+        assert_eq!(sent_json3["decision"], "deny");
+
+        ws_handle.shutdown();
+        server.abort();
+    }
+
+    #[test]
+    fn process_chat_event_handles_approval_lifecycle_without_active_turn() {
+        let now = Instant::now();
+        let palette = Palette::new(false);
+        let mut active_turn = None;
+        let mut approvals = VecDeque::new();
+        let mut last_reply_md = None;
+        let mut active_model = ModelSelection::default();
+        let mut explicit_provider = None;
+        let mut explicit_model = None;
+        let mut established = false;
+        let mut pending = Vec::new();
+
+        let req_ev = ChatEventRecord {
+            seq: 1,
+            chat_id: "default".into(),
+            turn_id: Some("t1".into()),
+            kind: "tool_approval_request".into(),
+            payload: serde_json::to_value(sample_approval("a1", true)).unwrap(),
+            created_at: None,
+        };
+        process_chat_event(
+            &req_ev,
+            "default",
+            "main",
+            0,
+            &mut active_turn,
+            &mut approvals,
+            &mut last_reply_md,
+            &mut active_model,
+            &mut explicit_provider,
+            &mut explicit_model,
+            &mut established,
+            &mut pending,
+            80,
+            palette,
+            now,
+        );
+        // Duplicate seq/approval_id is ignored.
+        let mut dup_ev = req_ev.clone();
+        dup_ev.seq = 2;
+        process_chat_event(
+            &dup_ev,
+            "default",
+            "main",
+            0,
+            &mut active_turn,
+            &mut approvals,
+            &mut last_reply_md,
+            &mut active_model,
+            &mut explicit_provider,
+            &mut explicit_model,
+            &mut established,
+            &mut pending,
+            80,
+            palette,
+            now,
+        );
+        assert_eq!(approvals.len(), 1);
+
+        let res_ev = ChatEventRecord {
+            seq: 3,
+            chat_id: "default".into(),
+            turn_id: Some("t1".into()),
+            kind: "tool_approval_resolved".into(),
+            payload: json!({
+                "approval_id": "a1",
+                "request_id": "req-a1",
+                "chat_id": "default",
+                "turn_id": "t1",
+                "tool_name": "Bash",
+                "summary": "curl -sI https://example.com",
+                "decision": "allow_once",
+                "reason": "user",
+                "rule_key": "Bash(curl -sI https://example.com)"
+            }),
+            created_at: None,
+        };
+        process_chat_event(
+            &res_ev,
+            "default",
+            "main",
+            0,
+            &mut active_turn,
+            &mut approvals,
+            &mut last_reply_md,
+            &mut active_model,
+            &mut explicit_provider,
+            &mut explicit_model,
+            &mut established,
+            &mut pending,
+            80,
+            palette,
+            now,
+        );
+        assert!(approvals.is_empty());
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].to_string().contains('✓'));
     }
 }

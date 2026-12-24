@@ -1,5 +1,6 @@
 import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { stripVTControlCharacters } from "node:util";
+import type { PermissionMode } from "../core/config.ts";
 import { findExecutableInPath, type ResolvedCliLaunch } from "../core/herdr-agents.ts";
 import { resolveEffectiveEffort, type ModelEffort } from "../core/model-effort.ts";
 import { redactText } from "../core/redact.ts";
@@ -21,6 +22,7 @@ export interface ClaudeStreamJsonOptions extends CliModelOptions {
   readonly strictMcp?: boolean; readonly extraArgs?: readonly string[];
   readonly providerId?: string; readonly mcpConfigPath?: string;
   readonly extraAllowedTools?: readonly string[];
+  readonly permissionMode?: PermissionMode;
 }
 
 export function buildFollowUpPromptBody(request: ModelStreamRequest): string {
@@ -127,12 +129,14 @@ function effortArgs(provider: "claude" | "claude-carbon" | "agy", effort: ModelE
 
 const BASE_CLAUDE_MCP_ALLOWED_TOOLS = ["Read", "Glob", "Grep", "mcp__herdr-bot__*"] as const;
 
-function claudeToolArgs(mcpConfig: string | undefined, extraAllowedTools: readonly string[] = []): readonly string[] {
+function claudeToolArgs(mcpConfig: string | undefined, extraAllowedTools: readonly string[] = [],
+  permissionMode: PermissionMode = "none"): readonly string[] {
   const extra = [...new Set(extraAllowedTools.map((rule) => rule.replace(/^ +| +$/g, "")).filter(Boolean))];
   if (mcpConfig) {
     const merged = new Set([...BASE_CLAUDE_MCP_ALLOWED_TOOLS, ...extra]);
     return ["--mcp-config", mcpConfig, "--allowedTools", [...merged].join(",")];
   }
+  if (permissionMode === "ask") return extra.length ? ["--allowedTools", extra.join(",")] : [];
   if (extra.length === 0) return ["--tools", ""];
 
   const builtinNames = new Set<string>();
@@ -146,9 +150,10 @@ function claudeToolArgs(mcpConfig: string | undefined, extraAllowedTools: readon
 export function claudeStreamArgs(model: string, frozenPrefix: string, options: ClaudeStreamJsonOptions, effort?: ModelEffort): readonly string[] {
   const path = options.mcpConfigPath;
   const mcpConfig = path && existsSync(path) ? path : undefined;
+  const prompts = options.permissionMode === "ask" ? ["host", "--permission-prompt-tool", "stdio"] : ["none"];
   return [
-    ...STREAM_JSON_ARGS, "--verbose", "--include-partial-messages", "--permission-prompts", "none",
-    ...claudeToolArgs(mcpConfig, options.extraAllowedTools),
+    ...STREAM_JSON_ARGS, "--verbose", "--include-partial-messages", "--permission-prompts", ...prompts,
+    ...claudeToolArgs(mcpConfig, options.extraAllowedTools, options.permissionMode),
     "--no-session-persistence", "--settings", '{"disableAllHooks":true}',
     ...(options.strictMcp === false ? [] : ["--strict-mcp-config"]),
     ...(model ? ["--model", model] : []),
@@ -357,6 +362,7 @@ export class ClaudeStreamJsonModelProvider implements ModelProvider {
   }
 
   stream(request: ModelStreamRequest, signal?: AbortSignal): AsyncIterable<ModelStreamChunk> {
+    if (this.options.permissionMode === "ask") throw new Error(this.id + ": ask mode requires an interactive CLI session");
     const args = claudeStreamArgs(request.model ?? "", request.frozenPrefix, this.options, request.effort);
     return streamCli(this.id, this.options.launch ?? this.options.binary ?? "claude", args, streamJsonInput(buildClaudePromptBody(request)),
       streamJsonParser(this.id, this.options.secrets), this.options, signal);

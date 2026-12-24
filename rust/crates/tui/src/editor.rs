@@ -37,6 +37,9 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/effort", "/effort <low|medium|high|xhigh|max|default>"),
     ("/dispatch", "/dispatch [agent] <repo_or_path> <task...>"),
     ("/thinking", "/thinking [summary|on|off]"),
+    ("/approve", "/approve [once|session]"),
+    ("/deny", "/deny [reason...]"),
+    ("/permission", "/permission [ask|none]"),
     ("/threads", "/threads [all] — List threads for this bot"),
     ("/switch", "/switch <chat_id|#N> — Switch to another thread"),
     (
@@ -72,6 +75,9 @@ const COMMANDS_WITH_ARGS: &[&str] = &[
     "/effort",
     "/dispatch",
     "/thinking",
+    "/approve",
+    "/deny",
+    "/permission",
     "/threads",
     "/switch",
     "/copy",
@@ -751,6 +757,14 @@ fn compute_completion(
                 "隐藏思考预览，仅保留进度".to_string(),
                 false,
             ),
+        ],
+        "/approve" if arg_index == 0 => vec![
+            ("once".to_string(), "仅允许当前请求一次（默认）".to_string(), false),
+            ("session".to_string(), "本会话按规则自动放行".to_string(), false),
+        ],
+        "/permission" if arg_index == 0 => vec![
+            ("ask".to_string(), "启用工具交互审批（仅 main / Claude）".to_string(), false),
+            ("none".to_string(), "关闭审批，仅使用免审白名单".to_string(), false),
         ],
         "/copy" if arg_index == 0 => vec![
             (

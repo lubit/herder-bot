@@ -5,11 +5,13 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { ToolAuthorizer } from "../core/bot-context.ts";
+import type { TurnKind } from "../core/bot-context.ts";
 import type { BotDescriptor } from "../core/bot-registry.ts";
 import {
   botCliEnvironment, collectRuntimeSecrets, mergeModelSelectionPatch, modelConfigSchema, ModelProviderIdSchema,
   ModelSelectionPatchSchema, normalizeProviderId, parseBotSettings, readBotFileBytes, resolveGatewayConfig, resolveModelConfig,
   type BotConfig, type ModelConfig, type ModelProviderId, type ModelSelection, type ModelSelectionPatchInput, type ResolvedGatewayConfig,
+  type PermissionMode, type PermissionSettings,
 } from "../core/config.ts";
 import {
   BUILTIN_CLI_AGENT_IDS, BUILTIN_CLI_PROTOCOLS, computeLaunchSignature, discoverHerdrAgents, isBuiltinCliAgentId,
@@ -24,7 +26,7 @@ import {
   buildFollowUpPromptBody, ClaudeStreamJsonModelProvider, claudeStreamArgs, CodexExecJsonModelProvider, streamJsonInput, streamJsonParser,
   type ClaudeStreamJsonOptions,
 } from "./cli-adapters.ts";
-import { errorMessage, PersistentCliPool, type CliProcessOptions, type PersistentSessionSpec } from "./cli-session-pool.ts";
+import { errorMessage, PersistentCliPool, type CliProcessOptions, type PersistentSessionSpec, type PersistentStreamRequest } from "./cli-session-pool.ts";
 import type { ModelProvider, ModelStreamChunk, ModelStreamRequest, SendChatRequest } from "./contracts.ts";
 import { GatewayStreamModelProvider, type GatewayToolContext } from "./gateway-provider.ts";
 import { GeminiStreamJsonModelProvider } from "./gemini-provider.ts";
@@ -108,10 +110,14 @@ function hashSha256(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex").slice(0, 16);
 }
 
-type CliPermissions = Required<Pick<ClaudeStreamJsonOptions, "strictMcp" | "extraAllowedTools">>;
+type CliPermissions = Required<Pick<ClaudeStreamJsonOptions, "strictMcp" | "extraAllowedTools" | "permissionMode">>;
 
-function computePermissionScopeHash({ strictMcp, extraAllowedTools }: CliPermissions, descriptor?: BotDescriptor): string {
-  if (!descriptor && strictMcp && extraAllowedTools.length === 0) return "";
+export function effectivePermissionMode(botId: string, turnKind: TurnKind | undefined, provider: string, configured: PermissionMode): PermissionMode {
+  return botId === "main" && turnKind === "user" && (provider === "claude" || provider === "claude-carbon") ? configured : "none";
+}
+
+function computePermissionScopeHash({ strictMcp, extraAllowedTools, permissionMode }: CliPermissions, descriptor?: BotDescriptor): string {
+  if (!descriptor && strictMcp && extraAllowedTools.length === 0 && permissionMode === "none") return "";
   return hashSha256(JSON.stringify({
     allowedRepos: descriptor?.allowedRepos ?? null,
     allowedTools: descriptor?.allowedTools ?? null,
@@ -119,6 +125,7 @@ function computePermissionScopeHash({ strictMcp, extraAllowedTools }: CliPermiss
     canDelegateTo: descriptor?.canDelegateTo,
     extraAllowedTools,
     home: descriptor?.home,
+    permissionMode,
     strictMcp,
   }));
 }
@@ -186,6 +193,7 @@ export class ProviderRegistry {
   private customDefaultProvider?: string;
   private readonly botId: string;
   private cliPermissions: CliPermissions;
+  private approvalTimeoutMs: number;
   private readonly cliEnv?: NodeJS.ProcessEnv;
   private readonly envModelOverride: boolean;
   private readonly modelConfigPath?: string;
@@ -206,7 +214,9 @@ export class ProviderRegistry {
     this.cliPermissions = {
       strictMcp: config.strict_mcp,
       extraAllowedTools: this.botId === "main" ? config.extra_allowed_tools : [],
+      permissionMode: this.botId === "main" ? config.permission_mode : "none",
     };
+    this.approvalTimeoutMs = config.approval_timeout_ms;
     this.cliEnv = this.botId === "main" ? options.env : botCliEnvironment({
       botId: this.botId, home: options.botDescriptor?.home ?? options.cwd, bot: { model: config },
     }, options.env ?? {});
@@ -241,6 +251,38 @@ export class ProviderRegistry {
   activeSelection(): ModelSelection {
     this.refreshModelSettings();
     return this.active;
+  }
+
+  permissionSettings(): PermissionSettings {
+    this.refreshModelSettings();
+    if (this.modelConfigError) throw this.modelConfigError;
+    return {
+      permission_mode: this.cliPermissions.permissionMode,
+      approval_timeout_ms: this.approvalTimeoutMs,
+      extra_allowed_tools: this.cliPermissions.extraAllowedTools,
+    };
+  }
+
+  reloadPermissionSettings(model: ModelConfig): void {
+    if (this.modelConfigPath) this.refreshModelSettings();
+    else this.applyCliPermissions(model);
+  }
+
+  allowsInteractiveApproval(): boolean {
+    this.refreshModelSettings();
+    return !this.modelConfigError && this.cliPermissions.permissionMode === "ask";
+  }
+
+  invalidateApprovalSessions(): void { this.pool?.invalidateApprovalSessions(); }
+
+  private applyCliPermissions(model: ModelConfig): void {
+    const previous = this.cliPermissions.permissionMode;
+    this.cliPermissions = {
+      strictMcp: model.strict_mcp, extraAllowedTools: this.botId === "main" ? model.extra_allowed_tools : [],
+      permissionMode: this.botId === "main" ? model.permission_mode : "none",
+    };
+    this.approvalTimeoutMs = model.approval_timeout_ms;
+    if (previous === "ask" && this.cliPermissions.permissionMode === "none") this.invalidateApprovalSessions();
   }
 
   catalog(): ModelCatalog {
@@ -325,7 +367,7 @@ export class ProviderRegistry {
       }
       this.diskSelection = { ...selection, by_agent };
       this.turnTimeoutMs = model.timeout_ms;
-      this.cliPermissions = { strictMcp: model.strict_mcp, extraAllowedTools: model.extra_allowed_tools };
+      this.applyCliPermissions(model);
       this.modelConfigError = undefined;
     } catch (error) {
       // Keep the current selection visible, but never launch or reuse Claude with stale permissions.
@@ -401,7 +443,7 @@ export class ProviderRegistry {
     if (!cli?.launch) return;
     const engine = cliEngine(cli);
     if (engine === "gemini" || this.currentCliConfigError(engine)) return;
-    this.pool.warm(input.chatId, this.sessionSpec(cli.id, cli.launch, model, effort, input), onlyIfMissing);
+    this.pool.warm(input.chatId, this.sessionSpec(cli.id, cli.launch, model, effort, input, "user"), onlyIfMissing);
   }
 
   closeChat(chatId: string): void { this.pool?.closeChat(chatId, this.botId); }
@@ -417,19 +459,21 @@ export class ProviderRegistry {
     if (error) throw error;
   }
 
-  private cliOptions(engine: BuiltinCliAgentId, launch: ResolvedCliLaunch): ClaudeStreamJsonOptions & CliPermissions {
+  private cliOptions(engine: BuiltinCliAgentId, launch: ResolvedCliLaunch, turnKind?: TurnKind): ClaudeStreamJsonOptions & CliPermissions {
     const env = launch.envOverrides ? { ...this.cliEnv, ...launch.envOverrides } : this.cliEnv;
     return {
       botId: this.botId, cwd: this.options.cwd, secrets: this.options.secrets, providerId: engine,
       mcpConfigPath: this.options.mcpConfigPath, ...this.cliPermissions,
+      permissionMode: effectivePermissionMode(this.botId, turnKind, engine, this.cliPermissions.permissionMode),
       env: engine === "claude-carbon" ? carbonEnv(env, this.botId) : env,
     };
   }
 
   private sessionSpec(id: BuiltinCliAgentId, launch: ResolvedCliLaunch, model: string, effort: ModelEffort,
-    { frozenPrefix, prefixHash, contextEpoch, scopeRepo }: Pick<WarmSessionInput, "frozenPrefix" | "prefixHash" | "contextEpoch" | "scopeRepo">): PersistentSessionSpec {
+    { frozenPrefix, prefixHash, contextEpoch, scopeRepo }: Pick<WarmSessionInput, "frozenPrefix" | "prefixHash" | "contextEpoch" | "scopeRepo">,
+    turnKind?: TurnKind): PersistentSessionSpec {
     const engine = cliEngine({ id, launch });
-    const options = this.cliOptions(engine, launch);
+    const options = this.cliOptions(engine, launch, turnKind);
     const base = {
       ...options, binary: launch.command, argvPrefix: launch.argvPrefix, launchSignature: launch.launchSignature,
       key: JSON.stringify([id, contextEpoch ?? 1, scopeRepo ?? null]), model, effort, prefixHash,
@@ -444,34 +488,39 @@ export class ProviderRegistry {
       formatInput: (req, first) => agyStreamJsonInput((first ? req.frozenPrefix + "\n\n" : "") + formatInput(req, first)),
     };
     return { kind: "ndjson", provider: engine, ...base,
+      ...(options.permissionMode === "ask" ? { approval: {
+        timeoutMs: this.approvalTimeoutMs, enabled: () => this.allowsInteractiveApproval(),
+      } } : {}),
       args: claudeStreamArgs(model, frozenPrefix, options, effort), createParser: () => streamJsonParser(engine, options.secrets),
       formatInput: (req, first) => streamJsonInput(formatInput(req, first)) };
   }
 
   private cliAdapter(id: BuiltinCliAgentId, launch: ResolvedCliLaunch): ModelProvider {
     const engine = cliEngine({ id, launch });
-    const options = () => {
+    const options = (turnKind?: TurnKind) => {
       this.checkCliConfig(engine);
-      return { ...this.cliOptions(engine, launch), launch: { ...launch, envOverrides: undefined } };
+      return { ...this.cliOptions(engine, launch, turnKind), launch: { ...launch, envOverrides: undefined } };
     };
     if (engine === "gemini") return new GeminiStreamJsonModelProvider(options());
     const pool = this.pool;
     const registry = this;
     if (pool && id !== "gemini") return {
-      id: engine, persistentSession: true, async *stream(request, signal) {
+      id: engine, persistentSession: true, async *stream(request: PersistentStreamRequest, signal) {
         signal?.throwIfAborted();
         registry.checkCliConfig(engine);
-        const spec = registry.sessionSpec(id, launch, request.model ?? "", request.effort ?? "", request);
+        const turnKind = request.botContext?.botId === registry.botId ? request.botContext.turnKind : undefined;
+        const spec = registry.sessionSpec(id, launch, request.model ?? "", request.effort ?? "", request, turnKind);
         yield* pool.stream(request.chatId, spec, request, signal);
       },
     };
     if (engine === "codex") return new CodexExecJsonModelProvider(options());
     if (engine === "agy") return new AgyStreamJsonModelProvider(options());
     return {
-      id: engine, async *stream(request, signal) {
+      id: engine, async *stream(request: PersistentStreamRequest, signal) {
         signal?.throwIfAborted();
         // A selected adapter can sit in the queue while its authorization changes.
-        yield* new ClaudeStreamJsonModelProvider(options()).stream(request, signal);
+        const turnKind = request.botContext?.botId === registry.botId ? request.botContext.turnKind : undefined;
+        yield* new ClaudeStreamJsonModelProvider(options(turnKind)).stream(request, signal);
       },
     };
   }

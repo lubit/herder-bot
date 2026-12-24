@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { readBotFile, readBotFileBytes } from "../core/config.ts";
+import { readBotFile, readBotFileBytes, readBotSettings, writePermissionMode, type PermissionMode, type PermissionSettings } from "../core/config.ts";
 import { redactText } from "../core/redact.ts";
 import type { RepositoryScope } from "../core/repo-id.ts";
 import { verifiedMemoryMarkdown } from "../memory/compiler.ts";
@@ -11,6 +11,7 @@ import { readPublishedRevision } from "../memory/git-publication.ts";
 import { searchMemory } from "../memory/search.ts";
 import { MAX_SUMMARY_ATTEMPTS, SqliteRunStore } from "../worker/run-store.ts";
 import type { InboundHub } from "./channel.ts";
+import { ApprovalBroker, type ApprovalListener } from "./approval-broker.ts";
 import type { PersistentStreamRequest } from "./cli-session-pool.ts";
 import {
   SendChatRequestSchema,
@@ -21,6 +22,7 @@ import {
   type ChatStore,
   type ChatTurnRecord,
   type ContextRef,
+  type DecideApprovalRequest,
   type ConversationMessage,
   type FrozenPrefixSnapshot,
   type MemoryRecallProvider,
@@ -282,6 +284,7 @@ async function runUntilAbort<T>(signal: AbortSignal, run: () => Promise<T>): Pro
 
 export class BrainEngine {
   readonly providers: ProviderRegistry;
+  private readonly approvals: ApprovalBroker;
   private readonly store: ChatStore;
   private readonly hub: InboundHub;
   private readonly promptFiles: PromptFilesProvider;
@@ -296,7 +299,8 @@ export class BrainEngine {
   constructor(private readonly options: BrainEngineOptions) {
     this.store = options.store;
     this.hub = options.hub;
-    this.providers = options.providerRegistry ?? new ProviderRegistry(undefined, { modelProvider: options.modelProvider });
+    this.providers = options.providerRegistry ?? new ProviderRegistry(undefined, { modelProvider: options.modelProvider, botId: options.botId });
+    this.approvals = new ApprovalBroker(options.secrets);
     this.promptFiles = options.promptFiles ?? new FileSystemPromptFilesProvider();
     this.prefixDb = this.store instanceof SqliteChatStore ? this.store.db : this.promptFiles.compiledDatabase ?? options.db;
     this.memoryRecall = options.memoryRecall ?? new NoopMemoryRecallProvider();
@@ -347,6 +351,32 @@ export class BrainEngine {
     this.frozenPrefixCache.delete(chatId);
     this.providers.closeChat(chatId);
     return result;
+  }
+
+  listApprovals(chatId: string) {
+    return { ok: true, chat_id: chatId, last_seq: this.store.latestEventSeq(chatId), approvals: this.approvals.list(chatId) };
+  }
+
+  decideApproval(input: DecideApprovalRequest) {
+    return this.approvals.decide(input, () => {
+      const enabled = this.providers.allowsInteractiveApproval();
+      if (!enabled) this.providers.invalidateApprovalSessions();
+      return enabled;
+    });
+  }
+
+  permissionSettings(botDir?: string): PermissionSettings {
+    return botDir ? readBotSettings(botDir, this.options.botId ?? "main").model : this.providers.permissionSettings();
+  }
+
+  setPermissionMode(botDir: string, mode: PermissionMode): PermissionSettings {
+    const model = writePermissionMode(botDir, mode, this.options.botId ?? "main");
+    this.providers.reloadPermissionSettings(model);
+    if (mode === "none") {
+      this.approvals.downgrade();
+      this.providers.invalidateApprovalSessions();
+    }
+    return model;
   }
 
   private isCurrentPrefix(prefix: FrozenPrefixSnapshot): boolean {
@@ -441,7 +471,7 @@ export class BrainEngine {
     if (!task || task.turn.turn_kind !== "user" || task.chat.chat_id !== chatId || task.controller.signal.aborted) return null;
     const id = task.turn.turn_id;
     const status = this.store.getTurn(id)?.status;
-    if (status !== "queued" && status !== "running") return null;
+    if (status !== "queued" && status !== "running" && status !== "needs_you") return null;
 
     const error = new TurnCancelledError("Turn cancelled");
     task.controller.abort(error);
@@ -467,7 +497,7 @@ export class BrainEngine {
 
   recoverInterruptedTurns(): number {
     const turns = this.options.db?.query<ChatTurnRecord>(
-      "SELECT t.* FROM chat_turns t JOIN chats c USING(chat_id) WHERE t.status IN ('queued', 'running') AND t.turn_kind = 'user' "
+      "SELECT t.* FROM chat_turns t JOIN chats c USING(chat_id) WHERE t.status IN ('queued', 'running', 'needs_you') AND t.turn_kind = 'user' "
       + "AND (? IS NULL OR c.bot_id = ?)",
     ).all(this.options.botId ?? null, this.options.botId ?? null) ?? [];
     return this.interruptUsers(turns.filter((turn) => !this.pending.has(turn.turn_id)));
@@ -519,6 +549,10 @@ export class BrainEngine {
 
   private deliverEvent(channel: string, event: ChatEventRecord): void {
     const { chat_id } = event;
+    if (event.kind === "tool_approval_request" || event.kind === "tool_approval_resolved") {
+      void this.hub.deliver({ channel: "herdr_local", chat_id, event }).catch(() => undefined);
+      return;
+    }
     // The hub already falls back to Herdr for channels without their own adapter.
     if (channel !== "herdr_local" && this.hub.getAdapter(channel)) {
       void this.hub.deliver({ channel: "herdr_local", chat_id, event }).catch(() => undefined);
@@ -635,9 +669,10 @@ export class BrainEngine {
     let thinkingSource: ThinkingSource | undefined;
     let thinkingTimer: ReturnType<typeof setTimeout> | undefined;
     let outcome: TurnOutcome;
+    let waitingForApproval = false;
 
     const emitStatus = (firstReplyMs?: number) => this.emitEvent(task, "turn_status", {
-      status: "running", phase: currentPhase, provider: activeProvider, model,
+      status: waitingForApproval ? "needs_you" : "running", phase: waitingForApproval ? "approval" : currentPhase, provider: activeProvider, model,
       ...(currentPhase === "recalling" ? {} : { recalled_count: recalledCount }),
       ...(sessionState === undefined ? {} : { session_state: sessionState, session_reused: sessionReused }),
       ...(sessionReason === undefined ? {} : { session_reason: sessionReason }),
@@ -652,6 +687,13 @@ export class BrainEngine {
       const index = thinkingParts.length;
       thinkingParts.push(text);
       this.emitEvent(task, "thinking_delta", { text, index, ...(thinkingSource ? { source: thinkingSource } : {}) });
+    };
+    const notifyApproval: ApprovalListener = ({ kind, payload }, waiting) => {
+      const changed = waiting !== waitingForApproval;
+      waitingForApproval = waiting;
+      if (changed && !signal.aborted) this.store.updateTurnStatus(turn.turn_id, waiting ? "needs_you" : "running");
+      this.emitEvent(task, kind, payload);
+      if (changed && !signal.aborted) emitStatus();
     };
 
     const timer = timeoutMs !== null && timeoutMs > 0
@@ -682,6 +724,7 @@ export class BrainEngine {
           ...(summary ? { history: [], historyTurnIds: [] } : this.buildHistory(turn.chat_id, turn.turn_id)),
           userText, contextRefs, recalledMemories,
           botContext: { botId: task.chat.bot_id, chatId: turn.chat_id, turnId: turn.turn_id, turnKind: turn.turn_kind, principal: "bot" },
+          approvals: { broker: this.approvals, notify: notifyApproval },
         };
       });
       signal.throwIfAborted();

@@ -4,6 +4,7 @@ import type { BotContext } from "../core/bot-context.ts";
 import { resolveEffectiveEffort, type ModelEffort } from "../core/model-effort.ts";
 import { redactText } from "../core/redact.ts";
 import { CHAT_HISTORY_TURN_LIMIT, type ModelStreamChunk, type ModelStreamRequest, type ThinkingSource } from "./contracts.ts";
+import type { ApprovalBroker, ApprovalListener } from "./approval-broker.ts";
 
 import { asObject, asText, JsonLineProcess, type CliProcessOptions, type JsonObject } from "./cli-process.ts";
 
@@ -20,6 +21,7 @@ export type FrameParserFactory = () => (frame: JsonObject) => ParsedFrame | unde
 export interface PersistentStreamRequest extends ModelStreamRequest {
   readonly previousTurnId?: string | null;
   readonly botContext?: BotContext;
+  readonly approvals?: { readonly broker: ApprovalBroker; readonly notify: ApprovalListener };
 }
 
 interface SessionSpec extends CliProcessOptions {
@@ -40,6 +42,7 @@ export interface NdjsonSessionSpec extends SessionSpec {
   readonly kind: "ndjson";
   readonly args: readonly string[];
   readonly createParser: FrameParserFactory;
+  readonly approval?: { readonly timeoutMs: number; readonly enabled: () => boolean };
 }
 
 export interface CodexAppServerSpec extends SessionSpec {
@@ -68,6 +71,8 @@ interface PoolEntry {
   readonly sessionKey: string;
   readonly transient: boolean;
   readonly proc: JsonLineProcess;
+  readonly approvalRules?: Set<string>;
+  retiring: boolean;
   busy: boolean;
   turnsCompleted: number;
   expectedHistoryLen: number;
@@ -219,6 +224,16 @@ export class PersistentCliPool {
     for (const slot of [...this.entries.keys()]) this.evict(slot);
   }
 
+  invalidateApprovalSessions(): void {
+    for (const entry of this.entries.values()) {
+      if (!entry.approvalRules) continue;
+      entry.approvalRules.clear();
+      // A busy child can finish its reply after receiving the pending denials.
+      entry.retiring = true;
+      if (!entry.busy) this.evictIfCurrent(entry);
+    }
+  }
+
   async *stream(chatId: string, spec: PersistentSessionSpec, request: PersistentStreamRequest, signal?: AbortSignal): AsyncIterable<ModelStreamChunk> {
     signal?.throwIfAborted();
     const transient = request.botContext !== undefined && request.botContext.turnKind !== "user";
@@ -234,7 +249,7 @@ export class PersistentCliPool {
         : existing.expectedTurnIds === undefined && (request.previousTurnId === undefined
           ? request.history.length === existing.expectedHistoryLen : request.previousTurnId === existing.lastTurnId));
       const effortMatches = effort !== "" || !existing?.codexEffortSent;
-      const canReuse = existing && existing.sessionKey === key && existing.proc.alive && !existing.busy
+      const canReuse = existing && existing.sessionKey === key && existing.proc.alive && !existing.busy && !existing.retiring
         && (existing.turnsCompleted === 0 || historyMatches) && effortMatches;
       const reason = attempt > 0 ? "pre_submit_failure" : !canReuse && existing
         ? existing.proc.alive ? "session_context_changed" : "process_exited" : undefined;
@@ -286,7 +301,7 @@ export class PersistentCliPool {
           : entry.proc.formatError(spec.provider, error, spec.secrets);
       } finally {
         entry.busy = false;
-        if (!transient && completed && entry.proc.alive && this.isCurrent(entry)) {
+        if (!transient && completed && entry.proc.alive && this.isCurrent(entry) && !entry.retiring) {
           this.touchIdle(entry);
         } else {
           this.evictIfCurrent(entry);
@@ -300,7 +315,9 @@ export class PersistentCliPool {
     const protocolArgs = spec.kind === "codex-app-server" ? ["app-server"] : spec.args;
     const proc = new JsonLineProcess(spec.binary, [...(spec.argvPrefix ?? []), ...protocolArgs], spec);
     const entry: PoolEntry = {
-      slot, sessionKey: key, generation: ++this.nextGeneration, transient, proc, busy: false, turnsCompleted: 0, expectedHistoryLen: 0,
+      slot, sessionKey: key, generation: ++this.nextGeneration, transient, proc,
+      approvalRules: spec.kind === "ndjson" && spec.approval ? new Set() : undefined,
+      retiring: false, busy: false, turnsCompleted: 0, expectedHistoryLen: 0,
       lastUsedAt: Date.now(), lastModel: "", idleTimer: null, nextRpcId: 1,
     };
     this.entries.set(slot, entry);
@@ -364,14 +381,56 @@ export class PersistentCliPool {
   private async *runNdjsonTurn(
     entry: PoolEntry,
     spec: NdjsonSessionSpec,
-    request: ModelStreamRequest,
+    request: PersistentStreamRequest,
     submit: (line: string) => void,
     announceReady: boolean,
     signal?: AbortSignal,
   ): AsyncIterable<ModelStreamChunk> {
     const parser = spec.createParser();
+    const { approvals, chatId, turnId } = request;
+    const { approval } = spec;
+    const rules = entry.approvalRules;
+    const handled = new Set<string>();
+    let active = true;
+    const respond = (requestId: string, response: JsonObject) => {
+      if (!active || signal?.aborted || !this.isCurrent(entry) || !entry.proc.alive) return false;
+      try {
+        // Node queues full writes on this child's stdin in invocation order.
+        entry.proc.writeLine(JSON.stringify({ type: "control_response", response: {
+          subtype: "success", request_id: requestId, response,
+        } }));
+        return true;
+      } catch { return false; }
+    };
+    const handleControl = (frame: JsonObject, warming = false) => {
+      if (frame.type !== "control_request") return false;
+      const requestId = asText(frame.request_id);
+      if (!requestId) throw new Error("CLI control request has no request_id");
+      if (handled.has(requestId)) return true;
+      if (handled.size >= 1024) throw new Error("Too many CLI control requests in one turn");
+      handled.add(requestId);
+      const control = asObject(frame.request);
+      const toolName = asText(control?.tool_name);
+      if (!warming && control?.subtype === "can_use_tool" && toolName
+        && approvals && rules && approval && !entry.retiring && approval.enabled()) {
+        const input = control.input === undefined ? {} : control.input;
+        approvals.broker.request({
+          requestId, toolName, input, displayName: asText(control.display_name),
+          description: asText(control.description), decisionReason: asText(control.decision_reason),
+        }, {
+          chatId, turnId, timeoutMs: approval.timeoutMs, rules, notify: approvals.notify,
+          respond: (decision, message) => respond(requestId, decision === "deny"
+            ? { behavior: "deny", message } : { behavior: "allow", updatedInput: input }),
+        });
+      } else {
+        const message = warming ? "Unexpected control request during session warmup" : "Interactive tool approval is disabled";
+        if (!respond(requestId, { behavior: "deny", message })) throw new Error("Could not deny CLI control request");
+      }
+      return true;
+    };
     // Consume any early init frame emitted right after prewarm spawn.
     entry.proc.drainBufferedFrames((frame) => {
+      if (handleControl(frame, true)) return;
       try {
         const parsed = parser(frame);
         for (const chunk of parsed?.chunks ?? []) {
@@ -390,21 +449,28 @@ export class PersistentCliPool {
 
     let hasReply = false;
     let completed = false;
-    while (true) {
-      const frame = await entry.proc.nextFrame(signal);
-      if (frame === null) break;
-      signal?.throwIfAborted();
-      const parsed = parser(frame);
-      if (!parsed) continue;
-      for (const chunk of parsed.chunks) {
-        if (chunk.kind === "delta" && chunk.text) hasReply = true;
-        if (chunk.kind === "meta" && chunk.model && chunk.model === entry.lastModel) continue;
-        yield chunk;
+    try {
+      while (true) {
+        const frame = await entry.proc.nextFrame(signal);
+        if (frame === null) break;
+        signal?.throwIfAborted();
+        if (handleControl(frame)) continue;
+        const parsed = parser(frame);
+        if (!parsed) continue;
+        for (const chunk of parsed.chunks) {
+          if (chunk.kind === "delta" && chunk.text) hasReply = true;
+          if (chunk.kind === "meta" && chunk.model && chunk.model === entry.lastModel) continue;
+          yield chunk;
+        }
+        if (parsed.completed) {
+          if (approvals?.broker.hasPendingTurn(turnId)) throw new Error("CLI finished while tool approvals were pending");
+          completed = true;
+          break;
+        }
       }
-      if (parsed.completed) {
-        completed = true;
-        break;
-      }
+    } finally {
+      active = false;
+      approvals?.broker.finishTurn(turnId, signal?.aborted ? "cancelled" : "process_exit");
     }
     signal?.throwIfAborted();
     if (entry.proc.failure) throw entry.proc.failure;

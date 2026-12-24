@@ -2,8 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use herdr_bot_protocol::{
-    ChatEventRecord, DeltaPayload, ThinkingDeltaPayload, ToolEventPayload, TurnDonePayload,
-    TurnStatusPayload,
+    ApprovalDecision, ApprovalResolutionReason, ChatEventRecord, DeltaPayload,
+    ThinkingDeltaPayload, ToolApprovalRequestPayload, ToolApprovalResolvedPayload,
+    ToolEventPayload, TurnDonePayload, TurnStatusPayload,
 };
 use ratatui::text::{Line, Span};
 
@@ -759,6 +760,149 @@ impl ActiveTurnRenderer {
             ));
         }
         self.thinking_on_header_emitted = false;
+    }
+}
+
+fn format_remaining_approval(expires_at: u64, now_ms: u64) -> String {
+    if expires_at == 0 {
+        return String::new();
+    }
+    let secs = expires_at.saturating_sub(now_ms) / 1000;
+    let mins = secs / 60;
+    let rem = secs % 60;
+    if mins > 0 {
+        format!("{mins}m{rem:02}s")
+    } else {
+        format!("{rem}s")
+    }
+}
+
+/// Renders the highest-priority inline approval card above the input divider (at most 4 rows).
+/// Every returned line is strictly clamped to `<= width - 1` so 1 logical line = 1 physical row.
+pub fn render_approval_card(
+    req: &ToolApprovalRequestPayload,
+    total_pending: usize,
+    width: usize,
+    max_rows: usize,
+    palette: Palette,
+    now_ms: u64,
+) -> Vec<Line<'static>> {
+    if max_rows == 0 {
+        return Vec::new();
+    }
+    let safe_w = width.saturating_sub(1).max(1);
+    let mut lines = Vec::new();
+
+    let tool_label = if req.display_name.trim().is_empty() {
+        single_line(&req.tool_name)
+    } else {
+        single_line(&req.display_name)
+    };
+    let rule_tag = req
+        .rule_key
+        .as_deref()
+        .map(single_line)
+        .filter(|s| !s.is_empty())
+        .map(|r| format!(" ({r})"))
+        .unwrap_or_default();
+    let queue_tag = if total_pending > 1 {
+        format!(" (1/{total_pending})")
+    } else {
+        String::new()
+    };
+    let remaining = format_remaining_approval(req.expires_at, now_ms);
+    let ttl_tag = if remaining.is_empty() {
+        String::new()
+    } else {
+        format!(" · 剩余 {remaining}")
+    };
+    let header_text = format!("[!] 需要审批 · {tool_label}{rule_tag}{queue_tag}{ttl_tag}");
+    lines.push(Line::from(Span::styled(
+        truncate_display_width(&header_text, safe_w),
+        palette.yellow_bold(),
+    )));
+
+    let preview_budget = max_rows.saturating_sub(2);
+    if preview_budget > 0 {
+        let preview_src = if !req.summary.trim().is_empty() {
+            req.summary.as_str()
+        } else {
+            req.description.as_deref().unwrap_or("")
+        };
+        let clean = single_line(&strip_vt(preview_src));
+        if !clean.is_empty() {
+            let preview_line = Line::from(vec![
+                Span::styled("  ".to_string(), palette.plain()),
+                Span::styled(clean, palette.plain()),
+            ]);
+            let wrapped = wrap_styled_line(&preview_line, safe_w, "  ", palette.plain());
+            for row in wrapped.into_iter().take(preview_budget.min(2)) {
+                lines.push(truncate_styled_line(&row, safe_w));
+            }
+        }
+    }
+
+    if lines.len() < max_rows {
+        let hint = if req.allow_session_supported {
+            "  [y] 允许一次  [a] 本会话放行  [n] 拒绝  [Esc] 取消"
+        } else {
+            "  [y] 允许一次  [n] 拒绝  [Esc] 取消"
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_display_width(hint, safe_w),
+            palette.dim(),
+        )));
+    }
+
+    lines
+}
+
+pub fn format_approval_resolved_line(
+    ev: &ToolApprovalResolvedPayload,
+    palette: Palette,
+) -> Line<'static> {
+    let tool = single_line(&ev.tool_name);
+    let summary = single_line(&strip_vt(&ev.summary));
+    let tail = if summary.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", truncate_display_width(&summary, 120))
+    };
+    match ev.decision {
+        ApprovalDecision::AllowOnce => Line::from(Span::styled(
+            format!("✓ 已允许一次 · {tool}{tail}"),
+            palette.green(),
+        )),
+        ApprovalDecision::AllowSession => {
+            let scope = ev
+                .rule_key
+                .as_deref()
+                .map(single_line)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(tool);
+            let label = if ev.reason == ApprovalResolutionReason::SessionRule {
+                "✓ 已自动放行（本会话规则）"
+            } else {
+                "✓ 已本会话放行"
+            };
+            Line::from(Span::styled(
+                format!("{label} · {scope}{tail}"),
+                palette.green(),
+            ))
+        }
+        ApprovalDecision::Deny => {
+            let reason = match ev.reason {
+                ApprovalResolutionReason::Timeout => "超时",
+                ApprovalResolutionReason::Cancelled => "已取消",
+                ApprovalResolutionReason::ProcessExit => "进程退出",
+                ApprovalResolutionReason::ModeDowngrade => "权限已降级",
+                ApprovalResolutionReason::User | ApprovalResolutionReason::SessionRule => "用户拒绝",
+            };
+            Line::from(Span::styled(
+                format!("✗ 已拒绝（{reason}） · {tool}{tail}"),
+                palette.yellow(),
+            ))
+        }
     }
 }
 
