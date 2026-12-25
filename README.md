@@ -228,6 +228,8 @@ model = ""                            # 空字符串使用引擎默认模型
 effort = "medium"                     # 空字符串使用引擎默认档位
 strict_mcp = true                     # Claude 适配器启用严格 MCP 配置
 # extra_allowed_tools = []            # Claude CLI 额外工具白名单，仅 main Bot 支持
+# permission_mode = "none"            # none | ask | auto，仅 main Bot 可设 ask/auto
+# approval_timeout_ms = 300000        # 单次工具审批等待超时（5000–3600000ms）
 timeout_ms = 180000                    # 非 CLI 引擎的整轮超时（毫秒）
 session_idle_ms = 1800000              # CLI 持久会话空闲回收时间，默认 30 分钟
 
@@ -302,6 +304,22 @@ extra_allowed_tools = [
 - **确认 daemon 的 `PATH`**：`herdr-botd` 进程环境的 `PATH` 必须包含 `~/.local/bin`（通过 GUI 或 `launchd` 启动时尤其需要核对），否则 `Bash(km ...)` 会找不到可执行文件。
 - **间接 Prompt Injection 与数据外泄边界**：`main` Bot 具备本地 `Read` 与宿主环境变量访问能力，叠加可联网的 CLI 后，恶意文档内容理论上可能诱导模型将敏感信息经查询参数外泄；请仅放行最小必要的只读子命令。
 
+#### Claude CLI 工具审批模式（`[model].permission_mode`）
+
+`[model].permission_mode` 控制 Claude 协议智能体（`claude`、`claude-carbon`）执行写操作、安装命令或联网工具时的授权方式，默认值为 `"none"`；`[model].approval_timeout_ms` 控制单次等待人工审批的超时时间（默认 `300000` ms，允许范围 `5000`–`3600000` ms）。可通过编辑 `bot.toml` 热重载，或使用 TUI `/permission` 与 `POST /v1/permissions` 原子切换并持久化。
+
+| 模式 | CLI 启动参数 | 行为说明 |
+| --- | --- | --- |
+| `none`（默认） | `--permission-prompts none` | 无交互弹窗，仅放行默认只读/MCP 与 `extra_allowed_tools`。 |
+| `ask`（推荐） | `--permission-prompts host --permission-prompt-tool stdio` | 开放 `mtskills`、`uv`、`npm`、`curl`、`rkm`、`WebFetch`、`WebSearch`、`Edit`、`Write` 等工具；安全只读复合 Bash 命令（`ls`、`git status`/`log`/`diff`、`km`/`rkm` 只读子命令、`mtskills` 只读子命令、`--help`/`--version` 等，不含危险参数或非常规重定向）自动静默放行；其余写/安装/外网操作弹出 inline 审批卡片，支持 `[y]` 允许一次、`[a]` 按前缀本会话放行（如 `Bash(rkm get *)`、`Bash(mtskills i *)`、`WebFetch(domain:<host>)`，复合命令自动合并已覆盖段）、`[n]` 拒绝。 |
+| `auto` | `--permission-mode auto --permission-prompts host --permission-prompt-tool stdio` | 高自治少弹窗模式；若 CLI 仍发出审批请求则复用同一套审批队列。**安全提示**：在部分公司网关下 `auto` 可能自动放行写操作或高危命令；从 `auto` 切回 `ask` 会自动清理旧会话规则并驱逐旧 `auto` 进程，切回 `none` 还会拒绝当前挂起审批（`mode_downgrade`）。 |
+
+作用范围与安全约束：
+
+- **仅限 `main` Bot 的 Claude 用户轮次**：非 `main` Bot 配置 `ask` 或 `auto` 会被拒绝；后台 `run_summary` 等非用户轮次与非 Claude 智能体保持 `none`。
+- **仅内存存储、不写盘**：本会话放行规则仅保存在 daemon 内存并随 CLI 会话回收清理（空闲超时、LRU、`/clear`、`permission_scope_hash` 变更或模式切换），绝不写盘到 Claude `localSettings`。
+- **脱敏与通知联动**：事件与快照中的 `request_id`、`rule_key` 与命令摘要均脱敏去控制符（回写 CLI `control_response` 仍使用原始请求与参数）；待审批时自动发送 OSC 7501 `blocked`，联动 Herdr 侧栏与 Dock 红点提醒。`safe_readonly` 与 `session_rule` 自动放行在 TUI 中静默跳过 scrollback 打印（保留 DB 审计事件），仅人工审批或拒绝/超时/取消/降级写入紧凑结论行。
+
 ### 关键环境变量
 
 以下模型覆盖、网关回退及宿主凭证自动继承规则适用于 `main`。配置了 `[gateway].base_url` 时优先使用该段配置。密钥依次取 `api_key`、`api_key_env` 所指的可见变量，`main` 还可回退到 `HERDR_BOT_GATEWAY_API_KEY`。非 `main` Bot 的运行环境会过滤宿主凭证变量，使用远程网关时请在自己的 `[gateway].api_key` 填写密钥。
@@ -336,15 +354,24 @@ extra_allowed_tools = [
 | `/stats` | 查看自进化统计。 |
 | `/backfill [days]` | 导入本地历史，默认 14 天。 |
 | `/new [thread]` | 新建并切换会话。 |
+| `/clear` | 清空当前会话上下文（保留记忆与运行中任务）。 |
+| `/home` | 切回当前 Bot 的 Home Chat。 |
+| `/threads [all]` | 列出当前 Bot 的会话线程（编号 `#1`、`#2`…）。 |
+| `/switch <id\|#N>` | 切换到指定会话线程并加载近期历史。 |
 | `/model` | 查看当前选择与智能体目录，子命令见[流程 A](#流程-a--独立设置智能体模型和推理强度)。 |
 | `/agent <id>` | 切换智能体并恢复它的记忆模型，同 `/model agent <id>`。 |
 | `/effort <level\|default>` | 设置推理强度，同 `/model effort <level\|default>`。 |
 | `/dispatch [agent] <repo_or_path> <task...>` | 直接派发一个 Worker。 |
 | `/thinking [summary\|on\|off]` | 查看或设置思考显示模式。`summary` 由 Rust TUI 支持。 |
+| `/permission [none\|ask\|auto]` | 查看或切换工具审批模式并持久化到 `bot.toml`（仅 `main` Bot / Claude）。 |
+| `/approve [once\|session]` | 批准当前待批工具请求（默认 `once`）。 |
+| `/deny [reason...]` | 拒绝当前待批工具请求，可附拒绝原因。 |
 | `/copy [reply\|code]` | Rust TUI 通过 OSC 52 复制最近一条完整回复（默认）或其中最后一个代码块。终端需允许 OSC 52 写入剪贴板。超长内容按 UTF-8 字符边界截断并提示。 |
+| `/files [path]` | 调用 `yazi` 浏览工作区文件并插入所选路径（或按 `Ctrl+O`）。 |
+| `/edit [path]` | 在外部编辑器中编辑文件或当前草稿（或按 `Ctrl+G` 编辑草稿）。 |
 | `/stop` | 中断当前 TUI 回复。 |
 
-回复期间按 `Ctrl+C` 可以中断回复。有未发送内容时按一次清空输入。空闲且输入为空时，3 秒内按两次退出。
+回复期间按 `Ctrl+C` 可以中断回复。有未发送内容时按一次清空输入。空闲且输入为空时，3 秒内按两次退出。待审批卡片展示且输入框为空（无 `Ctrl`/`Alt`/`Shift` 修饰键）时，可按 `y` 允许一次、`a` 本会话放行（仅当当前请求支持安全前缀规则时可用）、`n` 拒绝。
 
 ### `hc-bot` CLI
 
@@ -375,6 +402,10 @@ daemon 监听 `127.0.0.1`，端口和 Human Token 从当前状态目录的 `endp
 | GET | `/v1/models` | 当前三维选择、智能体目录和生效推理强度。 |
 | POST | `/v1/models/select` | 部分更新三维选择。 |
 | GET | `/v1/chat/events` | 按 `chat_id`、`after_seq` 读取会话事件。 |
+| GET | `/v1/chat/approvals` | 按 `chat_id` 拉取待审批队列快照与水位（`last_seq`），用于启动与重连恢复（仅限 Human Token）。 |
+| POST | `/v1/chat/approvals/decide` | 提交 `allow_once` / `allow_session` / `deny` 审批决策（仅限 Human Token）。 |
+| GET | `/v1/permissions` | 读取指定 Bot（默认 `main`）的 `permission_mode`、`approval_timeout_ms`、`extra_allowed_tools` 与支持引擎（仅限 Human Token）。 |
+| POST | `/v1/permissions` | 原子更新并持久化 `[model].permission_mode`（`none` / `ask` / `auto`，仅限 Human Token）。 |
 | POST | `/v1/chat/send`、`/v1/chat/cancel` | 提交消息或中断当前轮。发送时可按轮提供 `provider`、`model`、`effort`。 |
 | GET | `/v1/orca/board`、`/v1/orca/runs` | 看板快照、Run 列表及详情。 |
 | POST | `/v1/orca/items/action`、`/v1/orca/runs/answer`、`/v1/orca/runs/cancel` | 处理看板项、提交问题答案及取消编排。 |
@@ -386,7 +417,7 @@ daemon 监听 `127.0.0.1`，端口和 Human Token 从当前状态目录的 `endp
 
 `POST /v1/models/select` 可发送 `{"patch":{"effort":"high"}}` 来只改推理强度，也兼容平铺的 `provider`、`model`、`effort`。可在外层指定 `bot_id` 或 `source_chat_id`，两者同时传入时会校验会话归属。返回 `ok`、`bot_id`、完整 `active` 和 `effective_effort`。HTTP 请求中的默认档位写作 `""`。
 
-连接 `ws://127.0.0.1:<port>/v1/ws` 后，首帧发送 `{"type":"auth","token":"<token>","chat_id":"default","after_seq":0}`。鉴权成功后可发送 `subscribe`、`chat_send`、`chat_cancel` 等帧。`chat_send` 提供 `client_msg_id` 和 `text`，也可提供三维覆盖字段。`auth_ok`、`subscribed` 携带 `active_model`，`event` 帧送达流式回复及 `system_notice` 等会话事件。
+连接 `ws://127.0.0.1:<port>/v1/ws` 后，首帧发送 `{"type":"auth","token":"<token>","chat_id":"default","after_seq":0}`。鉴权成功后可发送 `subscribe`、`chat_send`、`chat_cancel` 等帧。`chat_send` 提供 `client_msg_id` 和 `text`，也可提供三维覆盖字段。`auth_ok`、`subscribed` 携带 `active_model`，`event` 帧送达流式回复、`tool_approval_request` / `tool_approval_resolved` 审批事件及 `system_notice` 等会话事件。
 
 ### Worker 沙箱与文件协议
 
