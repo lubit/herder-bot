@@ -181,13 +181,12 @@ pub fn sync_herdr_integration(
     if let (Some(prev), Some(next)) = (&programs, &cleaned) {
         write_atomic(&programs_path, next, prev)?;
     }
-    if let Some(prev) = &template {
-        if is_legacy_template(&prev.content) {
+    if let Some(prev) = &template
+        && is_legacy_template(&prev.content) {
             assert_unchanged(&template_path, prev)?;
             fs::remove_file(&template_path)
                 .map_err(|e| format!("Failed to remove {}: {e}", template_path.display()))?;
         }
-    }
     Ok(())
 }
 

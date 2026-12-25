@@ -784,7 +784,7 @@ impl ThreadManager {
                         source_chat_id: Some(req.chat_id.clone()),
                         bot_id: Some(bot.clone()),
                     },
-                    &[req.chat_id.clone()],
+                    std::slice::from_ref(&req.chat_id),
                 )
                 .await
             {

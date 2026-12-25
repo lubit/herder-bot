@@ -1753,6 +1753,7 @@ where
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_ndjson_turn<F>(
     entry: &mut PoolEntry,
     spec: &PersistentSessionSpec,

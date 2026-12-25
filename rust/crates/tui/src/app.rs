@@ -1585,14 +1585,12 @@ fn process_chat_event(
     if event.kind == "tool_approval_request" {
         if let Ok(req) =
             serde_json::from_value::<ToolApprovalRequestPayload>(event.payload.clone())
-        {
-            if !pending_approvals
+            && !pending_approvals
                 .iter()
                 .any(|p| p.approval_id == req.approval_id)
             {
                 pending_approvals.push_back(req);
             }
-        }
         return false;
     }
     if event.kind == "tool_approval_resolved" {

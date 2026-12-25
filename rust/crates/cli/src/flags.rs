@@ -41,13 +41,12 @@ pub fn parse_flags(args: &[String]) -> ParsedArgs {
             parsed.flags.entry(key).or_default().push(val);
         } else {
             let key = rest.to_string();
-            if let Some(next) = args.get(i + 1) {
-                if !next.starts_with("--") {
+            if let Some(next) = args.get(i + 1)
+                && !next.starts_with("--") {
                     parsed.flags.entry(key).or_default().push(next.clone());
                     i += 2;
                     continue;
                 }
-            }
             parsed.flags.entry(key).or_default().push("true".to_string());
         }
         i += 1;
@@ -94,11 +93,10 @@ pub fn binary_candidates(override_env_var: &str, name: &str) -> Vec<PathBuf> {
         if let Some(dir) = exe.parent() {
             push_unique(dir.join(name));
         }
-        if let Ok(real) = std::fs::canonicalize(&exe) {
-            if let Some(dir) = real.parent() {
+        if let Ok(real) = std::fs::canonicalize(&exe)
+            && let Some(dir) = real.parent() {
                 push_unique(dir.join(name));
             }
-        }
     }
     let path_env = env::var("PATH").unwrap_or_default();
     if let Some(found) = herdr_bot_core::find_executable_in_path(name, &path_env) {

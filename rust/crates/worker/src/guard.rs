@@ -119,6 +119,7 @@ impl Mismatch {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum GuardResult { Ok(HcTerminal), StaleSession(Mismatch), Unavailable }
 
 pub fn terminal_name(attempt_id: Uuid) -> String {
@@ -141,7 +142,7 @@ fn is_python(name: &str) -> bool {
 
 fn is_wrapper(agent: WorkerAgent, name: &str, argv: &[String]) -> bool {
     let python = is_python(name);
-    if !(python || is_shell(name)) || !argv.first().is_some_and(|argv0| program_name(argv0) == name) {
+    if !(python || is_shell(name)) || argv.first().is_none_or(|argv0| program_name(argv0) != name) {
         return false;
     }
     let mut args = argv.iter().skip(1);

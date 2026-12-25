@@ -2487,7 +2487,7 @@ mod tests {
         std::fs::create_dir_all(&memory_dir).unwrap();
         std::fs::write(main_dir.join("bot.toml"), "name = \"Main Bot\"\n").unwrap();
         std::fs::write(main_dir.join("SOUL.md"), "# Main Soul\nsecret-token").unwrap();
-        std::fs::write(main_dir.join("MEMORY.md"), &"m".repeat(1250)).unwrap();
+        std::fs::write(main_dir.join("MEMORY.md"), "m".repeat(1250)).unwrap();
         std::fs::write(memory_dir.join("USER.md"), "User profile").unwrap();
 
         let secret = vec!["secret-token".to_string()];

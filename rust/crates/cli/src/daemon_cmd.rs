@@ -146,11 +146,11 @@ async fn start_background(args: &[String]) -> Result<i32, String> {
                 "herdr-botd exited during startup ({detail}). Use `hc-bot daemon run` for details."
             ));
         }
-        if let Ok(ep) = read_endpoint_file(&state_dir) {
-            if ep.pid == child_pid && is_process_alive(ep.pid) {
-                if let Ok(client) = DaemonClient::new(ep.clone()) {
-                    if let Ok(health) = client.health().await {
-                        if health.ok
+        if let Ok(ep) = read_endpoint_file(&state_dir)
+            && ep.pid == child_pid && is_process_alive(ep.pid)
+                && let Ok(client) = DaemonClient::new(ep.clone())
+                    && let Ok(health) = client.health().await
+                        && health.ok
                             && health.pid == Some(ep.pid)
                             && health.generation == Some(ep.generation)
                         {
@@ -162,10 +162,6 @@ async fn start_background(args: &[String]) -> Result<i32, String> {
                             }));
                             return Ok(0);
                         }
-                    }
-                }
-            }
-        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 

@@ -25,25 +25,23 @@ MCP client -> hc-bot mcp (stdio) -> SQLite / Worker control
 
 ## 快速开始
 
-准备 Bun、Herdr Core（`~/.local/bin/hc`）和一个可用的对话后端。CLI 后端请先在本机完成安装和登录。派发 Worker 还需要 macOS Seatbelt 和已有提交的 Git 仓库。
+准备 Rust 工具链（Edition 2024）、Herdr Core（`~/.local/bin/hc`）和一个可用的对话后端。CLI 后端请先在本机完成安装和登录。派发 Worker 还需要 macOS Seatbelt 和已有提交的 Git 仓库。
 
 使用网关时，可在启动 daemon 的终端为默认 Bot `main` 设置 `HERDR_BOT_GATEWAY_URL`、`HERDR_BOT_GATEWAY_FORMAT`、`HERDR_BOT_GATEWAY_MODEL` 和 `HERDR_BOT_GATEWAY_API_KEY`。也可以在 Bot 的 `bot.toml` 中填写 `[gateway]`。字段见[配置参考](#配置参考)。
 
-### 1. 安装依赖并注册命令
+### 1. 构建并注册纯 Rust 命令
 
 在本仓库根目录执行。已有同名入口时，先核对链接指向的检出目录。
 
 ```bash
-bun install
+cargo build --release --manifest-path rust/Cargo.toml --workspace
 mkdir -p "$HOME/.local/bin"
-ln -s "$PWD/bin/hc-bot.ts" "$HOME/.local/bin/hc-bot"
-ln -s "$PWD/bin/hc-bot-wrap.ts" "$HOME/.local/bin/hc-bot-wrap"
+ln -sfn "$PWD/rust/target/release/hc-bot" "$HOME/.local/bin/hc-bot"
+ln -sfn "$PWD/rust/target/release/hc-bot-wrap" "$HOME/.local/bin/hc-bot-wrap"
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-请让新终端的 `PATH` 也包含 `~/.local/bin`。
-
-已安装 Rust 工具链时，可以用 `bun run build:tui` 构建 `hc-bot-tui`。
+请让新终端的 `PATH` 也包含 `~/.local/bin`。同一构建产物目录 `rust/target/release/` 下会同时产出 4 个原生二进制：`hc-bot`（统一 CLI 与 stdio MCP Server）、`hc-bot-wrap`（Worker Seatbelt 沙箱包装器）、`herdr-botd`（常驻守护进程）和 `hc-bot-tui`（终端界面）。
 
 ### 2. 启动守护进程
 
@@ -52,13 +50,7 @@ hc-bot daemon start
 hc-bot daemon status
 ```
 
-状态中的 `running: true` 表示 daemon 已通过健康检查。首次启动会初始化默认 Bot `main` 的配置和记忆文件。需要停止服务时执行 `hc-bot daemon stop`。
-
-Rust daemon（Phase 2）可通过 `bun run build:daemon` 构建。执行 `hc-bot daemon start --rust` 或 `HERDR_BOT_RUST_DAEMON=1 hc-bot daemon start` 启用，前台运行时使用 `daemon run --rust`。启动器依次查找 `HERDR_BOT_DAEMON_BIN`、release 和 debug 的 `herdr-botd`，找不到可执行文件时会报错。`bun run build:rust` 同时构建 daemon 和 TUI。
-
-默认使用 TypeScript daemon。在同一状态目录切换实现前，先用 `hc-bot daemon stop` 停止当前实例。Rust 和 TypeScript 共用 `botd.sqlite`、会话历史和事件游标，`daemon status`、`daemon stop` 对两者通用。
-
-Rust daemon 提供聊天、模型选择、看板、记忆召回、统计和 Run 查询。网关 Provider 计划在 Phase 2b 迁移。Chat Thread 管理、项目同步、Worker 调度和保留、提案操作、Run 答复和取消、Hook 采集仍由 TypeScript daemon 提供。Rust daemon 对这些尚未迁移的 HTTP 操作返回 `503`。
+状态中的 `running: true` 表示 `herdr-botd` 已通过健康检查。首次启动会初始化默认 Bot `main` 的配置和记忆文件，并在 `~/.local/state/herdr-bot/botd.sock` 启动 Hook 采集监听。前台查看日志使用 `hc-bot daemon run`，停止服务执行 `hc-bot daemon stop`。可用 `HERDR_BOT_DAEMON_BIN` 覆盖 `herdr-botd` 路径（默认优先查找 `hc-bot` 同目录）。
 
 ### 3. 在 TUI 收到第一条回复
 
@@ -66,11 +58,11 @@ Rust daemon 提供聊天、模型选择、看板、记忆召回、统计和 Run 
 hc-bot tui
 ```
 
-输入和输出均为 TTY 且 daemon 在线时，`hc-bot tui` 优先启动 Rust TUI。`HERDR_BOT_TUI_BIN` 可指定二进制路径，默认依次查找 release 和 debug 构建产物。非 TTY、daemon 离线、缺少可执行文件或设置 `HERDR_BOT_LEGACY_TUI=1` 时，使用 TypeScript TUI。
+`hc-bot tui` 启动原生 Rust `hc-bot-tui`（优先查找 `HERDR_BOT_TUI_BIN` 或 `hc-bot` 同目录二进制）。
 
 输入 `/model` 查看就绪的智能体。默认 `auto` 优先使用已配置的网关，其次尝试可用的 CLI。要指定后端，输入 `/agent <id>`，将 `<id>` 换成目录中的智能体 ID。然后在 `you>` 后输入「你好，请用一句话介绍你能帮我做什么」并按回车，回复会在 `assistant>` 后流式显示。用 `/help` 查看命令，用 `/exit` 退出。
 
-Rust TUI 在输入区上方临时显示工具调用。`summary` 模式（默认）还会显示思考摘要。模型未提供思考文本时，根据正在运行的命令显示进度，例如「正在检索代码与文件」。助手开始回复时，全部工具调用（含命令与 MCP 工具）和临时思考摘要一并清除。`/thinking` 查看当前模式，`on` 将模型提供的思考内容保留在滚动历史中，`off` 隐藏思考内容。TypeScript TUI 支持 `on` 和 `off`。
+`hc-bot-tui` 在输入区上方临时显示工具调用。`summary` 模式（默认）还会显示思考摘要。模型未提供思考文本时，根据正在运行的命令显示进度，例如「正在检索代码与文件」。助手开始回复时，全部工具调用（含命令与 MCP 工具）和临时思考摘要一并清除。`/thinking` 查看当前模式，`on` 将模型提供的思考内容保留在滚动历史中，`off` 隐藏思考内容。
 
 Rust TUI 的 Markdown 表格按终端显示列对齐中英文，单元格内的代码、粗体、斜体和删除线在折行或窄屏键值布局中仍保留样式。
 
@@ -167,13 +159,13 @@ daemon 按会话所属的 Bot 维护独立的 Brain、ProviderRegistry 和 CLI �
 
 #### MCP Server
 
-`hc-bot mcp` 提供 stdio MCP 服务。支持 `mcpServers` 的客户端可使用下例，将命令换成当前检出目录下的可执行入口，并让客户端的 `PATH` 能找到 Bun。Claude 对话适配器从对应 Bot 目录查找 `.mcp.json`。
+`hc-bot mcp` 提供纯 Rust stdio MCP 服务（零 Bun 依赖）。支持 `mcpServers` 的客户端可使用下例，将命令指向已安装的 `hc-bot` 二进制。Claude 对话适配器从对应 Bot 目录查找 `.mcp.json`。
 
 ```json
 {
   "mcpServers": {
     "herdr-bot": {
-      "command": "/path/to/repo/bin/hc-bot.ts",
+      "command": "/Users/<you>/.local/bin/hc-bot",
       "args": ["mcp"]
     }
   }
@@ -456,11 +448,11 @@ Home Chat 可停止，尝试强制归档会返回 `400 cannot_archive_home_chat`
 在仓库根目录执行。
 
 ```bash
-bun test
-bun run typecheck
+cargo test --manifest-path rust/Cargo.toml --workspace
+cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets
+cargo build --release --manifest-path rust/Cargo.toml --workspace
 ```
 
-用 `bun run daemon` 前台启动 daemon 查看日志。
+用 `hc-bot daemon run` 前台启动 `herdr-botd` 查看日志。
 
 - [技术设计](TECHNICAL_DESIGN.md)
-- [实施计划](IMPLEMENTATION_PLAN.md)

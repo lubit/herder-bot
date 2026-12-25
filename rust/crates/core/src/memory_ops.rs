@@ -531,6 +531,7 @@ fn refresh_episode_dependents_in(
         )
         .map_err(|e| CoreError::Internal(format!("Prepare dependents query: {e}")))?;
 
+    #[allow(clippy::type_complexity)]
     let rows: Vec<(String, String, String, Option<String>, String, String, String, String)> = stmt
         .query_map(params![ids_json], |r| {
             Ok((
@@ -1597,6 +1598,7 @@ fn is_valid_linked_path(path: &str) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn upsert_reflection_memory_item_in(
     tx: &Transaction<'_>,
     bot_id: &str,
@@ -1972,6 +1974,7 @@ pub fn run_reflection(
                  FROM episodes WHERE rowid > ?1 AND deleted_at IS NULL ORDER BY rowid LIMIT ?2",
             )
             .map_err(|e| CoreError::Internal(e.to_string()))?;
+        #[allow(clippy::type_complexity)]
         let episodes: Vec<(i64, String, Option<String>, String, Option<String>, Option<String>)> =
             ep_stmt
                 .query_map(params![ep_from, batch_size], |r| {
@@ -2132,6 +2135,7 @@ pub fn run_reflection(
                  WHERE r.rowid > ?1 ORDER BY r.rowid LIMIT ?2",
             )
             .map_err(|e| CoreError::Internal(e.to_string()))?;
+        #[allow(clippy::type_complexity)]
         let corr_rows: Vec<(
             i64,
             String,
@@ -2230,6 +2234,7 @@ pub fn run_reflection(
                  FROM episodes WHERE rowid > ?1 AND deleted_at IS NULL ORDER BY rowid LIMIT ?2",
             )
             .map_err(|e| CoreError::Internal(e.to_string()))?;
+        #[allow(clippy::type_complexity)]
         let prop_eps: Vec<(i64, String, Option<String>, Option<String>, Option<String>)> = prop_stmt
             .query_map(params![ep_prop_from, batch_size], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))

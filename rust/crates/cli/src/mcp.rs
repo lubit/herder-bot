@@ -234,11 +234,10 @@ fn hostname_string() -> String {
     // SAFETY: `gethostname` writes a NUL-terminated string up to `buf.len()`.
     if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
         let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
-            if !s.trim().is_empty() {
+        if let Ok(s) = std::str::from_utf8(&buf[..len])
+            && !s.trim().is_empty() {
                 return s.trim().to_string();
             }
-        }
     }
     "localhost".to_string()
 }
@@ -246,11 +245,10 @@ fn hostname_string() -> String {
 fn real_path_within(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     let target = fs::canonicalize(path).ok()?;
     for root in roots {
-        if let Ok(parent) = fs::canonicalize(root) {
-            if parent.is_dir() && target.starts_with(&parent) {
+        if let Ok(parent) = fs::canonicalize(root)
+            && parent.is_dir() && target.starts_with(&parent) {
                 return Some(target);
             }
-        }
     }
     None
 }
@@ -497,8 +495,8 @@ impl McpServer {
     }
 
     fn owns_tool_resource(&self, chat_id: &str, tool: &str, args: &Map<String, Value>) -> bool {
-        if tool == "board_upsert_item" {
-            if let Some(item_id) = args.get("item_id").and_then(Value::as_str) {
+        if tool == "board_upsert_item"
+            && let Some(item_id) = args.get("item_id").and_then(Value::as_str) {
                 return self
                     .db
                     .with_conn(|conn| {
@@ -519,9 +517,8 @@ impl McpServer {
                     })
                     .unwrap_or(false);
             }
-        }
-        if tool == "worker_stop" {
-            if let Some(work_id) = args.get("work_id").and_then(Value::as_str) {
+        if tool == "worker_stop"
+            && let Some(work_id) = args.get("work_id").and_then(Value::as_str) {
                 return self
                     .db
                     .with_conn(|conn| {
@@ -540,7 +537,6 @@ impl McpServer {
                     })
                     .unwrap_or(false);
             }
-        }
         true
     }
 
@@ -1071,9 +1067,7 @@ impl McpServer {
             }));
         };
         // Notifications have no `id` field.
-        let Some(id) = obj.get("id").cloned() else {
-            return None;
-        };
+        let id = obj.get("id").cloned()?;
 
         match method {
             "initialize" => Some(json!({

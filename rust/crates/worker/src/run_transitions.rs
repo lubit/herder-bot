@@ -117,7 +117,7 @@ impl RunStore {
         self.immediate(|tx| {
             let dispatch = get_dispatch(tx, id)?.ok_or(WorkerError::NotFound("dispatch_not_found"))?;
             if let Some(bot_id) = bot_scope
-                && !get_run(tx, &dispatch.run_id)?.is_some_and(|run| run.initiator_bot_id == bot_id) {
+                && get_run(tx, &dispatch.run_id)?.is_none_or(|run| run.initiator_bot_id != bot_id) {
                 return Err(WorkerError::NotFound("dispatch_not_found"));
             }
             let now = self.now();

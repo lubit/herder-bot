@@ -1132,6 +1132,7 @@ fn materialize_episode(
     metadata_hash: &str,
 ) -> CoreResult<()> {
     let snapshot = db.with_conn(|conn| {
+        #[allow(clippy::type_complexity)]
         let src: Option<(String, String, Option<String>, Option<String>, String, Option<i64>)> = conn
             .query_row(
                 "SELECT s.host_id, s.harness, s.space_id, s.repo_slug,

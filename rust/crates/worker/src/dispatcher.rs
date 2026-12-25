@@ -50,6 +50,7 @@ pub struct DispatchedWorker {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum WorkerInspection {
     Ready { terminal: HcTerminal, fingerprint: TerminalFingerprint },
     Blocked(WorkerAction),

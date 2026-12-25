@@ -113,7 +113,7 @@ fn build_credential_literals(config: &ResolvedGatewayConfig) -> (Vec<String>, Ve
             }
         }
     }
-    literals.sort_by(|a, b| b.len().cmp(&a.len()));
+    literals.sort_by_key(|b| std::cmp::Reverse(b.len()));
     literals.dedup();
     (creds, literals)
 }
