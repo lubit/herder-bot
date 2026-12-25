@@ -12,8 +12,9 @@ use std::time::{Duration, Instant, SystemTime};
 use herdr_bot_protocol::HerdrExternalAgent;
 use serde_json::{Value, json};
 
-use crate::config::BotAgentLaunchConfig;
+use crate::config::{BotAgentLaunchConfig, WorkerIsolation};
 use crate::redact::{sha256_hex, strip_vt};
+use crate::{CoreError, CoreResult};
 
 pub const BUILTIN_CLI_AGENT_IDS: &[&str] = &[
     "claude",
@@ -169,6 +170,17 @@ fn is_safe_env_key(k: &str) -> bool {
         && bytes[1..]
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+pub fn parse_safe_env_overrides(
+    overrides: &BTreeMap<String, String>,
+) -> CoreResult<BTreeMap<String, String>> {
+    if overrides.iter().any(|(key, value)| {
+        !is_safe_env_key(key) || value.encode_utf16().count() > 4096 || !is_safe_single_line(value)
+    }) {
+        return Err(CoreError::InvalidInput("Invalid agent environment overrides".into()));
+    }
+    Ok(overrides.clone())
 }
 
 fn sanitize_display(text: &str, max_len: usize) -> String {
@@ -746,15 +758,10 @@ fn resolve_bot_config_launch(
         return None;
     }
 
-    let mut env_overrides = BTreeMap::new();
-    if let Some(env_map) = &cfg.env {
-        for (k, v) in env_map {
-            if !is_safe_env_key(k) || !is_safe_arg(v) {
-                return None;
-            }
-            env_overrides.insert(k.clone(), v.clone());
-        }
-    }
+    let env_overrides = match &cfg.env {
+        Some(env) => parse_safe_env_overrides(env).ok()?,
+        None => BTreeMap::new(),
+    };
 
     let models = cfg.models.as_ref().and_then(|list| {
         let mut uniq = Vec::new();
@@ -799,12 +806,39 @@ fn builtin_fallback_paths(id: &str, home_dir: &Path, is_main: bool) -> Vec<PathB
 }
 
 pub fn discover_herdr_agents(options: &DiscoverAgentsOptions<'_>) -> HerdrAgentDiscoveryResult {
-    let is_main = options.bot_id == "main";
-    let herdr_app_home = options
-        .herdr_app_home
-        .clone()
-        .or_else(|| is_main.then(|| options.home_dir.join(".config/herdr-app")));
-    let allow_shell = is_main && options.allow_shell_launcher;
+    discover_agents(options, None)
+}
+
+pub fn resolve_worker_launch(
+    agent: &str,
+    isolation: WorkerIsolation,
+    options: &DiscoverAgentsOptions<'_>,
+) -> CoreResult<ResolvedCliLaunch> {
+    let sandbox_path;
+    let mut options = options.clone();
+    if isolation == WorkerIsolation::Sandbox {
+        sandbox_path = options.path_env.split(':')
+            .filter(|p| Path::new(p).is_absolute() && is_safe_single_line(p))
+            .collect::<Vec<_>>().join(":");
+        options.path_env = &sandbox_path;
+    }
+    discover_agents(&options, Some(isolation)).launches.remove(agent).ok_or_else(|| {
+        CoreError::InvalidInput(format!("Invalid Worker launch configuration for agent {agent}"))
+    })
+}
+
+fn discover_agents(
+    options: &DiscoverAgentsOptions<'_>,
+    worker_isolation: Option<WorkerIsolation>,
+) -> HerdrAgentDiscoveryResult {
+    let host = worker_isolation.map_or(options.bot_id == "main", |mode| mode == WorkerIsolation::Host);
+    let herdr_app_home = if worker_isolation == Some(WorkerIsolation::Sandbox) {
+        None
+    } else {
+        options.herdr_app_home.clone()
+            .or_else(|| host.then(|| options.home_dir.join(".config/herdr-app")))
+    };
+    let allow_shell = host && options.allow_shell_launcher;
     let shell_dir = options.zdotdir.unwrap_or(options.home_dir);
     let shell_mtime = if allow_shell {
         stat_mtime_ns(&shell_dir.join(".zshrc"))
@@ -819,7 +853,7 @@ pub fn discover_herdr_agents(options: &DiscoverAgentsOptions<'_>) -> HerdrAgentD
         &serde_json::to_vec(options.bot_agents).expect("serializable Bot agent configuration"),
     );
     let cache_key = format!(
-        "{}\0{:?}\0{}\0{}\0{}\0{:?}\0{:?}\0{:?}\0{:?}\0{:?}\0{}",
+        "{}\0{worker_isolation:?}\0{:?}\0{}\0{}\0{}\0{:?}\0{:?}\0{:?}\0{:?}\0{:?}\0{}",
         options.bot_id,
         herdr_app_home,
         options.home_dir.display(),
@@ -866,7 +900,21 @@ pub fn discover_herdr_agents(options: &DiscoverAgentsOptions<'_>) -> HerdrAgentD
 
     let mut launches = HashMap::new();
     for &id in BUILTIN_CLI_AGENT_IDS {
-        let menu_label = menu_meta.get(id).map(|m| m.name.clone());
+        let menu = menu_meta.get(id);
+        let menu_label = menu.map(|m| m.name.clone());
+        let herdr_launch = |run: &[String], source: &str, label| {
+            let (command, args) = if worker_isolation == Some(WorkerIsolation::Host)
+                && allow_shell && !run[0].contains('/')
+            {
+                let mut args = vec!["-lic".into(), "\"$@\"".into(), "--".into()];
+                args.extend_from_slice(run);
+                ("/bin/zsh".to_string(), args)
+            } else {
+                (run[0].clone(), run[1..].to_vec())
+            };
+            create_launch_record(id, None, command, args, source, None,
+                BTreeMap::new(), None, label, None)
+        };
 
         // 1. Explicit bot.toml [agents.<id>] — misconfigured entries never silently fall back.
         if let Some(cfg) = options.bot_agents.get(id) {
@@ -899,24 +947,20 @@ pub fn discover_herdr_agents(options: &DiscoverAgentsOptions<'_>) -> HerdrAgentD
                 };
                 launches.insert(
                     id.to_string(),
-                    create_launch_record(
-                        id,
-                        None,
-                        run[0].clone(),
-                        run[1..].to_vec(),
-                        "herdr-program",
-                        None,
-                        BTreeMap::new(),
-                        None,
-                        label,
-                        None,
-                    ),
+                    herdr_launch(run, "herdr-program", label),
                 );
             }
             continue;
         }
 
-        // 3. Login shell function (main bot only).
+        if worker_isolation == Some(WorkerIsolation::Host)
+            && let Some(menu) = menu.filter(|menu| menu.installed && !menu.run.is_empty())
+        {
+            launches.insert(id.to_string(), herdr_launch(&menu.run, "herdr-menu", menu_label));
+            continue;
+        }
+
+        // 3. Login shell function.
         if allow_shell
             && let Some(info) = shell_probe.get(id)
             && info.kind == "function"
@@ -973,7 +1017,7 @@ pub fn discover_herdr_agents(options: &DiscoverAgentsOptions<'_>) -> HerdrAgentD
         }
 
         // 5. Built-in fallbacks (main only).
-        for candidate in builtin_fallback_paths(id, options.home_dir, is_main) {
+        for candidate in builtin_fallback_paths(id, options.home_dir, host) {
             if is_executable_regular_file(&candidate) {
                 launches.insert(
                     id.to_string(),
@@ -986,12 +1030,17 @@ pub fn discover_herdr_agents(options: &DiscoverAgentsOptions<'_>) -> HerdrAgentD
                         None,
                         BTreeMap::new(),
                         None,
-                        menu_label,
+                        menu_label.clone(),
                         None,
                     ),
                 );
                 break;
             }
+        }
+        if worker_isolation.is_some() && !launches.contains_key(id) {
+            // Core's terminal can have PATH entries that the daemon did not inherit.
+            launches.insert(id.to_string(), create_launch_record(id, None, id.to_string(),
+                Vec::new(), "fallback", None, BTreeMap::new(), None, menu_label, None));
         }
     }
 

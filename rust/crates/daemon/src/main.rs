@@ -1,5 +1,7 @@
 mod http;
 mod server;
+mod threads;
+mod worker_http;
 mod ws;
 
 #[cfg(test)]
@@ -79,8 +81,8 @@ async fn main() -> Result<()> {
     let sigint = signal(SignalKind::interrupt())?;
     let sigterm = signal(SignalKind::terminate())?;
     let mut lock = InstanceLock::acquire(&state_dir)?;
-    let core = CoreHandle::open(config).await?;
-    let state = ServerState::new(core.clone(), &token, args.generation);
+    let core = CoreHandle::open(config.clone()).await?;
+    let state = ServerState::new(core.clone(), &config, &token, args.generation);
 
     let result = async {
         let listener = TcpListener::bind((args.host.as_str(), args.port))

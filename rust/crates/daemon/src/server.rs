@@ -3,19 +3,29 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use herdr_bot_core::CoreHandle;
+use herdr_bot_core::{CoreConfig, CoreHandle};
+use herdr_bot_worker::dispatcher::DispatcherOptions;
+use herdr_bot_worker::run_store::RunStoreOptions;
+use herdr_bot_worker::supervisor::RunSupervisorOptions;
+use herdr_bot_worker::{
+    CliHcClient, HcClient, RunStore, RunSupervisor, WorkerControlPlane, WorkerDispatcher,
+};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::http;
+use crate::threads::ThreadManager;
 
 #[derive(Clone)]
 pub(crate) struct ServerState(Arc<Inner>);
 
 struct Inner {
     core: CoreHandle,
+    control_plane: WorkerControlPlane,
+    supervisor: RunSupervisor,
+    threads: ThreadManager,
     token_digest: [u8; 32],
     generation: u64,
     stopping: watch::Sender<bool>,
@@ -24,9 +34,59 @@ struct Inner {
 }
 
 impl ServerState {
-    pub(crate) fn new(core: CoreHandle, token: &str, generation: u64) -> Self {
+    pub(crate) fn new(core: CoreHandle, config: &CoreConfig, token: &str, generation: u64) -> Self {
+        Self::with_hc(
+            core,
+            config,
+            Arc::new(CliHcClient::default()),
+            token,
+            generation,
+        )
+    }
+
+    pub(crate) fn with_hc(
+        core: CoreHandle,
+        config: &CoreConfig,
+        hc: Arc<dyn HcClient>,
+        token: &str,
+        generation: u64,
+    ) -> Self {
+        let secrets = vec![token.to_owned()];
+        let notify_core = core.clone();
+        let run_store = RunStore::new(
+            core.db(),
+            RunStoreOptions {
+                secrets: secrets.clone(),
+                notify: Some(Arc::new(move || notify_core.notify_wakeups())),
+                ..Default::default()
+            },
+        );
+        let mut dispatcher_opts = DispatcherOptions::new(config.state_dir.clone());
+        dispatcher_opts.config_dir = Some(config.config_dir.clone());
+        let dispatcher = WorkerDispatcher::new(run_store, Arc::clone(&hc), dispatcher_opts);
+        let control_plane = WorkerControlPlane::new(dispatcher.clone());
+        let wake_core = core.clone();
+        let supervisor = RunSupervisor::new(
+            dispatcher,
+            RunSupervisorOptions::new(Arc::new(move |bot_id, _turn_id| {
+                wake_core.wake_summary_turns(bot_id);
+            })),
+        );
+        let threads = ThreadManager::new(
+            core.db(),
+            core.clone(),
+            hc,
+            config.config_dir.clone(),
+            config.state_dir.clone(),
+            config.env.clone(),
+            secrets,
+        );
+
         Self(Arc::new(Inner {
             core,
+            control_plane,
+            supervisor,
+            threads,
             token_digest: Sha256::digest(token).into(),
             generation,
             stopping: watch::Sender::new(false),
@@ -37,6 +97,18 @@ impl ServerState {
 
     pub(crate) fn core(&self) -> &CoreHandle {
         &self.0.core
+    }
+
+    pub(crate) fn control_plane(&self) -> &WorkerControlPlane {
+        &self.0.control_plane
+    }
+
+    pub(crate) fn supervisor(&self) -> &RunSupervisor {
+        &self.0.supervisor
+    }
+
+    pub(crate) fn threads(&self) -> &ThreadManager {
+        &self.0.threads
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -122,6 +194,12 @@ pub(crate) async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let stopping = state.0.stopping.clone();
+    let supervisor = state.supervisor().clone();
+    let supervisor_rx = state.stopping();
+    let supervisor_task = tokio::spawn(async move {
+        supervisor.run_until(supervisor_rx).await;
+    });
+
     let result = axum::serve(listener, http::router(state))
         .with_graceful_shutdown({
             let stopping = stopping.clone();
@@ -132,9 +210,9 @@ pub(crate) async fn serve(
         })
         .await;
 
-    // Axum drains HTTP requests but does not join upgraded connections. Each
-    // upgrade and warmup owns a receiver until it has released the core handle.
+    // Axum drains HTTP requests but does not join upgraded connections or the supervisor loop.
     stopping.send_replace(true);
+    let _ = supervisor_task.await;
     stopping.closed().await;
     result
 }

@@ -34,8 +34,13 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::brain::BotRuntimeManager;
-use crate::config::{find_bot_directory, is_valid_bot_id};
-use crate::db::DbHandle;
+pub use agents::{DiscoverAgentsOptions, ResolvedCliLaunch, find_executable_in_path,
+    parse_safe_env_overrides, resolve_worker_launch};
+pub use config::{WorkerIsolation, ensure_private_directory, find_bot_directory,
+    is_valid_bot_id, read_bot_settings};
+pub use board::list_runs;
+pub use db::{ChatRow, DbHandle, EnsureChatParams, append_event_in, ensure_chat_in, ensure_run_summary_turn_in_tx, now_ms};
+pub use redact::{redact_json, redact_text, sha256_utf16le_hex, strip_vt};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
@@ -271,11 +276,33 @@ where
 }
 
 impl CoreHandle {
+    pub fn db(&self) -> DbHandle {
+        self.inner.db.clone()
+    }
+
+    pub fn notify_wakeups(&self) {
+        let _ = self.inner.wakeups.send(());
+    }
+
+    pub fn wake_summary_turns(&self, bot_id: &str) {
+        let runtimes = Arc::clone(&self.inner.runtimes);
+        let bot_id = bot_id.to_owned();
+        tokio::spawn(async move {
+            let result = async {
+                let engine = run_blocking(move || runtimes.get_or_init(&bot_id)).await?;
+                engine.wake_summary_turns().await
+            }.await;
+            if let Err(err) = result {
+                eprintln!("[herdr-bot] Could not wake Run summary: {err}");
+            }
+        });
+    }
+
     pub async fn open(config: CoreConfig) -> CoreResult<Self> {
         let (wakeups, _) = broadcast::channel(256);
         let wakeups_clone = wakeups.clone();
 
-        let inner = run_blocking(move || {
+        let (inner, summary_bots) = run_blocking(move || {
             DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -302,16 +329,21 @@ impl CoreHandle {
             if !recovered.is_empty() {
                 let _ = wakeups_clone.send(());
             }
-            Ok(Arc::new(CoreInner {
+            let summary_bots = db.recover_summary_turns(&main_engine.secrets)?;
+            Ok((Arc::new(CoreInner {
                 config,
                 db,
                 runtimes,
                 wakeups: wakeups_clone,
-            }))
+            }), summary_bots))
         })
         .await?;
 
-        Ok(Self { inner })
+        let core = Self { inner };
+        for bot_id in summary_bots {
+            core.wake_summary_turns(&bot_id);
+        }
+        Ok(core)
     }
 
     /// Read durable events from the last consumed cursor after each wakeup.

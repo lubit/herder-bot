@@ -20,6 +20,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::server::ServerState;
+use crate::worker_http;
 use crate::ws;
 
 pub(crate) const CHANNEL: &str = "herdr_local";
@@ -32,24 +33,14 @@ const LEGACY_ROUTES: &[&str] = &[
     "/v1/orca/board",
     "/v1/chat/events",
     "/v1/chat/send",
+    "/v1/worker/keep",
+    "/v1/proposals/action",
     "/v1/orca/items/action",
     "/v1/corrections",
 ];
 
-const UNAVAILABLE_ROUTES: &[(&str, &str)] = &[
-    ("/v1/threads/open", "threads_unavailable"),
-    ("/v1/threads/stop", "threads_unavailable"),
-    ("/v1/threads/close", "threads_unavailable"),
-    ("/v1/projects/sync", "threads_unavailable"),
-    ("/v1/worker/dispatch", "worker_dispatch_unavailable"),
-    ("/v1/worker/keep", "worker_keep_unavailable"),
-    ("/v1/proposals/action", "proposals_unavailable"),
-    ("/v1/orca/runs/answer", "runs_unavailable"),
-    ("/v1/orca/runs/cancel", "runs_unavailable"),
-];
-
 pub(crate) fn router(state: ServerState) -> Router {
-    let mut authenticated = Router::new()
+    let authenticated = Router::new()
         .route("/v1/chat/send", post(chat_send))
         .route("/v1/chat/cancel", post(chat_cancel))
         .route("/v1/chat/events", get(chat_events))
@@ -69,14 +60,16 @@ pub(crate) fn router(state: ServerState) -> Router {
         .route("/v1/memory/recall", get(memory_recall))
         .route("/v1/orca/runs", get(list_runs))
         .route("/v1/orca/runs/get", get(list_runs))
+        .route("/v1/orca/runs/answer", post(worker_http::runs_answer))
+        .route("/v1/orca/runs/cancel", post(worker_http::runs_cancel))
+        .route("/v1/worker/dispatch", post(worker_http::worker_dispatch))
+        .route("/v1/worker/keep", post(worker_http::worker_keep))
+        .route("/v1/threads/open", post(worker_http::threads_open))
+        .route("/v1/threads/stop", post(worker_http::threads_stop))
+        .route("/v1/threads/close", post(worker_http::threads_close))
+        .route("/v1/projects/sync", post(worker_http::projects_sync))
+        .route("/v1/proposals/action", post(worker_http::proposals_action))
         .route("/v1/corrections", post(correction));
-
-    for &(path, code) in UNAVAILABLE_ROUTES {
-        authenticated = authenticated.route(
-            path,
-            post(move || async move { ApiError::new(StatusCode::SERVICE_UNAVAILABLE, code) }),
-        );
-    }
 
     authenticated
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate))
@@ -131,9 +124,10 @@ pub(crate) struct ApiError {
     status: StatusCode,
     pub(crate) code: &'static str,
     pub(crate) message: Option<String>,
+    extra: Option<serde_json::Map<String, Value>>,
 }
 
-type ApiResult<T> = Result<T, ApiError>;
+pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
 impl ApiError {
     pub(crate) fn new(status: StatusCode, code: &'static str) -> Self {
@@ -141,11 +135,17 @@ impl ApiError {
             status,
             code,
             message: None,
+            extra: None,
         }
     }
 
-    fn with_message(mut self, message: String) -> Self {
+    pub(crate) fn with_message(mut self, message: String) -> Self {
         self.message = Some(message);
+        self
+    }
+
+    pub(crate) fn with_extra(mut self, extra: serde_json::Map<String, Value>) -> Self {
+        self.extra = Some(extra);
         self
     }
 
@@ -213,11 +213,16 @@ impl IntoResponse for ApiError {
         if let Some(message) = self.message {
             body["message"] = Value::String(message);
         }
+        if let (Some(extra), Some(map)) = (self.extra, body.as_object_mut()) {
+            for (k, v) in extra {
+                map.insert(k, v);
+            }
+        }
         (self.status, Json(body)).into_response()
     }
 }
 
-struct Payload<T>(T);
+pub(crate) struct Payload<T>(pub(crate) T);
 
 impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Payload<T> {
     type Rejection = ApiError;
@@ -414,6 +419,9 @@ async fn chat_send(
     Payload(input): Payload<SendChatInput>,
 ) -> ApiResult<(StatusCode, Json<SendChatResponse>)> {
     validate_send(&input)?;
+    if state.threads().is_stopping(&input.chat_id) {
+        return Err(ApiError::new(StatusCode::CONFLICT, "thread_stopping"));
+    }
     let response = state.core().enqueue_turn(input).await?;
     let status = if response.duplicate == Some(true) {
         StatusCode::OK
@@ -765,7 +773,21 @@ async fn orca_item_action(
     {
         return Err(CoreError::InvalidInput("Invalid board action fields".into()).into());
     }
-    Ok(Json(state.core().orca_item_action(input).await?))
+    let item_id = input.request.item_id.clone();
+    let action = input.request.action.clone();
+    let choice = input.request.choice.clone();
+    let note = input.note.clone();
+    let response = state.core().orca_item_action(input).await?;
+    let status = response.status.as_deref().unwrap_or("");
+    worker_http::spawn_board_item_notify(
+        &state,
+        &item_id,
+        &action,
+        status,
+        choice.as_deref(),
+        note.as_deref(),
+    );
+    Ok(Json(response))
 }
 
 async fn stats(

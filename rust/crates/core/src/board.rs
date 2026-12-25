@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use herdr_bot_protocol::{
-    BlockerCount, BoardBotEntry, BoardSkillEntry, BoardWorker, BotHomeChat,
-    CategoryEvolutionStats, DispatchRecord, EpisodesSummary, EvolutionStatsReport,
-    ListRunsResponse, ModelCatalog, OrcaBoardItem, OrcaBoardLanes, OrcaBoardResponse,
-    OrcaItemActionInput, OrcaItemActionResponse, QuestionView, RunProgress, RunRecord,
-    RunSnapshotView, StatsResponse, SummaryChatDigest, SummaryEpisodeDigest, SummaryPendingItem,
-    SummaryResponse,
+    BlockerCount, BoardBotEntry, BoardFilePreview, BoardFiles, BoardSkillEntry,
+    BoardThreadSummary, BoardWorker, BotHomeChat, CategoryEvolutionStats, DispatchRecord,
+    EpisodesSummary, EvolutionStatsReport, ListRunsResponse, ModelCatalog, OrcaBoardItem,
+    OrcaBoardLanes, OrcaBoardResponse, OrcaItemActionInput, OrcaItemActionResponse, QuestionView,
+    RunProgress, RunRecord, RunSnapshotView, StatsResponse, SummaryChatDigest,
+    SummaryEpisodeDigest, SummaryPendingItem, SummaryResponse,
 };
 use icu_properties::CodePointMapData;
 use icu_properties::props::GeneralCategory;
@@ -313,6 +313,83 @@ fn resolve_bot_id_for_chat(chat_id: Option<&str>, bot_ids: &HashSet<&str>) -> St
     "main".to_string()
 }
 
+fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+fn read_doc_preview(path: &Path, secrets: &[String]) -> BoardFilePreview {
+    let path_str = path.to_string_lossy().into_owned();
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return BoardFilePreview {
+            path: path_str,
+            exists: false,
+            preview: String::new(),
+        };
+    };
+    if !meta.file_type().is_file() {
+        return BoardFilePreview {
+            path: path_str,
+            exists: false,
+            preview: String::new(),
+        };
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return BoardFilePreview {
+            path: path_str,
+            exists: false,
+            preview: String::new(),
+        };
+    };
+    let clean = redact_text(raw.trim(), secrets);
+    BoardFilePreview {
+        path: path_str,
+        exists: true,
+        preview: truncate_with_ellipsis(&clean, 1200),
+    }
+}
+
+fn thread_runtime(
+    terminal_id: Option<&str>,
+    provider: Option<&str>,
+    model: Option<&str>,
+    term_status: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    let running_terminal = if term_status == Some("running") {
+        terminal_id.map(ToString::to_string)
+    } else {
+        None
+    };
+    (
+        running_terminal,
+        provider.map(ToString::to_string),
+        model.map(ToString::to_string),
+        term_status.map(ToString::to_string),
+    )
+}
+
+#[derive(Debug, Clone)]
+struct RawBoardChatRow {
+    chat_id: String,
+    owner_bot_id: String,
+    channel: String,
+    scope_repo: Option<String>,
+    title: Option<String>,
+    updated_at: u64,
+    archived_at: Option<i64>,
+    terminal_id: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    term_status: Option<String>,
+    last_user_text: Option<String>,
+    last_turn_status: Option<String>,
+}
+
 pub fn build_orca_board(
     db: &DbHandle,
     config_dir: &Path,
@@ -337,6 +414,13 @@ pub fn build_orca_board(
             gateway: crate::config::GatewayConfig::default(),
         });
     }
+    let bot_dir = config_dir.join("bots").join("main");
+    let memory_dir = config_dir.join("memory");
+    let files = BoardFiles {
+        soul: read_doc_preview(&bot_dir.join("SOUL.md"), secrets),
+        memory: read_doc_preview(&bot_dir.join("MEMORY.md"), secrets),
+        user: read_doc_preview(&memory_dir.join("USER.md"), secrets),
+    };
     let bot_id_set: HashSet<&str> = discovered.iter().map(|b| b.bot_id.as_str()).collect();
 
     db.with_conn(|conn| {
@@ -345,7 +429,8 @@ pub fn build_orca_board(
         // 1. Board items
         let mut item_stmt = conn
             .prepare(
-                "SELECT rowid, item_id, chat_id, kind, status, title, payload_json, version
+                "SELECT rowid, item_id, chat_id, kind, status, title, payload_json, version,
+                        created_at, updated_at
                  FROM bot_items
                  ORDER BY updated_at DESC",
             )
@@ -367,14 +452,19 @@ pub fn build_orca_board(
                     row.get::<_, String>(5)?,
                     row.get::<_, String>(6)?,
                     row.get::<_, i64>(7)?.max(0) as u64,
+                    row.get::<_, i64>(8)?.max(0) as u64,
+                    row.get::<_, i64>(9)?.max(0) as u64,
                 ))
             })
             .map_err(|e| CoreError::Internal(format!("bot_items map error: {e}")))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| CoreError::Internal(format!("bot_items row error: {e}")))?;
 
-        for (rowid, item_id, chat_id, kind, status, title, payload_json, version) in raw_items {
-            let payload_val = serde_json::from_str::<Value>(&payload_json).unwrap_or_else(|_| json!({}));
+        for (rowid, item_id, chat_id, kind, status, title, payload_json, version, created_at, updated_at) in raw_items {
+            let payload_val = serde_json::from_str::<Value>(&payload_json)
+                .ok()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
             let clean_payload = redact_json(&payload_val, secrets);
             let terminal_id = clean_payload
                 .get("terminal_id")
@@ -392,6 +482,9 @@ pub fn build_orca_board(
                 title: redact_text(&title, secrets),
                 terminal_id,
                 chat_id,
+                payload: clean_payload,
+                created_at,
+                updated_at,
             };
 
             match status.as_str() {
@@ -408,7 +501,7 @@ pub fn build_orca_board(
         // 2. Active workers
         let mut worker_stmt = conn
             .prepare(
-                "SELECT w.work_id, w.run_id, w.terminal_id, w.human_kept,
+                "SELECT w.work_id, w.run_id, w.terminal_id, w.human_kept, w.created_at,
                         CASE WHEN json_type(i.payload_json, '$.agent') = 'text'
                              THEN COALESCE(NULLIF(json_extract(i.payload_json, '$.agent'), ''), w.source)
                              ELSE w.source END AS agent,
@@ -430,13 +523,14 @@ pub fn build_orca_board(
                 let run_id: String = row.get(1)?;
                 let terminal_id: Option<String> = row.get(2)?;
                 let human_kept: i64 = row.get(3)?;
-                let agent: String = row.get(4)?;
-                let chat_id: Option<String> = row.get(5)?;
-                let repo_path: Option<String> = row.get(6)?;
-                let close_status: Option<String> = row.get(7)?;
-                let reply_identity: Option<String> = row.get(8)?;
-                let item_title: Option<String> = row.get(9)?;
-                let item_status: Option<String> = row.get(10)?;
+                let created_at: u64 = row.get::<_, i64>(4)?.max(0) as u64;
+                let agent: String = row.get(5)?;
+                let chat_id: Option<String> = row.get(6)?;
+                let repo_path_raw: Option<String> = row.get(7)?;
+                let close_status: Option<String> = row.get(8)?;
+                let reply_identity: Option<String> = row.get(9)?;
+                let item_title: Option<String> = row.get(10)?;
+                let item_status: Option<String> = row.get(11)?;
 
                 let title = if let Some(t) = item_title {
                     redact_text(&t, secrets)
@@ -445,18 +539,19 @@ pub fn build_orca_board(
                 } else {
                     work_id.clone()
                 };
-                let repo = repo_path.as_deref().and_then(|p| {
+                let repo = repo_path_raw.as_deref().and_then(|p| {
                     Path::new(p)
                         .file_name()
                         .and_then(|n| n.to_str())
                         .map(|n| redact_text(n, secrets))
                 });
+                let repo_path = repo_path_raw.as_deref().map(|p| redact_text(p, secrets));
                 let branch = if run_id.is_empty() {
                     None
                 } else {
                     Some(format!("bot/{run_id}"))
                 };
-                let status = close_status.unwrap_or_else(|| {
+                let status = close_status.clone().unwrap_or_else(|| {
                     if reply_identity.is_some() {
                         item_status.unwrap_or_else(|| "done".to_string())
                     } else {
@@ -470,35 +565,62 @@ pub fn build_orca_board(
                     terminal_id,
                     title,
                     repo,
+                    repo_path,
                     branch,
                     agent: Some(agent),
                     status,
+                    close_status,
                     human_kept: u8::try_from(human_kept.clamp(0, 1)).unwrap_or(0),
+                    created_at,
                 })
             })
             .map_err(|e| CoreError::Internal(format!("bot_work map error: {e}")))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| CoreError::Internal(format!("bot_work row error: {e}")))?;
 
-        // 3. Chat ownership map
+        // 3. Chats, thread runtime sessions, and latest turns
         let mut chat_stmt = conn
             .prepare(
-                "SELECT c.chat_id, COALESCE(s.bot_id, c.bot_id), c.title
+                "SELECT c.chat_id, c.channel, c.scope_repo, c.title, c.updated_at, c.archived_at,
+                        COALESCE(s.bot_id, c.bot_id), s.terminal_id, s.provider, s.model,
+                        s.status AS term_status,
+                        t.user_text AS last_user_text, t.status AS last_turn_status
                  FROM chats c
                  LEFT JOIN bot_thread_sessions s USING(chat_id)
+                 LEFT JOIN chat_turns t ON t.rowid = (
+                   SELECT rowid FROM chat_turns WHERE chat_id = c.chat_id ORDER BY rowid DESC LIMIT 1
+                 )
                  ORDER BY c.updated_at DESC, c.chat_id",
             )
             .map_err(|e| CoreError::Internal(format!("chats query error: {e}")))?;
 
-        let raw_chats: Vec<(String, String, Option<String>)> = chat_stmt
+        let raw_chats: Vec<RawBoardChatRow> = chat_stmt
             .query_map([], |row| {
-                let cid: String = row.get(0)?;
-                let bid: Option<String> = row.get(1)?;
-                let title: Option<String> = row.get(2)?;
-                let resolved_bid = bid
+                let chat_id: String = row.get(0)?;
+                let channel: String = row.get(1)?;
+                let scope_repo: Option<String> = row.get(2)?;
+                let title: Option<String> = row.get(3)?;
+                let updated_at = row.get::<_, i64>(4)?.max(0) as u64;
+                let archived_at: Option<i64> = row.get(5)?;
+                let owner_raw: Option<String> = row.get(6)?;
+                let owner_bot_id = owner_raw
                     .filter(|b| !b.is_empty())
-                    .unwrap_or_else(|| resolve_bot_id_for_chat(Some(&cid), &bot_id_set));
-                Ok((cid, resolved_bid, title))
+                    .unwrap_or_else(|| resolve_bot_id_for_chat(Some(&chat_id), &bot_id_set));
+                Ok(RawBoardChatRow {
+                    chat_id,
+                    owner_bot_id,
+                    channel,
+                    scope_repo,
+                    title,
+                    updated_at,
+                    archived_at,
+                    terminal_id: row.get(7)?,
+                    provider: row.get(8)?,
+                    model: row.get(9)?,
+                    term_status: row.get(10)?,
+                    last_user_text: row.get(11)?,
+                    last_turn_status: row.get(12)?,
+                })
             })
             .map_err(|e| CoreError::Internal(format!("chats map error: {e}")))?
             .collect::<Result<Vec<_>, _>>()
@@ -506,7 +628,7 @@ pub fn build_orca_board(
 
         let owners: HashMap<&str, &str> = raw_chats
             .iter()
-            .map(|(cid, bid, _)| (cid.as_str(), bid.as_str()))
+            .map(|row| (row.chat_id.as_str(), row.owner_bot_id.as_str()))
             .collect();
         let owner_of = |chat_id: Option<&str>| -> String {
             if let Some(cid) = chat_id
@@ -519,27 +641,35 @@ pub fn build_orca_board(
 
         // 4. Skills & autonomy grants
         let mut grant_stmt = conn
-            .prepare("SELECT skill_slug, repo_scope, level FROM autonomy_grants ORDER BY updated_at DESC")
+            .prepare(
+                "SELECT skill_slug, repo_scope, level, total_runs, consecutive_clean_passes
+                 FROM autonomy_grants
+                 ORDER BY updated_at DESC",
+            )
             .map_err(|e| CoreError::Internal(format!("autonomy_grants query error: {e}")))?;
-        let mut grant_map: HashMap<(String, String), u64> = HashMap::new();
+        let mut grant_map: HashMap<(String, String), (u64, u64, u64)> = HashMap::new();
         for row in grant_stmt
             .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?.max(1) as u64,
+                    r.get::<_, i64>(3)?.max(0) as u64,
+                    r.get::<_, i64>(4)?.max(0) as u64,
                 ))
             })
             .map_err(|e| CoreError::Internal(format!("autonomy_grants map error: {e}")))?
         {
-            let (slug, scope, level) =
+            let (slug, scope, level, total_runs, consecutive_clean_passes) =
                 row.map_err(|e| CoreError::Internal(format!("autonomy_grants row error: {e}")))?;
-            grant_map.entry((slug, scope)).or_insert(level);
+            grant_map
+                .entry((slug, scope))
+                .or_insert((level, total_runs, consecutive_clean_passes));
         }
 
         let mut skill_stmt = conn
             .prepare(
-                "SELECT skill_slug, version, artifact_kind, repo_scope, status
+                "SELECT skill_slug, version, artifact_kind, repo_scope, status, created_at
                  FROM skills_registry
                  ORDER BY created_at DESC
                  LIMIT 30",
@@ -552,11 +682,12 @@ pub fn build_orca_board(
                 let artifact_kind: String = row.get(2)?;
                 let repo_scope: String = row.get(3)?;
                 let status: String = row.get(4)?;
-                let level = grant_map
+                let created_at = row.get::<_, i64>(5)?.max(0) as u64;
+                let (level, total_runs, consecutive_clean_passes) = grant_map
                     .get(&(skill_slug.clone(), repo_scope.clone()))
                     .or_else(|| grant_map.get(&(skill_slug.clone(), "*".to_string())))
                     .copied()
-                    .unwrap_or(1);
+                    .unwrap_or((1, 0, 0));
                 Ok(BoardSkillEntry {
                     skill_slug,
                     version,
@@ -564,13 +695,16 @@ pub fn build_orca_board(
                     repo_scope,
                     status,
                     level,
+                    total_runs,
+                    consecutive_clean_passes,
+                    created_at,
                 })
             })
             .map_err(|e| CoreError::Internal(format!("skills_registry map error: {e}")))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| CoreError::Internal(format!("skills_registry row error: {e}")))?;
 
-        // 5. Episodes summary
+        // 5. Episodes summary & recent episodes
         let mut ep_stmt = conn
             .prepare(
                 "SELECT verified_level, COUNT(*)
@@ -594,6 +728,36 @@ pub fn build_orca_board(
             episodes_summary.total += count;
         }
 
+        let mut recent_ep_stmt = conn
+            .prepare(
+                "SELECT episode_id, repo_slug, title, verified_level, summary_md, pitfalls_md, created_at
+                 FROM episodes
+                 WHERE deleted_at IS NULL
+                 ORDER BY created_at DESC
+                 LIMIT 8",
+            )
+            .map_err(|e| CoreError::Internal(format!("recent_episodes query error: {e}")))?;
+        let recent_episodes: Vec<SummaryEpisodeDigest> = recent_ep_stmt
+            .query_map([], |row| {
+                Ok(SummaryEpisodeDigest {
+                    episode_id: row.get(0)?,
+                    repo_slug: row.get(1)?,
+                    title: redact_text(&row.get::<_, String>(2)?, secrets),
+                    verified_level: row.get(3)?,
+                    summary_md: redact_text(&row.get::<_, String>(4)?, secrets),
+                    pitfalls_md: row
+                        .get::<_, Option<String>>(5)?
+                        .map(|p| redact_text(&p, secrets)),
+                    created_at: row.get::<_, i64>(6)?.max(0) as u64,
+                })
+            })
+            .map_err(|e| CoreError::Internal(format!("recent_episodes map error: {e}")))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| CoreError::Internal(format!("recent_episodes row error: {e}")))?;
+
+        let active_skills_count = skills.iter().filter(|s| s.status == "active").count();
+        let fallback_now = now_ms();
+
         // 6. Bot summaries
         let bots: Vec<BoardBotEntry> = discovered
             .iter()
@@ -604,18 +768,70 @@ pub fn build_orca_board(
                 } else {
                     format!("{}:home", bot.bot_id)
                 };
-                let home_row = raw_chats
+                let bot_chats: Vec<&RawBoardChatRow> = raw_chats
                     .iter()
-                    .find(|(cid, bid, _)| bid == &bot.bot_id && cid == &default_home_id)
+                    .filter(|row| row.owner_bot_id == bot.bot_id)
+                    .collect();
+                let home_row = bot_chats
+                    .iter()
+                    .copied()
+                    .find(|row| row.chat_id == default_home_id)
                     .or_else(|| {
                         if is_main {
-                            raw_chats
-                                .iter()
-                                .find(|(cid, bid, _)| bid == "main" && cid == "main")
+                            bot_chats.iter().copied().find(|row| row.chat_id == "main")
                         } else {
                             None
                         }
                     });
+
+                let threads: Vec<BoardThreadSummary> = bot_chats
+                    .iter()
+                    .copied()
+                    .filter(|row| {
+                        row.archived_at.is_none()
+                            && row.chat_id != default_home_id
+                            && !(is_main && row.chat_id == "main")
+                    })
+                    .take(8)
+                    .map(|row| {
+                        let clean_text = redact_text(
+                            &row.last_user_text
+                                .as_deref()
+                                .unwrap_or("")
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                            secrets,
+                        );
+                        let raw_title = if let Some(t) = row.title.as_deref() {
+                            t.to_string()
+                        } else if !clean_text.is_empty() {
+                            truncate_with_ellipsis(&clean_text, 36)
+                        } else if let Some(repo) = row.scope_repo.as_deref() {
+                            format!("#{repo}")
+                        } else {
+                            row.chat_id.clone()
+                        };
+                        let (terminal_id, provider, model, term_status) = thread_runtime(
+                            row.terminal_id.as_deref(),
+                            row.provider.as_deref(),
+                            row.model.as_deref(),
+                            row.term_status.as_deref(),
+                        );
+                        BoardThreadSummary {
+                            chat_id: row.chat_id.clone(),
+                            title: redact_text(&raw_title, secrets),
+                            channel: row.channel.clone(),
+                            scope_repo: row.scope_repo.clone(),
+                            updated_at: row.updated_at,
+                            last_turn_status: row.last_turn_status.clone(),
+                            terminal_id,
+                            provider,
+                            model,
+                            term_status,
+                        }
+                    })
+                    .collect();
 
                 let bot_workers: Vec<BoardWorker> = workers
                     .iter()
@@ -645,12 +861,30 @@ pub fn build_orca_board(
                     })
                     .count();
                 let working_count = bot_in_progress.len() + extra_workers;
+                let badge_count = bot_needs_you.len() + bot_in_progress.len();
                 let status = if !bot_needs_you.is_empty() {
                     "needs_you"
                 } else if working_count > 0 {
                     "working"
                 } else {
                     "idle"
+                };
+                let summary_line = if !bot_needs_you.is_empty() {
+                    format!("{} needs you", bot_needs_you.len())
+                } else if working_count > 0 {
+                    format!("{working_count} working")
+                } else {
+                    format!("{} 记忆 · {active_skills_count} 技能", episodes_summary.total)
+                };
+
+                let (home_terminal_id, home_provider, home_model, home_term_status) = match home_row {
+                    Some(row) => thread_runtime(
+                        row.terminal_id.as_deref(),
+                        row.provider.as_deref(),
+                        row.model.as_deref(),
+                        row.term_status.as_deref(),
+                    ),
+                    None => (None, None, None, None),
                 };
 
                 BoardBotEntry {
@@ -659,16 +893,25 @@ pub fn build_orca_board(
                     status: status.to_string(),
                     needs_you_count: bot_needs_you.len(),
                     working_count,
+                    badge_count,
+                    summary_line,
                     home_chat: BotHomeChat {
                         chat_id: home_row
-                            .map(|(cid, _, _)| cid.clone())
+                            .map(|row| row.chat_id.clone())
                             .unwrap_or(default_home_id),
                         title: home_row
-                            .and_then(|(_, _, t)| t.as_deref())
+                            .and_then(|row| row.title.as_deref())
                             .map(|t| redact_text(t, secrets))
                             .unwrap_or_else(|| "Home Chat".to_string()),
+                        updated_at: home_row.map(|row| row.updated_at).unwrap_or(fallback_now),
+                        last_turn_status: home_row.and_then(|row| row.last_turn_status.clone()),
+                        terminal_id: home_terminal_id,
+                        provider: home_provider,
+                        model: home_model,
+                        term_status: home_term_status,
                         workers: bot_workers,
                     },
+                    threads,
                 }
             })
             .collect();
@@ -686,6 +929,8 @@ pub fn build_orca_board(
             },
             skills,
             episodes_summary,
+            recent_episodes,
+            files,
             stats,
         })
     })
@@ -1741,7 +1986,10 @@ fn is_terminal_dispatch(status: &str) -> bool {
 fn build_run_view_in(conn: &Connection, run: RunRecord) -> CoreResult<RunSnapshotView> {
     let mut disp_stmt = conn
         .prepare(
-            "SELECT dispatch_id, seq, target_kind, target_agent, title, status, work_id, result_json
+            "SELECT dispatch_id, run_id, seq, target_kind, target_bot_id, target_agent, repo_path,
+                    title, task_spec, status, attempt_no, current_attempt_id, work_id,
+                    child_chat_id, child_turn_id, result_json, deadline_at, settled_at,
+                    created_at, updated_at
              FROM bot_run_dispatches
              WHERE run_id = ?1
              ORDER BY seq ASC",
@@ -1752,13 +2000,25 @@ fn build_run_view_in(conn: &Connection, run: RunRecord) -> CoreResult<RunSnapsho
         .query_map(params![run.run_id], |row| {
             Ok(DispatchRecord {
                 dispatch_id: row.get(0)?,
-                seq: row.get::<_, i64>(1)?.max(0) as usize,
-                target_kind: row.get(2)?,
-                target_agent: row.get(3)?,
-                title: row.get(4)?,
-                status: row.get(5)?,
-                work_id: row.get(6)?,
-                result_json: row.get(7)?,
+                run_id: row.get(1)?,
+                seq: row.get::<_, i64>(2)?.max(0) as usize,
+                target_kind: row.get(3)?,
+                target_bot_id: row.get(4)?,
+                target_agent: row.get(5)?,
+                repo_path: row.get(6)?,
+                title: row.get(7)?,
+                task_spec: row.get(8)?,
+                status: row.get(9)?,
+                attempt_no: row.get::<_, i64>(10)?.max(0) as u64,
+                current_attempt_id: row.get(11)?,
+                work_id: row.get(12)?,
+                child_chat_id: row.get(13)?,
+                child_turn_id: row.get(14)?,
+                result_json: row.get(15)?,
+                deadline_at: row.get::<_, Option<i64>>(16)?.map(|v| v.max(0) as u64),
+                settled_at: row.get::<_, Option<i64>>(17)?.map(|v| v.max(0) as u64),
+                created_at: row.get::<_, i64>(18)?.max(0) as u64,
+                updated_at: row.get::<_, i64>(19)?.max(0) as u64,
             })
         })
         .map_err(|e| CoreError::Internal(format!("bot_run_dispatches map error: {e}")))?
@@ -1767,8 +2027,10 @@ fn build_run_view_in(conn: &Connection, run: RunRecord) -> CoreResult<RunSnapsho
 
     let mut q_stmt = conn
         .prepare(
-            "SELECT q.rowid, q.question_id, q.prompt, q.choices_json, q.allow_text, q.status,
-                    q.version, q.delivered_at
+            "SELECT q.rowid, q.question_id, q.dispatch_id, q.attempt_id, q.event_id, q.kind,
+                    q.prompt, q.choices_json, q.allow_text, q.status, q.answer_text,
+                    q.answered_by, q.version, q.delivered_at, q.delivery_attempts,
+                    q.expires_at, q.created_at, q.answered_at
              FROM bot_run_questions q
              JOIN bot_run_dispatches d USING(dispatch_id)
              WHERE d.run_id = ?1
@@ -1779,21 +2041,32 @@ fn build_run_view_in(conn: &Connection, run: RunRecord) -> CoreResult<RunSnapsho
     let questions: Vec<QuestionView> = q_stmt
         .query_map(params![run.run_id], |row| {
             let rowid: i64 = row.get(0)?;
-            let choices_json: Option<String> = row.get(3)?;
+            let choices_json: Option<String> = row.get(7)?;
             let choices: Vec<String> = choices_json
                 .as_deref()
                 .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
                 .unwrap_or_default();
-            let allow_text: i64 = row.get(4)?;
+            let allow_text: i64 = row.get(8)?;
             Ok(QuestionView {
                 question_id: row.get(1)?,
+                dispatch_id: row.get(2)?,
+                attempt_id: row.get(3)?,
+                event_id: row.get(4)?,
+                kind: row.get(5)?,
                 short_id: format!("Q{rowid}"),
-                prompt: row.get(2)?,
+                prompt: row.get(6)?,
+                choices_json,
                 choices,
                 allow_text: u8::try_from(allow_text.clamp(0, 1)).unwrap_or(0),
-                status: row.get(5)?,
-                version: row.get::<_, i64>(6)?.max(0) as u64,
-                delivered_at: row.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+                status: row.get(9)?,
+                answer_text: row.get(10)?,
+                answered_by: row.get(11)?,
+                version: row.get::<_, i64>(12)?.max(0) as u64,
+                delivered_at: row.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u64),
+                delivery_attempts: row.get::<_, i64>(14)?.max(0) as u64,
+                expires_at: row.get::<_, Option<i64>>(15)?.map(|v| v.max(0) as u64),
+                created_at: row.get::<_, i64>(16)?.max(0) as u64,
+                answered_at: row.get::<_, Option<i64>>(17)?.map(|v| v.max(0) as u64),
             })
         })
         .map_err(|e| CoreError::Internal(format!("bot_run_questions map error: {e}")))?
@@ -1852,7 +2125,9 @@ pub fn list_runs(
         if let Some(rid) = run_id.map(str::trim).filter(|s| !s.is_empty()) {
             let row: Option<RunRecord> = conn
                 .query_row(
-                    "SELECT run_id, initiator_bot_id, objective, status, summary_turn_id, summary_attempts
+                    "SELECT run_id, initiator_bot_id, origin_chat_id, origin_turn_id,
+                            origin_channel, objective, delegation_depth, status,
+                            summary_turn_id, summary_attempts, created_at, updated_at, completed_at
                      FROM bot_runs
                      WHERE run_id = ?1",
                     params![rid],
@@ -1860,10 +2135,18 @@ pub fn list_runs(
                         Ok(RunRecord {
                             run_id: r.get(0)?,
                             initiator_bot_id: r.get(1)?,
-                            objective: r.get(2)?,
-                            status: r.get(3)?,
-                            summary_turn_id: r.get(4)?,
-                            summary_attempts: r.get::<_, i64>(5)?.max(0) as usize,
+                            origin_chat_id: r.get(2)?,
+                            origin_turn_id: r.get(3)?,
+                            origin_channel: r.get(4)?,
+                            objective: r.get(5)?,
+                            delegation_depth: u8::try_from(r.get::<_, i64>(6)?.clamp(0, 1))
+                                .unwrap_or(0),
+                            status: r.get(7)?,
+                            summary_turn_id: r.get(8)?,
+                            summary_attempts: r.get::<_, i64>(9)?.max(0) as usize,
+                            created_at: r.get::<_, i64>(10)?.max(0) as u64,
+                            updated_at: r.get::<_, i64>(11)?.max(0) as u64,
+                            completed_at: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
                         })
                     },
                 )
@@ -1911,7 +2194,9 @@ pub fn list_runs(
         bound_values.push(rusqlite::types::Value::Integer(limit as i64));
 
         let sql = format!(
-            "SELECT run_id, initiator_bot_id, objective, status, summary_turn_id, summary_attempts
+            "SELECT run_id, initiator_bot_id, origin_chat_id, origin_turn_id,
+                    origin_channel, objective, delegation_depth, status,
+                    summary_turn_id, summary_attempts, created_at, updated_at, completed_at
              FROM bot_runs
              {where_sql}
              ORDER BY created_at DESC, rowid DESC
@@ -1927,10 +2212,17 @@ pub fn list_runs(
                 Ok(RunRecord {
                     run_id: r.get(0)?,
                     initiator_bot_id: r.get(1)?,
-                    objective: r.get(2)?,
-                    status: r.get(3)?,
-                    summary_turn_id: r.get(4)?,
-                    summary_attempts: r.get::<_, i64>(5)?.max(0) as usize,
+                    origin_chat_id: r.get(2)?,
+                    origin_turn_id: r.get(3)?,
+                    origin_channel: r.get(4)?,
+                    objective: r.get(5)?,
+                    delegation_depth: u8::try_from(r.get::<_, i64>(6)?.clamp(0, 1)).unwrap_or(0),
+                    status: r.get(7)?,
+                    summary_turn_id: r.get(8)?,
+                    summary_attempts: r.get::<_, i64>(9)?.max(0) as usize,
+                    created_at: r.get::<_, i64>(10)?.max(0) as u64,
+                    updated_at: r.get::<_, i64>(11)?.max(0) as u64,
+                    completed_at: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
                 })
             })
             .map_err(|e| CoreError::Internal(format!("list_runs map error: {e}")))?
@@ -2151,10 +2443,28 @@ mod tests {
         let list = list_runs(&db, None, Some("main"), Some("open"), 10).unwrap();
         assert_eq!(list.runs.len(), 1);
         let view = &list.runs[0];
+        assert_eq!(view.run.origin_chat_id, "default");
+        assert_eq!(view.run.origin_turn_id, turn.turn_id);
+        assert_eq!(view.run.origin_channel, "herdr_local");
+        assert_eq!(view.run.delegation_depth, 0);
+        assert_eq!(view.run.created_at, now as u64);
+        assert_eq!(view.run.updated_at, now as u64);
+        assert_eq!(view.run.completed_at, None);
+        assert_eq!(view.dispatches[0].run_id, "run_1");
+        assert_eq!(view.dispatches[0].task_spec, "Do A");
+        assert_eq!(view.dispatches[0].attempt_no, 1);
+        assert_eq!(view.dispatches[0].current_attempt_id.as_deref(), Some("att1"));
+        assert_eq!(view.dispatches[0].created_at, now as u64);
         assert_eq!(view.progress.total, 2);
         assert_eq!(view.progress.settled, 1);
         assert_eq!(view.progress.waiting, 1);
         assert_eq!(view.questions.len(), 1);
+        assert_eq!(view.questions[0].dispatch_id, "disp_2");
+        assert_eq!(view.questions[0].attempt_id, "att2");
+        assert_eq!(view.questions[0].event_id, "ev_1");
+        assert_eq!(view.questions[0].kind, "question");
+        assert_eq!(view.questions[0].choices_json.as_deref(), Some("[\"yes\",\"no\"]"));
+        assert_eq!(view.questions[0].created_at, now as u64);
         assert!(view.questions[0].short_id.starts_with('Q'));
         assert_eq!(view.questions[0].choices, vec!["yes", "no"]);
 
@@ -2165,6 +2475,170 @@ mod tests {
         let board = build_orca_board(&db, &tmp, None, 5, None, &[]).unwrap();
         assert!(board.ok);
         assert_eq!(board.bots.len(), 1);
+    }
+
+    #[test]
+    fn orca_board_matches_bot_chat_contract_fields() {
+        let db = DbHandle::open_in_memory().unwrap();
+        let tmp = std::env::temp_dir().join(format!("herdr-board-contract-{}", Uuid::new_v4()));
+        let main_dir = tmp.join("bots").join("main");
+        let memory_dir = tmp.join("memory");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        std::fs::create_dir_all(&memory_dir).unwrap();
+        std::fs::write(main_dir.join("bot.toml"), "name = \"Main Bot\"\n").unwrap();
+        std::fs::write(main_dir.join("SOUL.md"), "# Main Soul\nsecret-token").unwrap();
+        std::fs::write(main_dir.join("MEMORY.md"), &"m".repeat(1250)).unwrap();
+        std::fs::write(memory_dir.join("USER.md"), "User profile").unwrap();
+
+        let secret = vec!["secret-token".to_string()];
+        let now = now_ms() as i64;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO chats(chat_id, bot_id, channel, scope_repo, title, created_at, updated_at)
+                 VALUES ('default', 'main', 'herdr_local', NULL, 'Home', ?1, ?1)",
+                params![now - 10],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chats(chat_id, bot_id, channel, scope_repo, title, created_at, updated_at)
+                 VALUES ('thread-1', 'main', 'herdr_local', 'herdr-bot', NULL, ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chats(chat_id, bot_id, channel, scope_repo, title, archived_at, created_at, updated_at)
+                 VALUES ('thread-arch', 'main', 'herdr_local', NULL, 'Archived', ?1, ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_thread_sessions(chat_id, bot_id, provider, model, effort, native_session_id, terminal_id, status, created_at, updated_at)
+                 VALUES ('default', 'main', 'codex', 'gpt-5', '', 'ns1', 't_home', 'stopped', ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_thread_sessions(chat_id, bot_id, provider, model, effort, native_session_id, terminal_id, status, created_at, updated_at)
+                 VALUES ('thread-1', 'main', 'claude', 'sonnet', '', 'ns2', 't_live', 'running', ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chat_turns(turn_id, chat_id, client_msg_id, user_text, turn_kind, status)
+                 VALUES ('turn_t1', 'thread-1', 'm1', 'Investigate   secret-token   regression in worker pipeline quickly please', 'user', 'running')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_items(item_id, chat_id, kind, status, title, payload_json, created_at, updated_at)
+                 VALUES ('item_ny', 'default', 'approval', 'needs_you', 'Review secret-token', '{\"summary\":\"Check secret-token\",\"choices\":[\"yes\",\"no\"],\"terminal_id\":\"t_w1\"}', ?1, ?2)",
+                params![now - 20, now - 5],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_items(item_id, chat_id, kind, status, title, payload_json, created_at, updated_at)
+                 VALUES ('work_1', 'default', 'task', 'working', 'Worker Task', '{\"agent\":\"codex\",\"terminal_id\":\"t_w1\"}', ?1, ?2)",
+                params![now - 30, now - 2],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_work(work_id, source, external_id, generation, run_id, attempt_id, host_id, terminal_id, created_at)
+                 VALUES ('work_1', 'bot', 'ext_1', 1, 'r1', 'att1', 'h1', 't_w1', ?1)",
+                params![now - 30],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_worker_attempts(work_id, chat_id, repo_path, worktree_path, attempt_path, last_activity_at, close_status)
+                 VALUES ('work_1', 'default', '/repos/herdr-bot', '/wt/r1', '/att/1', ?1, NULL)",
+                params![now - 10],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO skills_registry(skill_slug, version, artifact_kind, repo_scope, status, oracle_cmd, manifest_path, source_episodes_json, created_at)
+                 VALUES ('fmt-check', 2, 'skill', '*', 'active', 'true', '/tmp/m', '[]', ?1)",
+                params![now - 100],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO autonomy_grants(skill_slug, repo_scope, level, active_version, total_runs, consecutive_clean_passes, updated_at)
+                 VALUES ('fmt-check', '*', 3, 2, 11, 7, ?1)",
+                params![now - 50],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO episodes(episode_id, host_id, repo_slug, harness, title, goal, verified_level, summary_md, pitfalls_md, md_path, created_at)
+                 VALUES ('ep_1', 'h1', 'herdr-bot', 'codex', 'Ep secret-token', 'g', 'pitfall', 'Sum secret-token', 'Pit secret-token', '/tmp/ep1.md', ?1)",
+                params![now - 1],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        let board = build_orca_board(&db, &tmp, None, 5, None, &secret).unwrap();
+        let json_val = serde_json::to_value(&board).unwrap();
+        assert_eq!(board.bots.len(), 1);
+        let bot = &board.bots[0];
+        assert_eq!(bot.badge_count, 2);
+        assert_eq!(bot.summary_line, "1 needs you");
+        assert_eq!(bot.home_chat.updated_at, (now - 10) as u64);
+        assert_eq!(bot.home_chat.terminal_id, None);
+        assert_eq!(bot.home_chat.provider.as_deref(), Some("codex"));
+        assert_eq!(bot.home_chat.model.as_deref(), Some("gpt-5"));
+        assert_eq!(bot.home_chat.term_status.as_deref(), Some("stopped"));
+
+        assert_eq!(bot.threads.len(), 1);
+        let th = &bot.threads[0];
+        assert_eq!(th.chat_id, "thread-1");
+        assert_eq!(th.channel, "herdr_local");
+        assert_eq!(th.scope_repo.as_deref(), Some("herdr-bot"));
+        assert_eq!(th.last_turn_status.as_deref(), Some("running"));
+        assert_eq!(th.terminal_id.as_deref(), Some("t_live"));
+        assert_eq!(th.provider.as_deref(), Some("claude"));
+        assert_eq!(th.model.as_deref(), Some("sonnet"));
+        assert_eq!(th.term_status.as_deref(), Some("running"));
+        assert!(th.title.ends_with("..."));
+        assert!(!th.title.contains("secret-token"));
+
+        let worker = &bot.home_chat.workers[0];
+        assert_eq!(worker.repo_path.as_deref(), Some("/repos/herdr-bot"));
+        assert_eq!(worker.close_status, None);
+        assert_eq!(worker.created_at, (now - 30) as u64);
+
+        let item = &board.board.needs_you[0];
+        assert_eq!(item.created_at, (now - 20) as u64);
+        assert_eq!(item.updated_at, (now - 5) as u64);
+        assert_eq!(item.payload["choices"], json!(["yes", "no"]));
+        assert!(!item.payload["summary"].as_str().unwrap().contains("secret-token"));
+
+        let skill = &board.skills[0];
+        assert_eq!(skill.total_runs, 11);
+        assert_eq!(skill.consecutive_clean_passes, 7);
+        assert_eq!(skill.created_at, (now - 100) as u64);
+
+        assert_eq!(board.recent_episodes.len(), 1);
+        assert!(!board.recent_episodes[0].title.contains("secret-token"));
+        assert!(!board.recent_episodes[0].summary_md.contains("secret-token"));
+        assert!(!board.recent_episodes[0].pitfalls_md.as_deref().unwrap().contains("secret-token"));
+
+        assert!(board.files.soul.exists);
+        assert!(!board.files.soul.preview.contains("secret-token"));
+        assert!(board.files.memory.exists);
+        assert_eq!(board.files.memory.preview.chars().count(), 1203);
+        assert!(board.files.user.exists);
+        assert_eq!(board.files.user.preview, "User profile");
+
+        // Verify exact JSON keys consumed by bot-chat mod.
+        assert!(json_val["bots"][0]["badge_count"].is_number());
+        assert!(json_val["bots"][0]["summary_line"].is_string());
+        assert!(json_val["bots"][0]["threads"][0]["chat_id"].is_string());
+        assert!(json_val["bots"][0]["home_chat"]["workers"][0]["repo_path"].is_string());
+        assert!(json_val["board"]["needs_you"][0]["payload"]["choices"].is_array());
+        assert!(json_val["recent_episodes"][0]["episode_id"].is_string());
+        assert!(json_val["files"]["soul"]["preview"].is_string());
+        assert!(json_val["skills"][0]["total_runs"].is_number());
+
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]

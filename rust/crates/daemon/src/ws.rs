@@ -15,6 +15,7 @@ use crate::http::{
     validate_correction, validate_send,
 };
 use crate::server::{ServerState, Subscription, wait_for_stop};
+use crate::worker_http;
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -128,10 +129,24 @@ fn close(code: u16, reason: &'static str) -> Message {
     }))
 }
 
+enum OutgoingFrame {
+    Typed(WsServerFrame),
+    Raw(serde_json::Value),
+}
+
 fn encode(frame: WsServerFrame) -> Result<Message, axum::Error> {
     serde_json::to_string(&frame)
         .map(|json| Message::Text(json.into()))
         .map_err(axum::Error::new)
+}
+
+fn encode_outgoing(frame: OutgoingFrame) -> Result<Message, axum::Error> {
+    match frame {
+        OutgoingFrame::Typed(typed) => encode(typed),
+        OutgoingFrame::Raw(raw) => serde_json::to_string(&raw)
+            .map(|json| Message::Text(json.into()))
+            .map_err(axum::Error::new),
+    }
 }
 
 fn decode(message: Message) -> Result<WsClientFrame, &'static str> {
@@ -172,10 +187,10 @@ type ConnectionResult = Result<(), Disconnect>;
 
 async fn write_frames(
     sink: &mut SplitSink<WebSocket, Message>,
-    mut rx: mpsc::Receiver<WsServerFrame>,
+    mut rx: mpsc::Receiver<OutgoingFrame>,
 ) -> ConnectionResult {
     while let Some(frame) = rx.recv().await {
-        let message = encode(frame).map_err(|_| Disconnect::Transport)?;
+        let message = encode_outgoing(frame).map_err(|_| Disconnect::Transport)?;
         match timeout(WRITE_TIMEOUT, sink.send(message)).await {
             Ok(Ok(())) => {}
             _ => return Err(Disconnect::Transport),
@@ -184,7 +199,11 @@ async fn write_frames(
     Ok(())
 }
 
-fn queue(tx: &mpsc::Sender<WsServerFrame>, frame: WsServerFrame) -> ConnectionResult {
+fn queue(tx: &mpsc::Sender<OutgoingFrame>, frame: WsServerFrame) -> ConnectionResult {
+    queue_outgoing(tx, OutgoingFrame::Typed(frame))
+}
+
+fn queue_outgoing(tx: &mpsc::Sender<OutgoingFrame>, frame: OutgoingFrame) -> ConnectionResult {
     tx.try_send(frame).map_err(|error| match error {
         mpsc::error::TrySendError::Full(_) => Disconnect::QueueFull,
         mpsc::error::TrySendError::Closed(_) => Disconnect::Transport,
@@ -210,7 +229,7 @@ impl Cursor {
 async fn acknowledge_subscription(
     state: &ServerState,
     subscription: &Subscription,
-    tx: &mpsc::Sender<WsServerFrame>,
+    tx: &mpsc::Sender<OutgoingFrame>,
     cursor: &Cursor,
     auth: bool,
     warm: bool,
@@ -250,7 +269,7 @@ async fn read_frames(
     stream: &mut SplitStream<WebSocket>,
     state: &ServerState,
     subscription: &Subscription,
-    tx: &mpsc::Sender<WsServerFrame>,
+    tx: &mpsc::Sender<OutgoingFrame>,
     mut cursor: Cursor,
     mut wakeups: broadcast::Receiver<()>,
 ) -> ConnectionResult {
@@ -282,7 +301,14 @@ async fn read_frames(
                 cursor.pending = page.events.len() == PAGE_SIZE;
                 for (permit, event) in permits.zip(page.events) {
                     let ChatEventRecord { seq, chat_id, turn_id, kind, payload, created_at } = event;
-                    permit.send(WsServerFrame::Event { seq, chat_id, turn_id, kind, payload, created_at });
+                    permit.send(OutgoingFrame::Typed(WsServerFrame::Event {
+                        seq,
+                        chat_id,
+                        turn_id,
+                        kind,
+                        payload,
+                        created_at,
+                    }));
                     // This is a per-connection enqueue cursor. On disconnect,
                     // the client resumes from the last event it actually consumed.
                     cursor.queued_seq = seq;
@@ -295,7 +321,7 @@ async fn read_frames(
 async fn handle_frame(
     state: &ServerState,
     subscription: &Subscription,
-    tx: &mpsc::Sender<WsServerFrame>,
+    tx: &mpsc::Sender<OutgoingFrame>,
     cursor: &mut Cursor,
     frame: WsClientFrame,
 ) -> ConnectionResult {
@@ -328,6 +354,12 @@ async fn handle_frame(
             };
             if validate_send(&input).is_err() {
                 return queue(tx, protocol_error("invalid_frame"));
+            }
+            if state.threads().is_stopping(&chat_id) {
+                return queue(
+                    tx,
+                    error_frame(ApiError::new(StatusCode::CONFLICT, "thread_stopping")),
+                );
             }
             match state.core().enqueue_turn(input).await {
                 Ok(response) => {
@@ -394,8 +426,33 @@ async fn handle_frame(
                 Err(error) => error_frame(error.into()),
             }
         }
-        WsClientFrame::WorkerKeep { .. } => protocol_error("worker_keep_unavailable"),
-        WsClientFrame::ProposalAction { .. } => protocol_error("proposals_unavailable"),
+        WsClientFrame::WorkerKeep {
+            terminal_id,
+            work_id,
+            reason: _,
+        } => {
+            let value = match worker_http::keep_worker_ws(state, terminal_id, work_id).await {
+                Ok(ok) | Err(ok) => ok,
+            };
+            return queue_outgoing(tx, OutgoingFrame::Raw(value));
+        }
+        WsClientFrame::ProposalAction {
+            proposal_id,
+            action,
+            edited_content,
+        } => {
+            let value = match worker_http::proposal_action_ws(
+                state,
+                proposal_id,
+                action,
+                edited_content,
+            )
+            .await
+            {
+                Ok(ok) | Err(ok) => ok,
+            };
+            return queue_outgoing(tx, OutgoingFrame::Raw(value));
+        }
     };
     queue(tx, reply)
 }

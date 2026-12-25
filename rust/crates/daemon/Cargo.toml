@@ -15,12 +15,16 @@ clap.workspace = true
 futures-util.workspace = true
 herdr-bot-core = { path = "../core" }
 herdr-bot-protocol = { path = "../protocol" }
+herdr-bot-worker = { path = "../worker" }
 rand.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle = "2.6"
+thiserror.workspace = true
 tokio.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true

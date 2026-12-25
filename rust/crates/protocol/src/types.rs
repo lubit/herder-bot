@@ -576,18 +576,19 @@ pub struct MemoryRecallResponse {
     pub episodes: Vec<RecallEpisode>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerDispatchRequest {
+    #[serde(default = "default_chat_id")]
     pub chat_id: String,
     pub repo_path: String,
     pub task_spec: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerDispatchResponse {
     #[serde(default)]
     pub ok: bool,
@@ -601,7 +602,11 @@ pub struct WorkerDispatchResponse {
     pub worktree_path: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+fn default_json_object() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OrcaBoardItem {
     #[serde(default)]
     pub item_id: String,
@@ -619,6 +624,30 @@ pub struct OrcaBoardItem {
     pub terminal_id: Option<String>,
     #[serde(default)]
     pub chat_id: Option<String>,
+    #[serde(default = "default_json_object")]
+    pub payload: Value,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+impl Default for OrcaBoardItem {
+    fn default() -> Self {
+        Self {
+            item_id: String::new(),
+            short_id: String::new(),
+            version: 0,
+            kind: String::new(),
+            status: String::new(),
+            title: String::new(),
+            terminal_id: None,
+            chat_id: None,
+            payload: default_json_object(),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -648,13 +677,43 @@ pub struct BoardWorker {
     #[serde(default)]
     pub repo: Option<String>,
     #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
     pub branch: Option<String>,
     #[serde(default)]
     pub agent: Option<String>,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
+    pub close_status: Option<String>,
+    #[serde(default)]
     pub human_kept: u8,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardThreadSummary {
+    #[serde(default)]
+    pub chat_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub scope_repo: Option<String>,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub last_turn_status: Option<String>,
+    #[serde(default)]
+    pub terminal_id: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub term_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -663,6 +722,18 @@ pub struct BotHomeChat {
     pub chat_id: String,
     #[serde(default)]
     pub title: String,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub last_turn_status: Option<String>,
+    #[serde(default)]
+    pub terminal_id: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub term_status: Option<String>,
     #[serde(default)]
     pub workers: Vec<BoardWorker>,
 }
@@ -680,7 +751,13 @@ pub struct BoardBotEntry {
     #[serde(default)]
     pub working_count: usize,
     #[serde(default)]
+    pub badge_count: usize,
+    #[serde(default)]
+    pub summary_line: String,
+    #[serde(default)]
     pub home_chat: BotHomeChat,
+    #[serde(default)]
+    pub threads: Vec<BoardThreadSummary>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -697,6 +774,32 @@ pub struct BoardSkillEntry {
     pub status: String,
     #[serde(default = "default_skill_level")]
     pub level: u64,
+    #[serde(default)]
+    pub total_runs: u64,
+    #[serde(default)]
+    pub consecutive_clean_passes: u64,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardFilePreview {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub exists: bool,
+    #[serde(default)]
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardFiles {
+    #[serde(default)]
+    pub soul: BoardFilePreview,
+    #[serde(default)]
+    pub memory: BoardFilePreview,
+    #[serde(default)]
+    pub user: BoardFilePreview,
 }
 
 fn default_skill_level() -> u64 {
@@ -812,6 +915,10 @@ pub struct OrcaBoardResponse {
     #[serde(default)]
     pub episodes_summary: EpisodesSummary,
     #[serde(default)]
+    pub recent_episodes: Vec<SummaryEpisodeDigest>,
+    #[serde(default)]
+    pub files: BoardFiles,
+    #[serde(default)]
     pub stats: EvolutionStatsReport,
 }
 
@@ -873,13 +980,27 @@ pub struct RunRecord {
     #[serde(default)]
     pub initiator_bot_id: String,
     #[serde(default)]
+    pub origin_chat_id: String,
+    #[serde(default)]
+    pub origin_turn_id: String,
+    #[serde(default)]
+    pub origin_channel: String,
+    #[serde(default)]
     pub objective: String,
+    #[serde(default)]
+    pub delegation_depth: u8,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
     pub summary_turn_id: Option<String>,
     #[serde(default)]
     pub summary_attempts: usize,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub completed_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -887,19 +1008,43 @@ pub struct DispatchRecord {
     #[serde(default)]
     pub dispatch_id: String,
     #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
     pub seq: usize,
     #[serde(default)]
     pub target_kind: String,
     #[serde(default)]
+    pub target_bot_id: Option<String>,
+    #[serde(default)]
     pub target_agent: Option<String>,
+    #[serde(default)]
+    pub repo_path: Option<String>,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
+    pub task_spec: String,
+    #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub attempt_no: u64,
+    #[serde(default)]
+    pub current_attempt_id: Option<String>,
     #[serde(default)]
     pub work_id: Option<String>,
     #[serde(default)]
+    pub child_chat_id: Option<String>,
+    #[serde(default)]
+    pub child_turn_id: Option<String>,
+    #[serde(default)]
     pub result_json: Option<String>,
+    #[serde(default)]
+    pub deadline_at: Option<u64>,
+    #[serde(default)]
+    pub settled_at: Option<u64>,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -907,9 +1052,19 @@ pub struct QuestionView {
     #[serde(default)]
     pub question_id: String,
     #[serde(default)]
+    pub dispatch_id: String,
+    #[serde(default)]
+    pub attempt_id: String,
+    #[serde(default)]
+    pub event_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
     pub short_id: String,
     #[serde(default)]
     pub prompt: String,
+    #[serde(default)]
+    pub choices_json: Option<String>,
     #[serde(default)]
     pub choices: Vec<String>,
     #[serde(default)]
@@ -917,9 +1072,21 @@ pub struct QuestionView {
     #[serde(default)]
     pub status: String,
     #[serde(default)]
+    pub answer_text: Option<String>,
+    #[serde(default)]
+    pub answered_by: Option<String>,
+    #[serde(default)]
     pub version: u64,
     #[serde(default)]
     pub delivered_at: Option<u64>,
+    #[serde(default)]
+    pub delivery_attempts: u64,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub answered_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -944,20 +1111,23 @@ pub struct ListRunsResponse {
     pub run: Option<RunSnapshotView>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunAnswerRequest {
     pub question_id: String,
+    #[serde(alias = "expected_version")]
     pub version: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunAnswerResponse {
     #[serde(default)]
     pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<QuestionView>,
     #[serde(default)]
     pub delivery: Option<String>,
     #[serde(default)]
@@ -966,17 +1136,23 @@ pub struct RunAnswerResponse {
     pub message: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerKeepRequest {
     pub terminal_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerKeepResponse {
     #[serde(default)]
     pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_kept: Option<u8>,
     #[serde(default)]
     pub updated: usize,
     #[serde(default)]
@@ -987,14 +1163,14 @@ pub struct WorkerKeepResponse {
     pub reason: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum RunCancelRequest {
     Run { run_id: String },
     Dispatch { dispatch_id: String },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunCancelResponse {
     #[serde(default)]
     pub ok: bool,
@@ -1002,9 +1178,202 @@ pub struct RunCancelResponse {
     pub status: Option<String>,
     #[serde(default)]
     pub kept: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<DispatchRecord>,
     #[serde(default)]
     pub taken_over_dispatches: Vec<String>,
     #[serde(default)]
+    pub error: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ThreadArchivePolicy {
+    #[default]
+    Always,
+    IfEmpty,
+    Never,
+}
+
+impl ThreadArchivePolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::IfEmpty => "if_empty",
+            Self::Never => "never",
+        }
+    }
+}
+
+impl Serialize for ThreadArchivePolicy {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ThreadArchivePolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PolicyVisitor;
+        impl serde::de::Visitor<'_> for PolicyVisitor {
+            type Value = ThreadArchivePolicy;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a boolean or one of \"always\", \"if_empty\", \"never\"")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    ThreadArchivePolicy::Always
+                } else {
+                    ThreadArchivePolicy::Never
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "always" => Ok(ThreadArchivePolicy::Always),
+                    "if_empty" => Ok(ThreadArchivePolicy::IfEmpty),
+                    "never" => Ok(ThreadArchivePolicy::Never),
+                    other => Err(E::unknown_variant(other, &["always", "if_empty", "never"])),
+                }
+            }
+        }
+        deserializer.deserialize_any(PolicyVisitor)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadOpenRequest {
+    pub chat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_repo: Option<String>,
+    #[serde(default = "default_true")]
+    pub resume: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadOpenResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub chat_id: String,
+    #[serde(default)]
+    pub bot_id: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub effort: String,
+    #[serde(default)]
+    pub terminal_id: Option<String>,
+    #[serde(default)]
+    pub terminal_name: Option<String>,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub reused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadStopRequest {
+    pub chat_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadStopResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub chat_id: String,
+    #[serde(default)]
+    pub stopped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadCloseRequest {
+    pub chat_id: String,
+    #[serde(default)]
+    pub archive: ThreadArchivePolicy,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadCloseResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub chat_id: String,
+    #[serde(default)]
+    pub stopped: bool,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectEntry {
+    pub name: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectsSyncRequest {
+    #[serde(default)]
+    pub projects: Vec<ProjectEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectsSyncResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub count: usize,
+    #[serde(default)]
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalActionRequest {
+    pub proposal_id: String,
+    pub action: ProposalAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_content: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalActionResult {
+    pub proposal_id: String,
+    pub action: ProposalAction,
+    pub accepted: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalActionResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<ProposalActionResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -1559,5 +1928,66 @@ mod tests {
         assert_eq!(threads.threads.len(), 1);
         assert!(threads.threads[0].is_home);
         assert_eq!(threads.threads[0].last_turn_preview.as_deref(), Some("你好"));
+    }
+
+    #[test]
+    fn parses_stage_1b_worker_thread_and_board_dtos() {
+        let answer: RunAnswerRequest = serde_json::from_value(json!({
+            "question_id": "q_1",
+            "expected_version": 3,
+            "choice": "yes"
+        }))
+        .unwrap();
+        assert_eq!(answer.version, 3);
+        assert_eq!(answer.choice.as_deref(), Some("yes"));
+
+        assert!(
+            serde_json::from_value::<RunCancelRequest>(json!({
+                "run_id": "r1",
+                "dispatch_id": "d1"
+            }))
+            .is_err()
+        );
+        assert_eq!(
+            serde_json::from_value::<RunCancelRequest>(json!({ "dispatch_id": "d1" })).unwrap(),
+            RunCancelRequest::Dispatch {
+                dispatch_id: "d1".into()
+            }
+        );
+
+        let close_bool: ThreadCloseRequest =
+            serde_json::from_value(json!({ "chat_id": "c1", "archive": false })).unwrap();
+        assert_eq!(close_bool.archive, ThreadArchivePolicy::Never);
+        let close_mode: ThreadCloseRequest =
+            serde_json::from_value(json!({ "chat_id": "c1", "archive": "if_empty" })).unwrap();
+        assert_eq!(close_mode.archive, ThreadArchivePolicy::IfEmpty);
+        let close_default: ThreadCloseRequest =
+            serde_json::from_value(json!({ "chat_id": "c1" })).unwrap();
+        assert_eq!(close_default.archive, ThreadArchivePolicy::Always);
+        assert!(
+            serde_json::from_value::<ThreadCloseRequest>(json!({ "chat_id": "c1", "archive": "bogus" }))
+                .is_err()
+        );
+
+        let open: ThreadOpenRequest = serde_json::from_value(json!({ "chat_id": "default" })).unwrap();
+        assert!(open.resume);
+
+        let proposal: ProposalActionRequest = serde_json::from_value(json!({
+            "proposal_id": "prop_1",
+            "action": "edit",
+            "edited_content": "updated"
+        }))
+        .unwrap();
+        assert_eq!(proposal.action, ProposalAction::Edit);
+
+        let legacy_board: OrcaBoardResponse = serde_json::from_value(json!({
+            "ok": true,
+            "bots": [{ "id": "main", "name": "Bot", "home_chat": { "chat_id": "default" } }],
+            "board": { "needs_you": [{ "item_id": "i1", "title": "Approve" }] }
+        }))
+        .unwrap();
+        assert!(legacy_board.bots[0].threads.is_empty());
+        assert_eq!(legacy_board.board.needs_you[0].payload, json!({}));
+        assert!(!legacy_board.files.soul.exists);
     }
 }

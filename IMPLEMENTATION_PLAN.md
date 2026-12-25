@@ -310,3 +310,36 @@ herdr-bot/
 **Goal**: 按挂载效用自动淘汰负收益记忆/Skill；基于 `(任务 × 仓库)` 遥测驱动智能路由；按 `Bot × 仓库 × 技能版本` 开放窄域 L3→L4 独立交付与一票熔断。
 
 **Status**: Not Started
+
+---
+
+# Phase 3: 纯 Rust 化与全面清退 TypeScript / Bun
+
+> **目标**：补齐 Rust 侧剩余能力，将宿主机默认 `hc-bot`、`hc-bot-wrap`、`herdr-botd`、`hc-bot-tui` 全部切换至纯 Rust release 二进制，并彻底删除仓库内全部 TypeScript / Bun 代码与依赖。
+
+## Stage P3-1: Worker 编排、`hc-bot-wrap`、ThreadManager 与 Daemon 全路由齐平
+**Goal**: 在 Rust workspace 中新增 `crates/worker`、`crates/wrap`（`hc-bot-wrap`），对齐 `/v1/orca/board` & `/v1/orca/runs` 全部 DTO，并在 `herdr-botd` 中接通剩余 9 条 POST 路由、WS `WorkerKeep`/`ProposalAction`、`ThreadManager`、`RunSupervisor` 后台循环与 `run_summary` 认领结算。
+**Success Criteria**:
+- `cargo test --manifest-path rust/Cargo.toml --workspace` 全绿，0 warnings。
+- `hc-bot-wrap` 在 host / macOS Seatbelt sandbox 模式下单测全绿（无 Bun/TS 路径依赖）。
+- `/v1/orca/board` 与 `/v1/threads/{open,stop,close}`、`/v1/projects/sync`、`/v1/worker/{dispatch,keep}`、`/v1/orca/runs/{answer,cancel}`、`/v1/proposals/action` 与宿主机 `bot-chat` mod 契约 100% 对齐。
+**Tests**: `crates/worker` 单测（POSIX 0700/0600/O_NOFOLLOW/指纹/worktree/run_store/supervisor）、`crates/wrap` 单测、`crates/core` board & run_summary 单测、`crates/daemon` HTTP/WS/RunSupervisor 集成测试。
+**Status**: Complete
+
+## Stage P3-2: MCP Server、统一 `hc-bot` Rust CLI 与 Gateway/Gemini/Harvester/Evolution 齐平
+**Goal**: 新增 `crates/cli`（统一 `hc-bot` 二进制，覆盖 `daemon/tui/chat/mcp/worker/run/reply/board/mem/recall/stats/skill/setup`），实现 stdio MCP Server（`mcp__herdr-bot__*`）、HTTP Gateway（Anthropic/OpenAI SSE + proxy）、Gemini CLI、Unix socket `botd.sock` Harvester/Distiller/Reflection/Evolution；裁剪无调用死代码（`im-adapters`、`brain-router`、`proxy-fetch`、旧 TS TUI）。
+**Success Criteria**:
+- `hc-bot daemon start` 默认拉起原生 `herdr-botd`，`hc-bot mcp` 完整响应 `initialize`/`tools/list`/`tools/call`，`hc-bot tui` 拉起 `hc-bot-tui`。
+- `cargo test --manifest-path rust/Cargo.toml --workspace` 与 `cargo build --release --workspace` 全部通过。
+**Tests**: MCP stdio 协议测试、CLI 子命令测试、Gateway SSE 代理测试、Harvester `botd.sock` + Reflection 测试。
+**Status**: Not Started
+
+## Stage P3-3: 宿主机纯 Rust 切换与活窗口全链路实机验收
+**Goal**: 将 `~/.local/bin/hc-bot`、`~/.local/bin/hc-bot-wrap`、`.mcp.json` 切换为纯 Rust release 二进制，平滑重启活 daemon 为 `herdr-botd`，在活 Herdr 窗口完成全链路验收（对话、审批三档、MCP 工具调用、Worker 派发与接管、Dock 红点、零上下文丢失）。
+**Success Criteria**: `ps aux` 零 Bun 进程；所有活窗口功能与历史会话正常。
+**Status**: Not Started
+
+## Stage P3-4: 彻底清退 TS/Bun 代码、依赖与文档收尾
+**Goal**: 删除 `src/`、`bin/*.ts`、`tests/*.ts`、`package.json`、`tsconfig.json`、`bun.lock`、`node_modules/`（将宿主机 mod 回归校验迁为 Rust 集成测试），更新 `README.md`，移除 `IMPLEMENTATION_PLAN.md`。
+**Success Criteria**: 仓库为 100% 纯 Rust workspace，`cargo test --workspace`、`cargo clippy --workspace`、`cargo build --release --workspace` 全绿。
+**Status**: Not Started

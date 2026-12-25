@@ -31,8 +31,178 @@ struct TestDaemon {
     port: u16,
     client: Client,
     core: CoreHandle,
+    state: ServerState,
+    hc: std::sync::Arc<FakeHcClient>,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<std::io::Result<()>>,
+}
+
+#[derive(Default)]
+struct FakeHcClient {
+    inner: std::sync::Mutex<FakeHcState>,
+}
+
+#[derive(Default)]
+struct FakeHcState {
+    next_id: u64,
+    terminals: BTreeMap<String, herdr_bot_worker::hc_client::HcTerminal>,
+    launched_args: Vec<Vec<String>>,
+    killed: Vec<String>,
+    sent: Vec<(String, String)>,
+}
+
+impl FakeHcClient {
+    fn launched_args(&self) -> Vec<Vec<String>> {
+        self.inner.lock().unwrap().launched_args.clone()
+    }
+
+    fn killed(&self) -> Vec<String> {
+        self.inner.lock().unwrap().killed.clone()
+    }
+
+    fn sent(&self) -> Vec<(String, String)> {
+        self.inner.lock().unwrap().sent.clone()
+    }
+}
+
+impl herdr_bot_worker::HcClient for FakeHcClient {
+    fn ls(
+        &self,
+    ) -> herdr_bot_worker::hc_client::HcFuture<'_, Vec<herdr_bot_worker::hc_client::HcTerminal>>
+    {
+        let items = self
+            .inner
+            .lock()
+            .unwrap()
+            .terminals
+            .values()
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(items) })
+    }
+
+    fn get(
+        &self,
+        terminal: &str,
+    ) -> herdr_bot_worker::hc_client::HcFuture<'_, herdr_bot_worker::hc_client::HcTerminal> {
+        let found = {
+            let guard = self.inner.lock().unwrap();
+            guard.terminals.get(terminal).cloned().or_else(|| {
+                guard
+                    .terminals
+                    .values()
+                    .find(|t| t.name.as_deref() == Some(terminal))
+                    .cloned()
+            })
+        };
+        Box::pin(async move {
+            found.ok_or_else(|| herdr_bot_worker::HcError::Command {
+                command: "get",
+                kind: "not_found".into(),
+            })
+        })
+    }
+
+    fn core_session(
+        &self,
+    ) -> herdr_bot_worker::hc_client::HcFuture<'_, herdr_bot_worker::hc_client::HcCoreSession> {
+        Box::pin(async {
+            Ok(herdr_bot_worker::hc_client::HcCoreSession {
+                host_id: "host-test".into(),
+                core_session_id: "session-test".into(),
+            })
+        })
+    }
+
+    fn run_terminal(
+        &self,
+        args: &[String],
+    ) -> herdr_bot_worker::hc_client::HcFuture<'_, herdr_bot_worker::hc_client::HcTerminal> {
+        let mut guard = self.inner.lock().unwrap();
+        guard.launched_args.push(args.to_vec());
+        guard.next_id += 1;
+        let address = format!("t{}", guard.next_id);
+        let mut name = None;
+        let mut cwd = None;
+        let mut labels = BTreeMap::new();
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--" => break,
+                "--name" => name = iter.next().cloned(),
+                "--cwd" => cwd = iter.next().cloned(),
+                "--label" => {
+                    if let Some(pair) = iter.next()
+                        && let Some((k, v)) = pair.split_once('=')
+                    {
+                        labels.insert(k.to_string(), v.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let terminal = herdr_bot_worker::hc_client::HcTerminal {
+            address: address.clone(),
+            name,
+            cwd,
+            labels: Some(labels),
+            instance_id: Some(format!("inst-{}", guard.next_id)),
+            state: Some("live".into()),
+            created_ms: Some(1_700_000_000_000 + guard.next_id),
+            ..Default::default()
+        };
+        guard.terminals.insert(address, terminal.clone());
+        Box::pin(async move { Ok(terminal) })
+    }
+
+    fn connect_terminal_run(
+        &self,
+        _request: &herdr_bot_worker::hc_client::TerminalRunRequest,
+    ) -> herdr_bot_worker::hc_client::HcFuture<'_, herdr_bot_worker::hc_client::HcTerminal> {
+        Box::pin(async {
+            Err(herdr_bot_worker::HcError::Command {
+                command: "connect",
+                kind: "not_implemented".into(),
+            })
+        })
+    }
+
+    fn send(
+        &self,
+        terminal: &str,
+        message: &str,
+    ) -> herdr_bot_worker::hc_client::HcFuture<'_, ()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .sent
+            .push((terminal.to_string(), message.to_string()));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn kill(&self, terminal: &str) -> herdr_bot_worker::hc_client::HcFuture<'_, ()> {
+        let mut guard = self.inner.lock().unwrap();
+        guard.killed.push(terminal.to_string());
+        let key = if guard.terminals.contains_key(terminal) {
+            Some(terminal.to_string())
+        } else {
+            guard
+                .terminals
+                .iter()
+                .find(|(_, t)| t.name.as_deref() == Some(terminal))
+                .map(|(k, _)| k.clone())
+        };
+        if let Some(k) = key
+            && let Some(term) = guard.terminals.get_mut(&k)
+        {
+            term.state = Some("finished".into());
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn rm(&self, _terminal: &str) -> herdr_bot_worker::hc_client::HcFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 impl TestDaemon {
@@ -41,7 +211,7 @@ impl TestDaemon {
             "herdr-botd-test-{}",
             crate::random_token().unwrap()
         ));
-        let core = CoreHandle::open(CoreConfig {
+        let config = CoreConfig {
             state_dir: root.join("state"),
             config_dir: root.join("config"),
             cwd: root.clone(),
@@ -53,14 +223,15 @@ impl TestDaemon {
                 ),
                 ("HERDR_BOT_MODEL".into(), "deterministic".into()),
             ]),
-        })
-        .await
-        .unwrap();
+        };
+        let core = CoreHandle::open(config.clone()).await.unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (stop, stopping) = oneshot::channel();
-        let state = ServerState::new(core.clone(), TOKEN, 7);
-        let task = tokio::spawn(crate::server::serve(listener, state, async move {
+        let hc = std::sync::Arc::new(FakeHcClient::default());
+        let state = ServerState::with_hc(core.clone(), &config, hc.clone(), TOKEN, 7);
+        let serve_state = state.clone();
+        let task = tokio::spawn(crate::server::serve(listener, serve_state, async move {
             let _ = stopping.await;
         }));
         let client = Client::builder()
@@ -73,6 +244,8 @@ impl TestDaemon {
             port,
             client,
             core,
+            state,
+            hc,
             stop: Some(stop),
             task,
         }
@@ -203,30 +376,49 @@ async fn http_authentication_and_phase_three_routes() {
         json!({ "ok": false, "error": "not_found" })
     );
 
-    for (route, code) in [
-        ("/v1/threads/open", "threads_unavailable"),
-        ("/v1/threads/stop", "threads_unavailable"),
-        ("/v1/threads/close", "threads_unavailable"),
-        ("/v1/projects/sync", "threads_unavailable"),
-        ("/v1/worker/dispatch", "worker_dispatch_unavailable"),
-        ("/v1/worker/keep", "worker_keep_unavailable"),
-        ("/v1/proposals/action", "proposals_unavailable"),
-        ("/v1/orca/runs/answer", "runs_unavailable"),
-        ("/v1/orca/runs/cancel", "runs_unavailable"),
+    for route in [
+        "/v1/threads/open",
+        "/v1/threads/stop",
+        "/v1/threads/close",
+        "/v1/projects/sync",
+        "/v1/worker/dispatch",
+        "/v1/worker/keep",
+        "/v1/proposals/action",
+        "/v1/orca/runs/answer",
+        "/v1/orca/runs/cancel",
     ] {
         assert_eq!(
             request(daemon.post(route, json!({})), StatusCode::UNAUTHORIZED).await["error"],
             "unauthorized"
         );
+    }
+    for (route, expected_status) in [
+        ("/v1/threads/open", StatusCode::BAD_REQUEST),
+        ("/v1/threads/stop", StatusCode::BAD_REQUEST),
+        ("/v1/threads/close", StatusCode::BAD_REQUEST),
+        ("/v1/worker/dispatch", StatusCode::BAD_REQUEST),
+        ("/v1/worker/keep", StatusCode::BAD_REQUEST),
+        ("/v1/proposals/action", StatusCode::BAD_REQUEST),
+        ("/v1/orca/runs/answer", StatusCode::BAD_REQUEST),
+        ("/v1/orca/runs/cancel", StatusCode::BAD_REQUEST),
+    ] {
         assert_eq!(
             request(
                 daemon.post(route, json!({})).bearer_auth(TOKEN),
-                StatusCode::SERVICE_UNAVAILABLE
+                expected_status
             )
-            .await,
-            json!({ "ok": false, "error": code })
+            .await["error"],
+            "invalid_payload"
         );
     }
+    assert_eq!(
+        request(
+            daemon.post("/v1/projects/sync", json!({})).bearer_auth(TOKEN),
+            StatusCode::OK
+        )
+        .await["ok"],
+        true
+    );
     daemon.shutdown().await;
 }
 
@@ -599,21 +791,34 @@ async fn websocket_controls_and_graceful_shutdown() {
     assert!(matches!(frame(&mut socket).await,
         WsServerFrame::CorrectionOk { correction } if correction.chat_id == "other" && correction.quoted_text == "Use test data"
     ));
-    for (input, code) in [
-        (
-            json!({ "type": "worker_keep", "terminal_id": "terminal-1" }),
-            "worker_keep_unavailable",
-        ),
-        (
-            json!({ "type": "proposal_action", "proposal_id": "proposal-1", "action": "adopt" }),
-            "proposals_unavailable",
-        ),
-    ] {
-        send(&mut socket, input).await;
-        assert!(
-            matches!(frame(&mut socket).await, WsServerFrame::Error { code: Some(actual), .. } if actual == code)
-        );
-    }
+    send(
+        &mut socket,
+        json!({ "type": "worker_keep", "terminal_id": "terminal-1" }),
+    )
+    .await;
+    let keep_err = frame(&mut socket).await;
+    assert!(
+        matches!(keep_err, WsServerFrame::Error { code: Some(ref actual), reason: Some(ref reason), .. } if actual == "keep_failed" && reason == "not_found"),
+        "unexpected worker_keep frame: {keep_err:?}"
+    );
+    send(
+        &mut socket,
+        json!({ "type": "proposal_action", "proposal_id": "proposal-1", "action": "adopt" }),
+    )
+    .await;
+    let prop_raw: Value = match message(&mut socket).await {
+        Message::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+        other => panic!("expected proposal_action_ok text frame, got {other:?}"),
+    };
+    assert_eq!(
+        prop_raw,
+        json!({
+            "type": "proposal_action_ok",
+            "proposal_id": "proposal-1",
+            "action": "adopt",
+            "accepted": true
+        })
+    );
 
     let mut unauthenticated = daemon.socket().await;
     daemon.shutdown().await;
@@ -936,7 +1141,7 @@ for raw in sys.stdin:
     )
     .unwrap();
 
-    let core = CoreHandle::open(CoreConfig {
+    let config = CoreConfig {
         state_dir: root.join("state"),
         config_dir,
         cwd: root.clone(),
@@ -944,13 +1149,18 @@ for raw in sys.stdin:
             ("HOME".into(), root.join("home").display().to_string()),
             ("PATH".into(), "/usr/bin:/bin".into()),
         ]),
-    })
-    .await
-    .unwrap();
+    };
+    let core = CoreHandle::open(config.clone()).await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (stop, stopping) = oneshot::channel();
-    let state = ServerState::new(core.clone(), TOKEN, 9);
+    let state = ServerState::with_hc(
+        core.clone(),
+        &config,
+        std::sync::Arc::new(FakeHcClient::default()),
+        TOKEN,
+        9,
+    );
     let task = tokio::spawn(crate::server::serve(listener, state, async move {
         let _ = stopping.await;
     }));
@@ -1148,6 +1358,442 @@ async fn approvals_and_permissions_http_routes_enforce_auth_validation_and_persi
         .await
         .unwrap();
     assert_eq!(downgraded.permission_mode, herdr_bot_protocol::PermissionMode::None);
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn worker_error_maps_to_expected_http_statuses() {
+    use herdr_bot_worker::WorkerError;
+
+    for (err, expected_status, expected_code) in [
+        (
+            WorkerError::InvalidInput("bad"),
+            StatusCode::BAD_REQUEST,
+            "invalid_payload",
+        ),
+        (
+            WorkerError::Core(CoreError::Forbidden("denied".into())),
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        ),
+        (
+            WorkerError::NotFound("run_not_found"),
+            StatusCode::NOT_FOUND,
+            "run_not_found",
+        ),
+        (
+            WorkerError::Conflict("already_settled"),
+            StatusCode::CONFLICT,
+            "already_settled",
+        ),
+        (
+            WorkerError::VersionConflict {
+                status: "answered".into(),
+                version: 2,
+            },
+            StatusCode::CONFLICT,
+            "version_conflict",
+        ),
+        (
+            WorkerError::InvalidAnswer,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_answer",
+        ),
+        (
+            WorkerError::Unavailable("busy"),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+        ),
+    ] {
+        let resp = crate::worker_http::map_worker_error(err, "fallback").into_response();
+        assert_eq!(resp.status(), expected_status);
+        let bytes = to_bytes(resp.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], expected_code);
+        if expected_code == "version_conflict" {
+            assert_eq!(body["current"], json!({ "status": "answered", "version": 2 }));
+        }
+    }
+}
+
+#[tokio::test]
+async fn stage1b_threads_projects_stopping_guard_and_legacy_routes() {
+    let mut daemon = TestDaemon::start().await;
+
+    // 1. Open a thread: launches hc-bot-tui (zero Bun), writes .mcp.json/CLAUDE.md/AGENTS.md.
+    let opened = request(
+        daemon
+            .post(
+                "/v1/threads/open",
+                json!({
+                    "chat_id": "thread-1",
+                    "bot_id": "main",
+                    "title": "Demo   Thread",
+                    "scope_repo": "herdr-bot"
+                }),
+            )
+            .bearer_auth(TOKEN),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(opened["ok"], true);
+    assert_eq!(opened["reused"], false);
+    assert_eq!(opened["terminal_id"], "t1");
+    let launched = daemon.hc.launched_args();
+    assert_eq!(launched.len(), 1);
+    assert!(launched[0].iter().any(|a| a.contains("hc-bot-tui")));
+    assert!(launched[0].iter().any(|a| a == "--chat=thread-1"));
+    assert!(!launched[0].iter().any(|a| a == "bun"));
+
+    let main_bot_dir = daemon.root.join("config").join("bots").join("main");
+    assert!(main_bot_dir.join("CLAUDE.md").is_file());
+    assert!(main_bot_dir.join("AGENTS.md").is_file());
+    let mcp_json: Value =
+        serde_json::from_str(&fs::read_to_string(main_bot_dir.join(".mcp.json")).unwrap()).unwrap();
+    assert_eq!(mcp_json["mcpServers"]["herdr-bot"]["args"], json!(["mcp"]));
+
+    // Reopening reuses live terminal.
+    let reopened = request(
+        daemon
+            .post("/v1/threads/open", json!({ "chat_id": "thread-1", "bot_id": "main" }))
+            .bearer_auth(TOKEN),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(reopened["reused"], true);
+    assert_eq!(reopened["terminal_id"], "t1");
+
+    // Bot mismatch returns 409.
+    let mismatch = request(
+        daemon
+            .post("/v1/threads/open", json!({ "chat_id": "thread-1", "bot_id": "other" }))
+            .bearer_auth(TOKEN),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(mismatch["error"], "bot_mismatch");
+
+    // Cannot archive home chat -> 400.
+    let bad_home = request(
+        daemon
+            .post("/v1/threads/close", json!({ "chat_id": "default", "archive": "always" }))
+            .bearer_auth(TOKEN),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(bad_home["error"], "cannot_archive_home_chat");
+
+    // Sync projects writes main and sibling bot directories with markdown escaping.
+    let sibling_dir = daemon.root.join("config").join("bots").join("review");
+    fs::create_dir_all(&sibling_dir).unwrap();
+    let synced = request(
+        daemon
+            .post(
+                "/v1/projects/sync",
+                json!({
+                    "projects": [{
+                        "name": "herdr_bot",
+                        "path": "/repos/herdr-bot",
+                        "branch": "main",
+                        "space_id": "sp1"
+                    }]
+                }),
+            )
+            .bearer_auth(TOKEN),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(synced["count"], 1);
+    let main_projects = fs::read_to_string(main_bot_dir.join("projects.md")).unwrap();
+    assert!(main_projects.contains("herdr\\_bot"));
+    assert!(sibling_dir.join("projects.md").is_file());
+
+    // Stop gate returns 409 thread_stopping on HTTP and WS chat_send.
+    {
+        let _guard = daemon.state.threads().mark_stopping_for_test("thread-1");
+        let http_blocked = request(
+            daemon
+                .post(
+                    "/v1/chat/send",
+                    json!({ "chat_id": "thread-1", "client_msg_id": "stop-1", "text": "hi" }),
+                )
+                .bearer_auth(TOKEN),
+            StatusCode::CONFLICT,
+        )
+        .await;
+        assert_eq!(http_blocked["error"], "thread_stopping");
+
+        let mut ws = daemon.socket().await;
+        send(
+            &mut ws,
+            json!({ "type": "auth", "token": TOKEN, "chat_id": "thread-1" }),
+        )
+        .await;
+        assert!(matches!(frame(&mut ws).await, WsServerFrame::AuthOk { .. }));
+        send(
+            &mut ws,
+            json!({ "type": "chat_send", "chat_id": "thread-1", "client_msg_id": "stop-2", "text": "hi" }),
+        )
+        .await;
+        assert!(matches!(
+            frame(&mut ws).await,
+            WsServerFrame::Error { code: Some(code), .. } if code == "thread_stopping"
+        ));
+    }
+
+    // Stop and close empty thread with archive = "if_empty".
+    let stopped = request(
+        daemon
+            .post("/v1/threads/stop", json!({ "chat_id": "thread-1" }))
+            .bearer_auth(TOKEN),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(stopped["stopped"], true);
+    assert!(daemon.hc.killed().iter().any(|k| k.starts_with("bot-")));
+
+    let closed = request(
+        daemon
+            .post("/v1/threads/close", json!({ "chat_id": "thread-1", "archive": "if_empty" }))
+            .bearer_auth(TOKEN),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(closed["archived"], true);
+
+    // Legacy x-bot-token works for /v1/worker/keep and /v1/proposals/action.
+    let legacy_keep_miss = request(
+        daemon
+            .post("/v1/worker/keep", json!({ "terminal_id": "missing-term" }))
+            .header("x-bot-token", TOKEN),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(legacy_keep_miss["error"], "keep_failed");
+    assert_eq!(legacy_keep_miss["updated"], 0);
+
+    let legacy_prop = request(
+        daemon
+            .post(
+                "/v1/proposals/action",
+                json!({ "proposal_id": "non-db-prop", "action": "ignore" }),
+            )
+            .header("x-bot-token", TOKEN),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(legacy_prop["result"]["accepted"], false);
+
+    // Skill proposal in bot_items maps edit->defer and triggers notify on live thread terminal.
+    let live_thread = request(
+        daemon
+            .post("/v1/threads/open", json!({ "chat_id": "thread-prop", "bot_id": "main" }))
+            .bearer_auth(TOKEN),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(live_thread["ok"], true);
+    let now = herdr_bot_core::now_ms() as i64;
+    daemon
+        .core
+        .db()
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_items(item_id, chat_id, kind, status, title, payload_json, version, created_at, updated_at)
+                 VALUES ('prop_db_1', 'thread-prop', 'skill_proposal', 'needs_you', 'Check lint', '{}', 1, ?1, ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let prop_edit = request(
+        daemon
+            .post(
+                "/v1/proposals/action",
+                json!({ "proposal_id": "prop_db_1", "action": "edit", "edited_content": "tweak" }),
+            )
+            .bearer_auth(TOKEN),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(prop_edit["result"]["accepted"], true);
+    let status: String = daemon
+        .core
+        .db()
+        .with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT status FROM bot_items WHERE item_id = 'prop_db_1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(status, "waiting");
+    sleep(Duration::from_millis(80)).await;
+    assert!(
+        daemon
+            .hc
+            .sent()
+            .iter()
+            .any(|(_, msg)| msg.contains("Check lint") && msg.contains("defer"))
+    );
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn stage1b_worker_keep_run_answer_and_cancel_routes() {
+    let mut daemon = TestDaemon::start().await;
+    let now = herdr_bot_core::now_ms() as i64;
+    daemon
+        .core
+        .db()
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO chats(chat_id, bot_id, channel, created_at, updated_at)
+                 VALUES ('default', 'main', 'herdr_local', ?1, ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chat_turns(turn_id, chat_id, client_msg_id, user_text, turn_kind, status)
+                 VALUES ('turn_orig', 'default', 'c1', 'go', 'user', 'running')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_work(work_id, source, external_id, generation, run_id, attempt_id, host_id, terminal_id, created_at)
+                 VALUES ('work_kept', 'run', 'disp_kept', 1, 'r1', 'att_kept', 'host-test', 't_keep', ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_runs(run_id, initiator_bot_id, origin_chat_id, origin_turn_id, origin_channel, objective, delegation_depth, status, created_at, updated_at)
+                 VALUES ('run_1', 'main', 'default', 'turn_orig', 'herdr_local', 'ship', 0, 'running', ?1, ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_run_dispatches(dispatch_id, run_id, seq, target_kind, target_agent, title, task_spec, status, current_attempt_id, work_id, created_at, updated_at)
+                 VALUES ('disp_kept', 'run_1', 1, 'worker', 'codex', 'Task K', 'spec', 'waiting_for_input', 'att_kept', 'work_kept', ?1, ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_run_questions(question_id, dispatch_id, attempt_id, event_id, kind, prompt, choices_json, allow_text, status, version, created_at)
+                 VALUES ('q_1', 'disp_kept', 'att_kept', 'ev_1', 'question', 'Ship?', '[\"yes\",\"no\"]', 0, 'open', 1, ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+    // Missing question -> 404 question_not_found.
+    let miss_q = request(
+        daemon
+            .post(
+                "/v1/orca/runs/answer",
+                json!({ "question_id": "missing", "expected_version": 1, "choice": "yes" }),
+            )
+            .bearer_auth(TOKEN),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(miss_q["error"], "question_not_found");
+
+    // Disallowed text answer -> 422 invalid_answer.
+    let bad_ans = request(
+        daemon
+            .post(
+                "/v1/orca/runs/answer",
+                json!({ "question_id": "q_1", "expected_version": 1, "text": "freeform" }),
+            )
+            .bearer_auth(TOKEN),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(bad_ans["error"], "invalid_answer");
+
+    // Valid answer using expected_version alias -> 200 delivery = pending.
+    let answered = request(
+        daemon
+            .post(
+                "/v1/orca/runs/answer",
+                json!({ "question_id": "q_1", "expected_version": 1, "choice": "yes" }),
+            )
+            .bearer_auth(TOKEN),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(answered["ok"], true);
+    assert_eq!(answered["delivery"], "pending");
+    assert_eq!(answered["question"]["status"], "answered");
+    assert_eq!(answered["question"]["version"], 2);
+
+    // Stale version -> 409 version_conflict with current snapshot.
+    let conflict = request(
+        daemon
+            .post(
+                "/v1/orca/runs/answer",
+                json!({ "question_id": "q_1", "version": 1, "choice": "no" }),
+            )
+            .bearer_auth(TOKEN),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(conflict["error"], "version_conflict");
+    assert_eq!(conflict["current"]["version"], 2);
+
+    // WS worker_keep transitions kept work and marks dispatch taken_over.
+    let mut ws = daemon.socket().await;
+    send(
+        &mut ws,
+        json!({ "type": "auth", "token": TOKEN, "chat_id": "default" }),
+    )
+    .await;
+    assert!(matches!(frame(&mut ws).await, WsServerFrame::AuthOk { .. }));
+    send(
+        &mut ws,
+        json!({ "type": "worker_keep", "terminal_id": "t_keep", "work_id": "work_kept" }),
+    )
+    .await;
+    let kept_frame: Value = match message(&mut ws).await {
+        Message::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+        other => panic!("expected worker_keep_ok text frame, got {other:?}"),
+    };
+    assert_eq!(kept_frame["type"], "worker_keep_ok");
+    assert_eq!(kept_frame["human_kept"], 1);
+    assert_eq!(kept_frame["dispatch_status"], "taken_over");
+
+    // Cancel union rejects both run_id and dispatch_id.
+    request(
+        daemon
+            .post(
+                "/v1/orca/runs/cancel",
+                json!({ "run_id": "run_1", "dispatch_id": "disp_kept" }),
+            )
+            .bearer_auth(TOKEN),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
+    // Canceling run respects taken_over and does not kill kept terminal.
+    let canceled = request(
+        daemon
+            .post("/v1/orca/runs/cancel", json!({ "run_id": "run_1" }))
+            .bearer_auth(TOKEN),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(canceled["ok"], true);
+    assert_eq!(canceled["status"], "taken_over");
+    assert_eq!(canceled["taken_over_dispatches"], json!(["disp_kept"]));
+    assert!(daemon.hc.killed().is_empty());
 
     daemon.shutdown().await;
 }

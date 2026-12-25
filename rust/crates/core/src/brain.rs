@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use herdr_bot_protocol::{
     ApprovalDecision, ApprovalResolutionReason, CancelChatResponse, ChatApprovalsResponse,
-    ChatClearResponse, ContextRef, ContextRefKind, DecideApprovalRequest, DecideApprovalResponse,
+    ChatClearResponse, ChatTurnRecord, ContextRef, ContextRefKind, DecideApprovalRequest, DecideApprovalResponse,
     ModelCatalog, ModelCatalogProvider, ModelSelection, ModelSelectionPatch, PermissionMode,
     PermissionsResponse, SelectModelRequest, SelectModelResponse, SendChatInput, SendChatResponse,
     ToolApprovalRequestPayload, ToolApprovalResolvedPayload,
@@ -1390,6 +1390,7 @@ impl ApprovalEventSink for DbApprovalSink {
 struct BrokerControlHandler {
     broker: Arc<ApprovalBroker>,
     timeout_ms: u64,
+    summarize: bool,
 }
 
 impl ControlRequestHandler for BrokerControlHandler {
@@ -1401,6 +1402,11 @@ impl ControlRequestHandler for BrokerControlHandler {
         req: ControlCanUseToolRequest,
         cancel: CancelToken,
     ) {
+        if self.summarize && is_orchestration_tool(&req.tool_name) {
+            let line = control_response_deny(&req.request_id, "Orchestration is disabled during a Run summary");
+            tokio::spawn(async move { let _ = proc.write_line(&line).await; });
+            return;
+        }
         match self
             .broker
             .register_or_auto_allow(chat_id, turn_id, &req, self.timeout_ms)
@@ -1483,6 +1489,11 @@ impl ControlRequestHandler for BrokerControlHandler {
         };
         self.broker.cancel_turn(turn_id, reason);
     }
+}
+
+fn is_orchestration_tool(name: &str) -> bool {
+    let name = name.strip_prefix("mcp__herdr-bot__").unwrap_or(name);
+    matches!(name, "worker_dispatch" | "run_dispatch" | "bot_delegate")
 }
 
 pub struct BrainEngine {
@@ -2194,6 +2205,30 @@ impl BrainEngine {
         )?;
         self.notify_wakeups();
 
+        let response = SendChatResponse {
+            ok: true,
+            chat_id: Some(chat.chat_id.clone()),
+            turn_id: Some(turn.turn_id.clone()),
+            status: Some("queued".to_string()),
+            duplicate: Some(false),
+        };
+        self.schedule_turn(chat, turn, context_refs, Some(selection)).await;
+        Ok(response)
+    }
+
+    pub(crate) async fn wake_summary_turns(self: &Arc<Self>) -> CoreResult<()> {
+        for turn in self.db.queued_summary_turns(&self.bot_id)? {
+            if let Some(chat) = self.db.get_chat(&turn.chat_id)? {
+                self.schedule_turn(chat, turn, Vec::new(), None).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn schedule_turn(
+        self: &Arc<Self>, chat: ChatRow, turn: ChatTurnRecord, context_refs: Vec<ContextRef>,
+        selection: Option<(String, String, String, Option<u64>)>,
+    ) {
         let handle = Arc::new(ActiveTurnHandle {
             chat_id: chat.chat_id.clone(),
             turn_id: turn.turn_id.clone(),
@@ -2203,10 +2238,13 @@ impl BrainEngine {
             finished: Arc::new(AtomicBool::new(false)),
         });
 
-        self.active_turns
-            .lock()
-            .await
-            .insert(turn.turn_id.clone(), Arc::clone(&handle));
+        {
+            let mut active = self.active_turns.lock().await;
+            if self.closing.load(Ordering::Acquire) || active.contains_key(&turn.turn_id) {
+                return;
+            }
+            active.insert(turn.turn_id.clone(), Arc::clone(&handle));
+        }
 
         let engine = Arc::clone(self);
         let chat_clone = chat.clone();
@@ -2234,13 +2272,6 @@ impl BrainEngine {
             engine.active_turns.lock().await.remove(&turn_id_clone);
         });
 
-        Ok(SendChatResponse {
-            ok: true,
-            chat_id: Some(chat.chat_id),
-            turn_id: Some(turn.turn_id),
-            status: Some("queued".to_string()),
-            duplicate: Some(false),
-        })
     }
 
     pub async fn cancel_turn(
@@ -2341,9 +2372,9 @@ impl BrainEngine {
         chat: ChatRow,
         turn_id: String,
         turn_kind: String,
-        user_text: String,
+        mut user_text: String,
         context_refs: Vec<ContextRef>,
-        selection: (String, String, String, Option<u64>),
+        selection: Option<(String, String, String, Option<u64>)>,
         handle: Arc<ActiveTurnHandle>,
     ) {
         let Ok(Some(latest)) = self.db.get_turn(&turn_id) else {
@@ -2355,15 +2386,50 @@ impl BrainEngine {
         let chat = self.db.get_chat(&chat.chat_id).ok().flatten().unwrap_or(chat);
 
         let started_at = now_ms();
+        let summary = if turn_kind == "run_summary" {
+            match self.db.claim_summary(&self.bot_id, &turn_id, started_at, &self.secrets) {
+                Ok(Some(claim)) => {
+                    user_text.clone_from(&claim.prompt);
+                    Some(claim)
+                }
+                Ok(None) => return,
+                Err(err) => {
+                    eprintln!("[herdr-bot] Could not claim Run summary: {err}");
+                    return;
+                }
+            }
+        } else {
+            if self.db.update_turn_status(&turn_id, "running", Some(started_at), None, None,
+                &self.secrets).is_err() {
+                return;
+            }
+            None
+        };
+        let complete = |status: &str, reply: Option<&str>, at, payload: &Value| {
+            let result = if let Some(summary) = &summary {
+                self.db.complete_summary(&chat.chat_id, &turn_id, summary, status, reply, at, payload, &self.secrets)
+            } else {
+                self.db.complete_turn_atomic(&chat.chat_id, &turn_id, status, reply, at, payload, &self.secrets).map(|_| ())
+            };
+            if let Err(err) = result {
+                eprintln!("[herdr-bot] Could not complete turn: {err}");
+            }
+            self.notify_wakeups();
+        };
+        let selection = match selection.map(Ok).unwrap_or_else(|| {
+            self.providers.resolve_turn_selection(&ModelSelectionPatch::default())
+        }) {
+            Ok(selection) => selection,
+            Err(err) => {
+                let at = now_ms();
+                let selection = self.providers.active_selection();
+                complete("failed", None, at, &json!({"status": "failed", "error": err.to_string(),
+                    "provider": selection.provider, "model": selection.model,
+                    "duration_ms": at.saturating_sub(started_at), "recalled_count": 0}));
+                return;
+            }
+        };
         let (mut active_provider, mut active_model, requested_effort, timeout_ms) = selection;
-        let _ = self.db.update_turn_status(
-            &turn_id,
-            "running",
-            Some(started_at),
-            None,
-            None,
-            &self.secrets,
-        );
 
         let emit_status = |phase: &str,
                            provider: &str,
@@ -2428,16 +2494,7 @@ impl BrainEngine {
                 "duration_ms": now.saturating_sub(started_at),
                 "recalled_count": 0,
             });
-            let _ = self.db.complete_turn_atomic(
-                &chat.chat_id,
-                &turn_id,
-                "interrupted",
-                None,
-                now,
-                &done_payload,
-                &self.secrets,
-            );
-            self.notify_wakeups();
+            complete("interrupted", None, now, &done_payload);
             return;
         }
 
@@ -2458,16 +2515,7 @@ impl BrainEngine {
                     "duration_ms": now.saturating_sub(started_at),
                     "recalled_count": 0,
                 });
-                let _ = self.db.complete_turn_atomic(
-                    &chat.chat_id,
-                    &turn_id,
-                    "failed",
-                    None,
-                    now,
-                    &done_payload,
-                    &self.secrets,
-                );
-                self.notify_wakeups();
+                complete("failed", None, now, &done_payload);
                 return;
             }
         };
@@ -2515,6 +2563,7 @@ impl BrainEngine {
         let control_handler: Arc<dyn ControlRequestHandler> = Arc::new(BrokerControlHandler {
             broker: Arc::clone(&self.approvals),
             timeout_ms: model_cfg_for_turn.approval_timeout_ms,
+            summarize: summary.is_some(),
         });
 
         let stream_task = tokio::spawn(async move {
@@ -2842,15 +2891,7 @@ impl BrainEngine {
                     obj.insert("status".to_string(), json!("succeeded"));
                     obj.insert("reply_md".to_string(), json!(reply_md));
                 }
-                let _ = self.db.complete_turn_atomic(
-                    &chat.chat_id,
-                    &turn_id,
-                    "succeeded",
-                    Some(&reply_md),
-                    completed_at,
-                    &base_payload,
-                    &self.secrets,
-                );
+                complete("succeeded", Some(&reply_md), completed_at, &base_payload);
                 // Explicitly invalidate the persistent CLI hot slot when a run_summary completes
                 // so the next user turn always reloads history including the new summary.
                 if turn_kind == "run_summary" {
@@ -2875,15 +2916,7 @@ impl BrainEngine {
                     obj.insert("status".to_string(), json!(status));
                     obj.insert("error".to_string(), json!(err_msg));
                 }
-                let _ = self.db.complete_turn_atomic(
-                    &chat.chat_id,
-                    &turn_id,
-                    status,
-                    None,
-                    completed_at,
-                    &base_payload,
-                    &self.secrets,
-                );
+                complete(status, None, completed_at, &base_payload);
             }
             Err(StreamError::Failed(err_msg)) => {
                 let clean = redact_text(&err_msg, &self.secrets);
@@ -2891,18 +2924,9 @@ impl BrainEngine {
                     obj.insert("status".to_string(), json!("failed"));
                     obj.insert("error".to_string(), json!(clean));
                 }
-                let _ = self.db.complete_turn_atomic(
-                    &chat.chat_id,
-                    &turn_id,
-                    "failed",
-                    None,
-                    completed_at,
-                    &base_payload,
-                    &self.secrets,
-                );
+                complete("failed", None, completed_at, &base_payload);
             }
         }
-        self.notify_wakeups();
     }
 }
 
