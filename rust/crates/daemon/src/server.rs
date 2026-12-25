@@ -15,6 +15,7 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+use crate::hook_listener::HookListenerGuard;
 use crate::http;
 use crate::threads::ThreadManager;
 
@@ -23,6 +24,7 @@ pub(crate) struct ServerState(Arc<Inner>);
 
 struct Inner {
     core: CoreHandle,
+    core_config: CoreConfig,
     control_plane: WorkerControlPlane,
     supervisor: RunSupervisor,
     threads: ThreadManager,
@@ -84,6 +86,7 @@ impl ServerState {
 
         Self(Arc::new(Inner {
             core,
+            core_config: config.clone(),
             control_plane,
             supervisor,
             threads,
@@ -200,6 +203,27 @@ pub(crate) async fn serve(
         supervisor.run_until(supervisor_rx).await;
     });
 
+    let hook_task = match HookListenerGuard::bind(&state.0.core_config.state_dir).await {
+        Ok(hook_guard) => {
+            let hook_db = state.core().db();
+            let hook_cfg = state.0.core_config.clone();
+            let hook_rx = state.stopping();
+            Some(tokio::spawn(async move {
+                hook_guard.run(hook_db, hook_cfg, hook_rx).await;
+            }))
+        }
+        Err(err)
+            if err.kind() == std::io::ErrorKind::InvalidInput
+                && err.to_string().contains("SUN_LEN") =>
+        {
+            eprintln!(
+                "[herdr-botd] Skipping botd.sock hook listener (state_dir path exceeds Unix socket length limit): {err}"
+            );
+            None
+        }
+        Err(err) => return Err(err),
+    };
+
     let result = axum::serve(listener, http::router(state))
         .with_graceful_shutdown({
             let stopping = stopping.clone();
@@ -210,9 +234,12 @@ pub(crate) async fn serve(
         })
         .await;
 
-    // Axum drains HTTP requests but does not join upgraded connections or the supervisor loop.
+    // Axum drains HTTP requests but does not join upgraded connections or background loops.
     stopping.send_replace(true);
     let _ = supervisor_task.await;
+    if let Some(hook_task) = hook_task {
+        let _ = hook_task.await;
+    }
     stopping.closed().await;
     result
 }

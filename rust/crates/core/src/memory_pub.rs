@@ -449,7 +449,7 @@ fn is_item_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn is_commit_id(s: &str) -> bool {
+pub(crate) fn is_commit_id(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64)
         && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -471,7 +471,7 @@ fn is_view_path(path: &str) -> bool {
     false
 }
 
-fn is_publishable_path(path: &str) -> bool {
+pub(crate) fn is_publishable_path(path: &str) -> bool {
     if is_view_path(path) {
         return true;
     }
@@ -536,7 +536,7 @@ fn is_removable_compiled_path(path: &str) -> bool {
     false
 }
 
-fn sync_directory(dir: &Path) -> CoreResult<()> {
+pub(crate) fn sync_directory(dir: &Path) -> CoreResult<()> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -547,7 +547,7 @@ fn sync_directory(dir: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-fn write_atomic_bytes(path: &Path, bytes: &[u8], temporary: &Path, mode: u32) -> CoreResult<()> {
+pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8], temporary: &Path, mode: u32) -> CoreResult<()> {
     if fs::symlink_metadata(temporary).is_ok() {
         let _ = fs::remove_file(temporary);
     }
@@ -610,7 +610,7 @@ fn checked_memory_file_path(root: &Path, rel: &str) -> CoreResult<PathBuf> {
     Ok(full)
 }
 
-fn read_memory_file(root: &Path, rel: &str) -> CoreResult<Option<String>> {
+pub(crate) fn read_memory_file(root: &Path, rel: &str) -> CoreResult<Option<String>> {
     let full = checked_memory_file_path(root, rel)?;
     read_bot_file_under(root, &full)
 }
@@ -777,11 +777,11 @@ fn write_cursor_key(root: &Path) -> String {
     format!("memory_write:{}", sha256_hex(root.to_string_lossy().as_bytes()))
 }
 
-fn publication_trailer(id: &str) -> String {
+pub(crate) fn publication_trailer(id: &str) -> String {
     format!("Herdr-Memory-Publication: {id}")
 }
 
-fn is_publication_commit(
+pub(crate) fn is_publication_commit(
     git: &MemoryGit<'_>,
     commit: &str,
     parent: Option<&str>,
@@ -1457,27 +1457,27 @@ pub fn write_memory_commit_in(
     Ok(commit)
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct MemoryItemRow {
-    bot_id: String,
-    scope: String,
-    canonical_repo_id: Option<String>,
-    repo_slug: Option<String>,
-    kind: String,
-    title: String,
-    content_md: String,
-    verified_level: String,
-    pinned: i64,
-    item_id: String,
-    status: String,
-    supersedes_id: Option<String>,
-    evidence_episodes_json: String,
-    linked_files_json: String,
-    recall_count: i64,
-    helpful_score: f64,
-    last_recalled_at: Option<i64>,
-    created_at: i64,
-    updated_at: i64,
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub(crate) struct MemoryItemRow {
+    pub(crate) bot_id: String,
+    pub(crate) scope: String,
+    pub(crate) canonical_repo_id: Option<String>,
+    pub(crate) repo_slug: Option<String>,
+    pub(crate) kind: String,
+    pub(crate) title: String,
+    pub(crate) content_md: String,
+    pub(crate) verified_level: String,
+    pub(crate) pinned: i64,
+    pub(crate) item_id: String,
+    pub(crate) status: String,
+    pub(crate) supersedes_id: Option<String>,
+    pub(crate) evidence_episodes_json: String,
+    pub(crate) linked_files_json: String,
+    pub(crate) recall_count: i64,
+    pub(crate) helpful_score: f64,
+    pub(crate) last_recalled_at: Option<i64>,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
 }
 
 fn verified_weight(level: &str) -> f64 {
@@ -1591,7 +1591,7 @@ fn render_compiled_doc(
     }
 }
 
-fn memory_item_document(item: &MemoryItemRow) -> CoreResult<String> {
+pub(crate) fn memory_item_document(item: &MemoryItemRow) -> CoreResult<String> {
     let mut doc = item.clone();
     doc.recall_count = 0;
     doc.last_recalled_at = None;

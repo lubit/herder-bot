@@ -27,6 +27,33 @@ pub fn read_answer(path: &Path, event_id: &str, secrets: &[String]) -> WorkerRes
     read_worker_answer(path, None, event_id, secrets)
 }
 
+pub fn consume_worker_reply(
+    store: &RunStore,
+    work_id: &str,
+    terminal_id: &str,
+) -> WorkerResult<Option<serde_json::Value>> {
+    let Some(work) = store.read(|conn| Ok(WorkerAttempt::in_db(conn, work_id)?))? else {
+        return Ok(None);
+    };
+    if work.terminal_id.as_deref() != Some(terminal_id) {
+        return Ok(None);
+    }
+    consume_independent_reply(store, &work)?;
+    store.read(|conn| {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT i.payload_json
+                 FROM bot_worker_attempts a
+                 JOIN bot_items i ON i.item_id = a.work_id
+                 WHERE a.work_id = ?1 AND a.reply_identity IS NOT NULL",
+                [work_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+    })
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct LegacyReply {

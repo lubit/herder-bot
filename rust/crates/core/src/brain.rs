@@ -219,6 +219,8 @@ pub struct ProviderRegistry {
     mcp_config_path: Option<PathBuf>,
     gateway_configured: bool,
     gateway_models: Vec<String>,
+    gateway_config: Option<crate::config::ResolvedGatewayConfig>,
+    gateway_runtime: StdMutex<Option<(DbHandle, PathBuf, RepositoryScope)>>,
     pub pool: PersistentCliPool,
     model_state: StdMutex<ModelRuntimeState>,
 }
@@ -272,7 +274,8 @@ impl ProviderRegistry {
             resolve_gateway_config(&bot_cfg.bot.gateway, &core.env, &bot_cfg.bot_id);
         let gateway_configured = resolved_gateway.is_some();
         let gateway_models = resolved_gateway
-            .map(|g| g.models)
+            .as_ref()
+            .map(|g| g.models.clone())
             .unwrap_or_default();
         let home_dir = resolve_home_dir(&core.env);
         let allow_shell_launcher =
@@ -292,6 +295,8 @@ impl ProviderRegistry {
             mcp_config_path,
             gateway_configured,
             gateway_models,
+            gateway_config: resolved_gateway,
+            gateway_runtime: StdMutex::new(None),
             pool,
             model_state: StdMutex::new(ModelRuntimeState {
                 config: initial_model,
@@ -301,6 +306,15 @@ impl ProviderRegistry {
                 config_error: None,
             }),
         })
+    }
+
+    pub fn set_gateway_runtime(
+        &self,
+        db: DbHandle,
+        memory_dir: PathBuf,
+        repositories: RepositoryScope,
+    ) {
+        *self.gateway_runtime.lock().unwrap() = Some((db, memory_dir, repositories));
     }
 
     pub fn refresh_bot_settings_from_disk(&self) {
@@ -587,11 +601,7 @@ impl ProviderRegistry {
             {
                 provider = (*first_cli).to_string();
             } else if self.gateway_configured {
-                return Err(CoreError::Unavailable {
-                    code: "gateway_unavailable",
-                    message: "Gateway HTTP provider is not yet enabled in Rust Phase 2a"
-                        .to_string(),
-                });
+                provider = "gateway".to_string();
             } else {
                 return Err(CoreError::Unavailable {
                     code: "no_provider_available",
@@ -839,10 +849,45 @@ impl ProviderRegistry {
                 on_chunk(ModelStreamChunk::Delta { text: reply });
                 Ok(())
             }
-            "gateway" => Err(StreamError::Failed(
-                "gateway_unavailable: Gateway HTTP provider is not yet enabled in Rust Phase 2a"
-                    .to_string(),
-            )),
+            "gateway" => {
+                let Some(ref gw_cfg) = self.gateway_config else {
+                    return Err(StreamError::Failed(
+                        "gateway: not configured (set [gateway].base_url or HERDR_BOT_GATEWAY_URL)"
+                            .to_string(),
+                    ));
+                };
+                let (db, memory_dir, repositories) = match self
+                    .gateway_runtime
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .cloned()
+                {
+                    Some((d, m, r)) => (Some(d), Some(m), Some(r)),
+                    None => (None, None, None),
+                };
+                let tool_ctx = crate::gateway::GatewayToolContext {
+                    bot_id: self.bot_id.clone(),
+                    bot_dir: self.bot_dir.clone(),
+                    bot_descriptor: self.bot_descriptor.clone(),
+                    cwd: self.cwd.clone(),
+                    home_dir: self.home_dir.clone(),
+                    secrets: self.secrets.clone(),
+                    db,
+                    memory_dir,
+                    repositories,
+                };
+                crate::gateway::stream_gateway_turn(
+                    gw_cfg,
+                    &tool_ctx,
+                    request,
+                    model,
+                    effort,
+                    cancel,
+                    on_chunk,
+                )
+                .await
+            }
             "gemini" => {
                 let discovery = self.discover();
                 let Some(launch) = discovery.launches.get("gemini") else {
@@ -1524,6 +1569,11 @@ impl BrainEngine {
         let providers = Arc::new(ProviderRegistry::from_bot_config(core, bot_cfg, desc)?);
         let secrets = providers.secrets.clone();
         let repositories = RepositoryScope::for_bot(bot_cfg, desc, &core.cwd);
+        providers.set_gateway_runtime(
+            db.clone(),
+            bot_cfg.memory_dir.clone(),
+            repositories.clone(),
+        );
         let approval_sink = Arc::new(DbApprovalSink::new(
             db.clone(),
             wakeups.clone(),

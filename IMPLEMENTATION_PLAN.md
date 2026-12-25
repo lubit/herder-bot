@@ -332,12 +332,12 @@ herdr-bot/
 - `hc-bot daemon start` 默认拉起原生 `herdr-botd`，`hc-bot mcp` 完整响应 `initialize`/`tools/list`/`tools/call`，`hc-bot tui` 拉起 `hc-bot-tui`。
 - `cargo test --manifest-path rust/Cargo.toml --workspace` 与 `cargo build --release --workspace` 全部通过。
 **Tests**: MCP stdio 协议测试、CLI 子命令测试、Gateway SSE 代理测试、Harvester `botd.sock` + Reflection 测试。
-**Status**: Not Started
+**Status**: Complete
 
 ## Stage P3-3: 宿主机纯 Rust 切换与活窗口全链路实机验收
 **Goal**: 将 `~/.local/bin/hc-bot`、`~/.local/bin/hc-bot-wrap`、`.mcp.json` 切换为纯 Rust release 二进制，平滑重启活 daemon 为 `herdr-botd`，在活 Herdr 窗口完成全链路验收（对话、审批三档、MCP 工具调用、Worker 派发与接管、Dock 红点、零上下文丢失）。
 **Success Criteria**: `ps aux` 零 Bun 进程；所有活窗口功能与历史会话正常。
-**Status**: Not Started
+**Status**: In Progress
 
 ## Stage P3-4: 彻底清退 TS/Bun 代码、依赖与文档收尾
 **Goal**: 删除 `src/`、`bin/*.ts`、`tests/*.ts`、`package.json`、`tsconfig.json`、`bun.lock`、`node_modules/`（将宿主机 mod 回归校验迁为 Rust 集成测试），更新 `README.md`，移除 `IMPLEMENTATION_PLAN.md`。

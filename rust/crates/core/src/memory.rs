@@ -43,7 +43,6 @@ pub struct MemorySearchOptions<'a> {
     pub pitfalls_only: bool,
 }
 
-#[cfg(test)]
 pub fn episode_scope_record(
     bot_id: &str,
     scope: &str,
@@ -59,7 +58,6 @@ pub fn episode_scope_record(
     format!("{EPISODE_SCOPE_PREFIX}{payload}")
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct EpisodeRow {
     pub episode_id: String,
@@ -215,7 +213,6 @@ pub fn memory_tokens(text: &str, for_index: bool) -> Vec<String> {
     tokens
 }
 
-#[cfg(test)]
 pub fn save_episode_in(conn: &Connection, row: &EpisodeRow) -> CoreResult<()> {
     conn.execute(
         "INSERT INTO episodes(
@@ -380,7 +377,7 @@ pub(crate) struct RefreshedItemEvidence {
     pub evidence_episodes_json: String,
 }
 
-fn parse_episode_scope_from_commits(
+pub(crate) fn parse_episode_scope_from_commits(
     git_commits_json: Option<&str>,
 ) -> Option<(String, String, Option<String>)> {
     let raw = git_commits_json?;

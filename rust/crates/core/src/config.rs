@@ -202,9 +202,11 @@ pub struct ResolvedGatewayConfig {
     pub format: String,
     pub base_url: String,
     pub api_key: String,
+    pub auth_header: Option<String>,
     pub proxy: Option<String>,
     pub model: String,
     pub models: Vec<String>,
+    pub max_tool_steps: usize,
     pub effort_mode: String,
 }
 
@@ -1040,9 +1042,11 @@ pub fn resolve_gateway_config(
             format: format.to_string(),
             base_url: trimmed_url.to_string(),
             api_key,
+            auth_header: cfg.auth_header.clone(),
             proxy,
             model: selected,
             models,
+            max_tool_steps: cfg.max_tool_steps,
             effort_mode: cfg.effort_mode.clone(),
         })
     };

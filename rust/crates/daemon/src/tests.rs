@@ -207,9 +207,9 @@ impl herdr_bot_worker::HcClient for FakeHcClient {
 
 impl TestDaemon {
     async fn start() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "herdr-botd-test-{}",
-            crate::random_token().unwrap()
+        let root = PathBuf::from("/tmp").join(format!(
+            "hb-test-{}",
+            &crate::random_token().unwrap()[..12]
         ));
         let config = CoreConfig {
             state_dir: root.join("state"),
@@ -1796,4 +1796,105 @@ async fn stage1b_worker_keep_run_answer_and_cancel_routes() {
     assert!(daemon.hc.killed().is_empty());
 
     daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn botd_sock_hook_listener_ingests_transcript_and_cleans_stale_socket() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixStream;
+
+    let id = &uuid::Uuid::new_v4().simple().to_string()[..10];
+    let root = std::path::PathBuf::from(format!("/tmp/hb-sock-{id}"));
+    let state_dir = root.join("st");
+    let config_dir = root.join("cfg");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+
+    // Seed a stale socket file that refuses connections.
+    let sock_path = state_dir.join("botd.sock");
+    {
+        let _stale = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    }
+    assert!(sock_path.exists());
+
+    let core_cfg = CoreConfig {
+        state_dir: state_dir.clone(),
+        config_dir: config_dir.clone(),
+        cwd: root.clone(),
+        env: BTreeMap::new(),
+    };
+    let core = CoreHandle::open(core_cfg.clone()).await.unwrap();
+    let db = core.db();
+    let guard = crate::hook_listener::HookListenerGuard::bind(&state_dir)
+        .await
+        .unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(guard.run(db.clone(), core_cfg, stop_rx));
+
+    // Write a transcript JSONL file and deliver a Stop hook over botd.sock.
+    let transcript = root.join("tx.jsonl");
+    let lines = [
+        json!({
+            "type": "user",
+            "role": "user",
+            "cwd": root.display().to_string(),
+            "message": { "role": "user", "content": "fix hook listener" },
+            "timestamp": 1_700_000_000_000u64
+        })
+        .to_string(),
+        json!({
+            "type": "user",
+            "role": "user",
+            "message": { "role": "user", "content": "don't skip stale probe" },
+            "timestamp": 1_700_000_001_000u64
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    fs::write(&transcript, format!("{lines}\n")).unwrap();
+
+    let hook_frame = format!(
+        "{}\n",
+        json!({
+            "harness": "claude",
+            "payload": {
+                "hook_event_name": "Stop",
+                "transcript_path": transcript.display().to_string(),
+                "test_exit_code": 0
+            }
+        })
+    );
+    let mut client = UnixStream::connect(&sock_path).await.unwrap();
+    client.write_all(hook_frame.as_bytes()).await.unwrap();
+    client.shutdown().await.unwrap();
+    drop(client);
+
+    // Oversized frame (>256 KiB) must be dropped without crashing the listener.
+    let mut big_client = UnixStream::connect(&sock_path).await.unwrap();
+    let oversized = vec![b'a'; 260 * 1024];
+    let _ = big_client.write_all(&oversized).await;
+    drop(big_client);
+
+    // Wait briefly for spawn_blocking hook ingestion.
+    let mut ingested = 0i64;
+    for _ in 0..40 {
+        ingested = db
+            .with_conn(|conn| {
+                Ok(conn
+                    .query_row("SELECT COUNT(*) FROM episodes", [], |r| r.get(0))
+                    .unwrap())
+            })
+            .unwrap();
+        if ingested > 0 {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(ingested, 1);
+
+    stop_tx.send_replace(true);
+    task.await.unwrap();
+    assert!(!sock_path.exists());
+
+    let _ = fs::remove_dir_all(&root);
 }

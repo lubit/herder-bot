@@ -6,7 +6,11 @@ mod brain;
 mod config;
 mod db;
 mod effort;
+mod evolution;
+mod gateway;
+mod harvester;
 mod memory;
+mod memory_ops;
 mod memory_pub;
 mod migrate;
 mod pool;
@@ -36,11 +40,29 @@ use uuid::Uuid;
 use crate::brain::BotRuntimeManager;
 pub use agents::{DiscoverAgentsOptions, ResolvedCliLaunch, find_executable_in_path,
     parse_safe_env_overrides, resolve_worker_launch};
-pub use config::{WorkerIsolation, ensure_private_directory, find_bot_directory,
-    is_valid_bot_id, read_bot_settings};
-pub use board::list_runs;
+pub use board::{get_stats, list_runs};
+pub use config::{
+    BotConfig, BotDescriptor, WorkerIsolation, collect_runtime_secrets, describe_bot,
+    ensure_private_directory, find_bot_directory, is_valid_bot_id, list_bots, load_bot_config,
+    read_bot_settings,
+};
 pub use db::{ChatRow, DbHandle, EnsureChatParams, append_event_in, ensure_chat_in, ensure_run_summary_turn_in_tx, now_ms};
+pub use evolution::{
+    adopt_candidate, approve_promotion, evaluate_candidate, list_skills_and_grants,
+    propose_candidates,
+};
+pub use harvester::{BackfillResult, backfill_transcripts, handle_hook_event};
+pub use memory::{
+    EpisodeRow, MemoryAccess, MemorySearchHit, MemorySearchOptions, episode_scope_record,
+    memory_recall, repo_pitfalls_in, sanitize_repo_slug, search_memory_in,
+};
+pub use memory_ops::{
+    EpisodeInput, distill_episode, forget_episode, rollback_memory_commit, run_memory_gc,
+    run_reflection, undo_last_memory_commit,
+};
+pub use memory_pub::{MemoryGit, reconcile_memory_on_startup};
 pub use redact::{redact_json, redact_text, sha256_utf16le_hex, strip_vt};
+pub use repo_id::{RepositoryScope, canonical_repo_id, repository_slug, try_canonical_repo_id};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {

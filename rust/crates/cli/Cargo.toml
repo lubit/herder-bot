@@ -1,0 +1,22 @@
+[package]
+name = "herdr-bot-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hc-bot"
+path = "src/main.rs"
+
+[dependencies]
+herdr-bot-core = { path = "../core" }
+herdr-bot-protocol = { path = "../protocol" }
+herdr-bot-worker = { path = "../worker" }
+libc.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+uuid.workspace = true
