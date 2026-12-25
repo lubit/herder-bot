@@ -51,7 +51,7 @@ Commands
   /thinking [summary|on|off] Show or toggle thinking mode (default: summary)
   /approve [once|session]    Approve pending tool request (or press y / a)
   /deny [reason...]          Deny pending tool request (or press n)
-  /permission [ask|none]     Show or set tool approval mode (main bot, Claude)
+  /permission [none|ask|auto]  Show or set tool approval mode (main bot, Claude)
   /copy [reply|code] Copy latest reply or last code block to clipboard
   /files [path]      Browse files with yazi and insert selected paths
   /edit [path]       Edit a file or draft in an external editor
@@ -618,8 +618,9 @@ pub async fn execute_slash_command(
             }
             let mode = match arg.to_ascii_lowercase().as_str() {
                 "ask" => PermissionMode::Ask,
+                "auto" => PermissionMode::Auto,
                 "none" => PermissionMode::None,
-                _ => return Err("Usage: /permission [ask|none]".to_string()),
+                _ => return Err("Usage: /permission [none|ask|auto]".to_string()),
             };
             let perms = ctx
                 .client
@@ -629,10 +630,16 @@ pub async fn execute_slash_command(
                 })
                 .await
                 .map_err(|e| format!("设置权限模式失败: {e}"))?;
-            let note = if perms.permission_mode == PermissionMode::Ask {
-                "将在下一轮 Claude/Claude Carbon 对话生效（非 Claude 引擎不受影响）。"
-            } else {
-                "已切换为无审批模式，已拒绝当前挂起审批并清空本会话放行规则。"
+            let note = match perms.permission_mode {
+                PermissionMode::Ask => {
+                    "推荐模式：安全只读自动放行，其余操作走审批并支持前缀级本会话放行（下一轮 Claude/Claude Carbon 生效）。"
+                }
+                PermissionMode::Auto => {
+                    "高自治少弹窗模式（注意：公司网关下可能自动放行写操作/高危命令，下一轮 Claude/Claude Carbon 生效）。"
+                }
+                PermissionMode::None => {
+                    "已切换为无审批模式，已拒绝当前挂起审批并清空本会话放行规则。"
+                }
             };
             Ok(CommandOutcome::Print(vec![
                 Line::from(format!(

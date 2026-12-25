@@ -204,6 +204,7 @@ export class ProviderRegistry {
   private readonly deterministic = new DeterministicStreamModelProvider();
   private readonly gateway: ModelProvider;
   private readonly pool?: PersistentCliPool;
+  private approvalDowngrade?: (mode: PermissionMode) => void;
 
   constructor(
     config: ModelConfig = modelConfigSchema.parse({}),
@@ -264,25 +265,39 @@ export class ProviderRegistry {
   }
 
   reloadPermissionSettings(model: ModelConfig): void {
-    if (this.modelConfigPath) this.refreshModelSettings();
-    else this.applyCliPermissions(model);
+    if (this.modelConfigPath) {
+      this.refreshModelSettings();
+    } else {
+      const previous = this.cliPermissions.permissionMode;
+      this.applyCliPermissions(model);
+      this.applyApprovalDowngrade(previous);
+    }
   }
 
-  allowsInteractiveApproval(): boolean {
+  onApprovalDowngrade(listener: (mode: PermissionMode) => void): void { this.approvalDowngrade = listener; }
+
+  allowsInteractiveApproval(mode: Exclude<PermissionMode, "none">): boolean {
     this.refreshModelSettings();
-    return !this.modelConfigError && this.cliPermissions.permissionMode === "ask";
+    const current = this.cliPermissions.permissionMode;
+    return !this.modelConfigError && current !== "none" && (mode === "ask" || current === "auto");
   }
-
-  invalidateApprovalSessions(): void { this.pool?.invalidateApprovalSessions(); }
 
   private applyCliPermissions(model: ModelConfig): void {
-    const previous = this.cliPermissions.permissionMode;
     this.cliPermissions = {
       strictMcp: model.strict_mcp, extraAllowedTools: this.botId === "main" ? model.extra_allowed_tools : [],
       permissionMode: this.botId === "main" ? model.permission_mode : "none",
     };
     this.approvalTimeoutMs = model.approval_timeout_ms;
-    if (previous === "ask" && this.cliPermissions.permissionMode === "none") this.invalidateApprovalSessions();
+  }
+
+  private applyApprovalDowngrade(previous: PermissionMode): void {
+    const current = this.modelConfigError ? "none" : this.cliPermissions.permissionMode;
+    if (previous === current || (current !== "none" && previous !== "auto")) return;
+    try {
+      this.approvalDowngrade?.(current);
+    } finally {
+      this.pool?.invalidateApprovalSessions(current);
+    }
   }
 
   catalog(): ModelCatalog {
@@ -350,6 +365,7 @@ export class ProviderRegistry {
 
   private refreshModelSettings(): void {
     if (!this.modelConfigPath) return;
+    const previous = this.modelConfigError ? "none" : this.cliPermissions.permissionMode;
     let readVersion: string | undefined;
     try {
       const stat = lstatSync(this.modelConfigPath, { bigint: true, throwIfNoEntry: false });
@@ -375,6 +391,7 @@ export class ProviderRegistry {
       this.modelConfigError = new Error("Invalid bot.toml for bot=" + this.botId + ": " + detail);
     }
     this.modelFileVersion = readVersion;
+    this.applyApprovalDowngrade(previous);
   }
 
   private discoverCli(): HerdrAgentDiscoveryResult | undefined {
@@ -487,9 +504,10 @@ export class ProviderRegistry {
       args: ["--input-format", "stream-json", ...agyStreamArgs(model, effort)], createParser: () => agyJsonParser(options.secrets),
       formatInput: (req, first) => agyStreamJsonInput((first ? req.frozenPrefix + "\n\n" : "") + formatInput(req, first)),
     };
+    const mode = options.permissionMode;
     return { kind: "ndjson", provider: engine, ...base,
-      ...(options.permissionMode === "ask" ? { approval: {
-        timeoutMs: this.approvalTimeoutMs, enabled: () => this.allowsInteractiveApproval(),
+      ...(mode !== "none" ? { approval: {
+        mode, timeoutMs: this.approvalTimeoutMs, enabled: () => this.allowsInteractiveApproval(mode),
       } } : {}),
       args: claudeStreamArgs(model, frozenPrefix, options, effort), createParser: () => streamJsonParser(engine, options.secrets),
       formatInput: (req, first) => streamJsonInput(formatInput(req, first)) };

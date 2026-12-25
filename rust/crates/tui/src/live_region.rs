@@ -869,10 +869,17 @@ pub fn format_approval_resolved_line(
         format!(": {}", truncate_display_width(&summary, 120))
     };
     match ev.decision {
-        ApprovalDecision::AllowOnce => Line::from(Span::styled(
-            format!("✓ 已允许一次 · {tool}{tail}"),
-            palette.green(),
-        )),
+        ApprovalDecision::AllowOnce => {
+            let label = if ev.reason == ApprovalResolutionReason::SafeReadonly {
+                "✓ 已自动放行（安全只读）"
+            } else {
+                "✓ 已允许一次"
+            };
+            Line::from(Span::styled(
+                format!("{label} · {tool}{tail}"),
+                palette.green(),
+            ))
+        }
         ApprovalDecision::AllowSession => {
             let scope = ev
                 .rule_key
@@ -896,7 +903,9 @@ pub fn format_approval_resolved_line(
                 ApprovalResolutionReason::Cancelled => "已取消",
                 ApprovalResolutionReason::ProcessExit => "进程退出",
                 ApprovalResolutionReason::ModeDowngrade => "权限已降级",
-                ApprovalResolutionReason::User | ApprovalResolutionReason::SessionRule => "用户拒绝",
+                ApprovalResolutionReason::User
+                | ApprovalResolutionReason::SessionRule
+                | ApprovalResolutionReason::SafeReadonly => "用户拒绝",
             };
             Line::from(Span::styled(
                 format!("✗ 已拒绝（{reason}） · {tool}{tail}"),

@@ -52,7 +52,7 @@ export const ModelSelectionPatchSchema = z.union([
 export type ModelSelectionPatchInput = Readonly<z.input<typeof ModelSelectionPatchSchema>>;
 export type ModelSelectionPatch = Readonly<z.output<typeof ModelSelectionPatchSchema>>;
 
-export const PermissionModeSchema = z.enum(["none", "ask"]);
+export const PermissionModeSchema = z.enum(["none", "ask", "auto"]);
 export type PermissionMode = z.infer<typeof PermissionModeSchema>;
 
 const cliCredentialKeys = z.enum([
@@ -265,8 +265,9 @@ export function parseBotSettings(source: Uint8Array | undefined, botId: string):
   if (botId !== "main" && settings.model.extra_allowed_tools.length > 0) {
     throw new Error("model.extra_allowed_tools is only supported for the main bot (bot_id=" + botId + ")");
   }
-  if (botId !== "main" && settings.model.permission_mode === "ask") {
-    throw new Error('model.permission_mode = "ask" is only supported for the main bot (bot_id=' + botId + ")");
+  if (botId !== "main" && settings.model.permission_mode !== "none") {
+    throw new Error("model.permission_mode = " + JSON.stringify(settings.model.permission_mode)
+      + " is only supported for the main bot (bot_id=" + botId + ")");
   }
   return { ...settings, worker: { isolation: settings.worker.isolation ?? (botId === "main" ? "host" : "sandbox") } };
 }

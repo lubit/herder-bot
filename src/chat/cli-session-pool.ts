@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import type { BotContext } from "../core/bot-context.ts";
+import type { PermissionMode } from "../core/config.ts";
 import { resolveEffectiveEffort, type ModelEffort } from "../core/model-effort.ts";
 import { redactText } from "../core/redact.ts";
 import { CHAT_HISTORY_TURN_LIMIT, type ModelStreamChunk, type ModelStreamRequest, type ThinkingSource } from "./contracts.ts";
@@ -42,7 +43,11 @@ export interface NdjsonSessionSpec extends SessionSpec {
   readonly kind: "ndjson";
   readonly args: readonly string[];
   readonly createParser: FrameParserFactory;
-  readonly approval?: { readonly timeoutMs: number; readonly enabled: () => boolean };
+  readonly approval?: {
+    readonly mode: Exclude<PermissionMode, "none">;
+    readonly timeoutMs: number;
+    readonly enabled: () => boolean;
+  };
 }
 
 export interface CodexAppServerSpec extends SessionSpec {
@@ -71,6 +76,7 @@ interface PoolEntry {
   readonly sessionKey: string;
   readonly transient: boolean;
   readonly proc: JsonLineProcess;
+  readonly approvalMode?: Exclude<PermissionMode, "none">;
   readonly approvalRules?: Set<string>;
   retiring: boolean;
   busy: boolean;
@@ -198,7 +204,7 @@ export class PersistentCliPool {
     const slot = chatSlot(chatId, spec.botId);
     const key = sessionKey(spec);
     const existing = this.entries.get(slot);
-    if (existing && existing.sessionKey === key && existing.proc.alive) {
+    if (existing && existing.sessionKey === key && existing.proc.alive && !existing.retiring) {
       if (!existing.busy) this.touchIdle(existing);
       return;
     }
@@ -224,13 +230,14 @@ export class PersistentCliPool {
     for (const slot of [...this.entries.keys()]) this.evict(slot);
   }
 
-  invalidateApprovalSessions(): void {
+  invalidateApprovalSessions(keep: PermissionMode = "none"): void {
     for (const entry of this.entries.values()) {
-      if (!entry.approvalRules) continue;
-      entry.approvalRules.clear();
-      // A busy child can finish its reply after receiving the pending denials.
+      if (!entry.approvalMode || entry.approvalMode === keep) continue;
+      entry.approvalRules?.clear();
       entry.retiring = true;
-      if (!entry.busy) this.evictIfCurrent(entry);
+      // Auto can execute tools without consulting the broker, even on a busy turn.
+      // Ask can receive its pending denials and finish before the slot is evicted.
+      if (entry.approvalMode === "auto" || !entry.busy) this.evictIfCurrent(entry);
     }
   }
 
@@ -314,9 +321,10 @@ export class PersistentCliPool {
     if (!transient) this.evictOverflow();
     const protocolArgs = spec.kind === "codex-app-server" ? ["app-server"] : spec.args;
     const proc = new JsonLineProcess(spec.binary, [...(spec.argvPrefix ?? []), ...protocolArgs], spec);
+    const approvalMode = spec.kind === "ndjson" ? spec.approval?.mode : undefined;
     const entry: PoolEntry = {
       slot, sessionKey: key, generation: ++this.nextGeneration, transient, proc,
-      approvalRules: spec.kind === "ndjson" && spec.approval ? new Set() : undefined,
+      approvalMode, approvalRules: approvalMode ? new Set<string>() : undefined,
       retiring: false, busy: false, turnsCompleted: 0, expectedHistoryLen: 0,
       lastUsedAt: Date.now(), lastModel: "", idleTimer: null, nextRpcId: 1,
     };
@@ -374,6 +382,7 @@ export class PersistentCliPool {
     if (!entry) return;
     // Invalidate the generation before disposing wakes a pending handshake or turn.
     this.entries.delete(slot);
+    entry.approvalRules?.clear();
     this.clearIdle(entry);
     entry.proc.dispose();
   }
@@ -418,7 +427,7 @@ export class PersistentCliPool {
           requestId, toolName, input, displayName: asText(control.display_name),
           description: asText(control.description), decisionReason: asText(control.decision_reason),
         }, {
-          chatId, turnId, timeoutMs: approval.timeoutMs, rules, notify: approvals.notify,
+          chatId, turnId, timeoutMs: approval.timeoutMs, rules, mode: approval.mode, notify: approvals.notify,
           respond: (decision, message) => respond(requestId, decision === "deny"
             ? { behavior: "deny", message } : { behavior: "allow", updatedInput: input }),
         });

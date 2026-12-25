@@ -1014,6 +1014,7 @@ pub enum PermissionMode {
     #[default]
     None,
     Ask,
+    Auto,
 }
 
 impl PermissionMode {
@@ -1021,6 +1022,7 @@ impl PermissionMode {
         match self {
             PermissionMode::None => "none",
             PermissionMode::Ask => "ask",
+            PermissionMode::Auto => "auto",
         }
     }
 }
@@ -1048,6 +1050,7 @@ impl ApprovalDecision {
 pub enum ApprovalResolutionReason {
     User,
     SessionRule,
+    SafeReadonly,
     Timeout,
     Cancelled,
     ProcessExit,
@@ -1059,6 +1062,7 @@ impl ApprovalResolutionReason {
         match self {
             ApprovalResolutionReason::User => "user",
             ApprovalResolutionReason::SessionRule => "session_rule",
+            ApprovalResolutionReason::SafeReadonly => "safe_readonly",
             ApprovalResolutionReason::Timeout => "timeout",
             ApprovalResolutionReason::Cancelled => "cancelled",
             ApprovalResolutionReason::ProcessExit => "process_exit",

@@ -1770,7 +1770,7 @@ where
     let ask_mode = matches!(
         spec.kind,
         PersistentSpecKind::ClaudeStream {
-            permission_mode: PermissionMode::Ask,
+            permission_mode: PermissionMode::Ask | PermissionMode::Auto,
             ..
         }
     );

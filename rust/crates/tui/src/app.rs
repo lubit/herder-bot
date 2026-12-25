@@ -1600,6 +1600,15 @@ fn process_chat_event(
             serde_json::from_value::<ToolApprovalResolvedPayload>(event.payload.clone())
         {
             pending_approvals.retain(|p| p.approval_id != ev.approval_id);
+            if ev.decision != ApprovalDecision::Deny
+                && matches!(
+                    ev.reason,
+                    herdr_bot_protocol::ApprovalResolutionReason::SafeReadonly
+                        | herdr_bot_protocol::ApprovalResolutionReason::SessionRule
+                )
+            {
+                return false;
+            }
             let line = format_approval_resolved_line(&ev, palette);
             if let Some(turn) = active_turn.as_mut() {
                 pending_commit.extend(turn.renderer.push_async_notice(vec![line]));
@@ -3432,5 +3441,48 @@ mod tests {
         assert!(approvals.is_empty());
         assert_eq!(pending.len(), 1);
         assert!(pending[0].to_string().contains('✓'));
+
+        // SafeReadonly and SessionRule auto-allows stay silent in scrollback.
+        for (seq, decision, reason) in [
+            (4, "allow_once", "safe_readonly"),
+            (5, "allow_session", "session_rule"),
+        ] {
+            let auto_ev = ChatEventRecord {
+                seq,
+                chat_id: "default".into(),
+                turn_id: Some("t1".into()),
+                kind: "tool_approval_resolved".into(),
+                payload: json!({
+                    "approval_id": format!("auto-{seq}"),
+                    "request_id": format!("req-{seq}"),
+                    "chat_id": "default",
+                    "turn_id": "t1",
+                    "tool_name": "Bash",
+                    "summary": "ls -la",
+                    "decision": decision,
+                    "reason": reason,
+                    "rule_key": null
+                }),
+                created_at: None,
+            };
+            process_chat_event(
+                &auto_ev,
+                "default",
+                "main",
+                0,
+                &mut active_turn,
+                &mut approvals,
+                &mut last_reply_md,
+                &mut active_model,
+                &mut explicit_provider,
+                &mut explicit_model,
+                &mut established,
+                &mut pending,
+                80,
+                palette,
+                now,
+            );
+        }
+        assert_eq!(pending.len(), 1, "safe_readonly and session_rule must not spam scrollback");
     }
 }

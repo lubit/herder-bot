@@ -21,7 +21,7 @@ export type ChatEventKind = z.infer<typeof ChatEventKindSchema>;
 
 export const ApprovalDecisionSchema = z.enum(["allow_once", "allow_session", "deny"]);
 export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
-export const ApprovalReasonSchema = z.enum(["user", "session_rule", "timeout", "cancelled", "process_exit", "mode_downgrade"]);
+export const ApprovalReasonSchema = z.enum(["user", "session_rule", "safe_readonly", "timeout", "cancelled", "process_exit", "mode_downgrade"]);
 export type ApprovalReason = z.infer<typeof ApprovalReasonSchema>;
 
 const approvalPayloadSchema = z.object({

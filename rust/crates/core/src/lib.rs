@@ -26,9 +26,9 @@ use herdr_bot_protocol::{
     ChatEnsureResponse, ChatThreadsResponse, ChatTurnsResponse, CorrectionRecord,
     CorrectionRequest, DecideApprovalRequest, DecideApprovalResponse, EndpointFile, EventsPage,
     ListRunsResponse, MemoryRecallResponse, ModelCatalog, ModelSelection, OrcaBoardResponse,
-    OrcaItemActionInput, OrcaItemActionResponse, PermissionsResponse, SelectModelRequest,
-    SelectModelResponse, SendChatInput, SendChatResponse, SetPermissionModeRequest, StatsResponse,
-    SummaryResponse,
+    OrcaItemActionInput, OrcaItemActionResponse, PermissionMode, PermissionsResponse,
+    SelectModelRequest, SelectModelResponse, SendChatInput, SendChatResponse,
+    SetPermissionModeRequest, StatsResponse, SummaryResponse,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -558,7 +558,7 @@ impl CoreHandle {
         req: SetPermissionModeRequest,
     ) -> CoreResult<PermissionsResponse> {
         let runtimes = Arc::clone(&self.inner.runtimes);
-        run_blocking(move || {
+        let (engine, perms, prev_mode) = run_blocking(move || {
             let bid = req
                 .bot_id
                 .as_deref()
@@ -568,9 +568,15 @@ impl CoreHandle {
                 .to_string();
             config::validate_bot_permission_mode(&bid, req.permission_mode)?;
             let engine = runtimes.get_or_init(&bid)?;
-            engine.set_permission_mode(req.permission_mode)
+            let prev = engine.providers.model_config_snapshot().permission_mode;
+            let perms = engine.set_permission_mode(req.permission_mode)?;
+            Ok::<_, CoreError>((engine, perms, prev))
         })
-        .await
+        .await?;
+        if prev_mode == PermissionMode::Auto && perms.permission_mode == PermissionMode::Ask {
+            engine.providers.pool.dispose_all().await;
+        }
+        Ok(perms)
     }
 
     pub async fn orca_board(

@@ -39,7 +39,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/thinking", "/thinking [summary|on|off]"),
     ("/approve", "/approve [once|session]"),
     ("/deny", "/deny [reason...]"),
-    ("/permission", "/permission [ask|none]"),
+    ("/permission", "/permission [none|ask|auto]"),
     ("/threads", "/threads [all] — List threads for this bot"),
     ("/switch", "/switch <chat_id|#N> — Switch to another thread"),
     (
@@ -763,8 +763,21 @@ fn compute_completion(
             ("session".to_string(), "本会话按规则自动放行".to_string(), false),
         ],
         "/permission" if arg_index == 0 => vec![
-            ("ask".to_string(), "启用工具交互审批（仅 main / Claude）".to_string(), false),
-            ("none".to_string(), "关闭审批，仅使用免审白名单".to_string(), false),
+            (
+                "none".to_string(),
+                "关闭审批，仅使用免审白名单".to_string(),
+                false,
+            ),
+            (
+                "ask".to_string(),
+                "推荐：安全只读免审，其余交互审批（支持前缀放行）".to_string(),
+                false,
+            ),
+            (
+                "auto".to_string(),
+                "高自治少弹窗（网关下可能自动放行写操作）".to_string(),
+                false,
+            ),
         ],
         "/copy" if arg_index == 0 => vec![
             (

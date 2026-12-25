@@ -578,9 +578,10 @@ pub fn validate_bot_extra_allowed_tools(
 }
 
 pub fn validate_bot_permission_mode(bot_id: &str, mode: PermissionMode) -> CoreResult<()> {
-    if bot_id != "main" && mode == PermissionMode::Ask {
+    if bot_id != "main" && mode != PermissionMode::None {
         return Err(CoreError::InvalidInput(format!(
-            "model.permission_mode = \"ask\" is only supported for the main bot (bot_id={bot_id})"
+            "model.permission_mode = \"{}\" is only supported for the main bot (bot_id={bot_id})",
+            mode.as_str()
         )));
     }
     Ok(())
@@ -1771,11 +1772,16 @@ extra_allowed_tools = [
         assert_eq!(settings.model.permission_mode, PermissionMode::None);
         assert_eq!(settings.model.approval_timeout_ms, DEFAULT_APPROVAL_TIMEOUT_MS);
 
-        // Non-main bots cannot enable ask.
+        // Non-main bots cannot enable ask or auto.
         assert!(validate_bot_permission_mode("main", PermissionMode::Ask).is_ok());
+        assert!(validate_bot_permission_mode("main", PermissionMode::Auto).is_ok());
         assert!(validate_bot_permission_mode("worker", PermissionMode::None).is_ok());
         assert!(matches!(
             validate_bot_permission_mode("worker", PermissionMode::Ask),
+            Err(CoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_bot_permission_mode("worker", PermissionMode::Auto),
             Err(CoreError::InvalidInput(_))
         ));
 
@@ -1806,6 +1812,14 @@ extra_allowed_tools = [
         );
         assert_eq!(
             effective_permission_mode("main", "reflection", "claude", PermissionMode::Ask),
+            PermissionMode::None
+        );
+        assert_eq!(
+            effective_permission_mode("main", "user", "claude", PermissionMode::Auto),
+            PermissionMode::Auto
+        );
+        assert_eq!(
+            effective_permission_mode("worker", "user", "claude", PermissionMode::Auto),
             PermissionMode::None
         );
         assert_eq!(

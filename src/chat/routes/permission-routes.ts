@@ -70,7 +70,7 @@ export function registerPermissionRoutes(server: Pick<ChatServer, "registerRoute
     const parsed = SetPermissionModeSchema.safeParse(body);
     if (!parsed.success) return error("invalid_payload", 400);
     const { bot_id, permission_mode } = parsed.data;
-    if (bot_id !== "main" && permission_mode === "ask") return error("approval_mode_requires_main", 400);
+    if (bot_id !== "main" && permission_mode !== "none") return error("approval_mode_requires_main", 400);
     try {
       const { brain, dir } = target(bot_id);
       if (!dir) return error("permission_config_not_available", 500);

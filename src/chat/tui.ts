@@ -272,7 +272,7 @@ const HELP = [
   "  /stop              Cancel the current reply",
   "  /approve [once|session]    Approve the first pending tool request",
   "  /deny [reason]     Deny the first pending tool request",
-  "  /permission [ask|none]     Show or set the tool approval mode",
+  "  /permission [none|ask|auto]  查看或切换工具审批模式",
   "  /help              Show available commands",
   "  /exit              Exit Herdr Bot TUI",
 ].join("\n");
@@ -406,7 +406,8 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
     const showApproval = (approval: ToolApprovalRequest) => {
       const label = [approval.display_name || approval.tool_name, approval.summary, approval.description, approval.decision_reason]
         .filter((text, index, entries) => text && entries.indexOf(text) === index).join(" · ");
-      const choices = approval.allow_session_supported ? "/approve once · /approve session · /deny" : "/approve once · /deny";
+      const session = approval.allow_session_supported ? " · /approve session（" + approval.rule_key + "）" : "";
+      const choices = "/approve once" + session + " · /deny";
       emitAsyncLine(clean("待审批 " + label + (approvals.size > 1 ? "（" + approvals.size + " 项）" : "") + "\n  " + choices), activeTurn, false);
       spinner.stop();
     };
@@ -447,7 +448,10 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
         } else {
           const parsed = ToolApprovalResolvedSchema.safeParse(payload);
           if (parsed.success && parsed.data.chat_id === chatId && approvals.delete(parsed.data.approval_id)) {
-            emitAsyncLine(clean("审批结果 " + parsed.data.tool_name + " · " + parsed.data.decision + " · " + parsed.data.reason), turn, false);
+            const { decision, reason, tool_name } = parsed.data;
+            if (decision === "deny" || (reason !== "safe_readonly" && reason !== "session_rule")) {
+              emitAsyncLine(clean("审批结果 " + tool_name + " · " + decision + " · " + reason), turn, false);
+            }
             approvalStatus();
           }
         }
@@ -743,15 +747,22 @@ export async function runBotTui(options: TuiOptions = {}): Promise<TuiResult> {
       },
       "/deny": (arg: string) => decideApproval("deny", arg || undefined),
       "/permission": async (arg: string) => {
-        const mode = arg ? PermissionModeSchema.parse(arg) : undefined;
+        const mode = arg ? PermissionModeSchema.safeParse(arg.toLowerCase()) : undefined;
+        if (mode && !mode.success) throw new Error("用法 /permission [none|ask|auto]");
+        const requested = mode?.data;
         const daemon = await refreshDaemon();
         const settings = daemon
-          ? await daemon.api<PermissionSettings>(mode ? "/v1/permissions" : "/v1/permissions?bot_id=" + bot.botId,
-            5_000, mode ? { bot_id: bot.botId, permission_mode: mode } : undefined)
-          : mode ? local.setPermissionMode(config.botDir, mode) : local.permissionSettings(config.botDir);
+          ? await daemon.api<PermissionSettings>(requested ? "/v1/permissions" : "/v1/permissions?bot_id=" + bot.botId,
+            5_000, requested ? { bot_id: bot.botId, permission_mode: requested } : undefined)
+          : requested ? local.setPermissionMode(config.botDir, requested) : local.permissionSettings(config.botDir);
         usedDaemon ||= daemon !== undefined;
-        if (daemon && mode === "none") await syncApprovals(daemon, chatCursor, chatId);
-        return "Permission mode (" + bot.botId + ") " + settings.permission_mode
+        if (daemon && (requested === "none" || requested === "ask")) await syncApprovals(daemon, chatCursor, chatId);
+        const descriptions = {
+          none: "仅使用免审白名单",
+          ask: "可识别的只读命令免审，其余请求审批",
+          auto: "网关下 Claude 可自动放行写操作，CLI 发出审批请求时由你决定",
+        } as const;
+        return "权限模式（" + bot.botId + "）" + settings.permission_mode + " · " + descriptions[settings.permission_mode]
           + " · 审批超时 " + settings.approval_timeout_ms / 1_000 + " 秒 · 免审规则 " + settings.extra_allowed_tools.length + " 条";
       },
     };

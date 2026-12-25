@@ -301,6 +301,7 @@ export class BrainEngine {
     this.hub = options.hub;
     this.providers = options.providerRegistry ?? new ProviderRegistry(undefined, { modelProvider: options.modelProvider, botId: options.botId });
     this.approvals = new ApprovalBroker(options.secrets);
+    this.providers.onApprovalDowngrade((mode) => this.approvals.downgrade(mode));
     this.promptFiles = options.promptFiles ?? new FileSystemPromptFilesProvider();
     this.prefixDb = this.store instanceof SqliteChatStore ? this.store.db : this.promptFiles.compiledDatabase ?? options.db;
     this.memoryRecall = options.memoryRecall ?? new NoopMemoryRecallProvider();
@@ -358,11 +359,7 @@ export class BrainEngine {
   }
 
   decideApproval(input: DecideApprovalRequest) {
-    return this.approvals.decide(input, () => {
-      const enabled = this.providers.allowsInteractiveApproval();
-      if (!enabled) this.providers.invalidateApprovalSessions();
-      return enabled;
-    });
+    return this.approvals.decide(input, (mode) => this.providers.allowsInteractiveApproval(mode));
   }
 
   permissionSettings(botDir?: string): PermissionSettings {
@@ -372,10 +369,6 @@ export class BrainEngine {
   setPermissionMode(botDir: string, mode: PermissionMode): PermissionSettings {
     const model = writePermissionMode(botDir, mode, this.options.botId ?? "main");
     this.providers.reloadPermissionSettings(model);
-    if (mode === "none") {
-      this.approvals.downgrade();
-      this.providers.invalidateApprovalSessions();
-    }
     return model;
   }
 

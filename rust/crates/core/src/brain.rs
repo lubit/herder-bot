@@ -1604,10 +1604,13 @@ impl BrainEngine {
 
     pub fn set_permission_mode(&self, mode: PermissionMode) -> CoreResult<PermissionsResponse> {
         validate_bot_permission_mode(&self.bot_id, mode)?;
+        let prev_mode = self.providers.model_config_snapshot().permission_mode;
         let (saved, _rollback) = write_permission_mode(&self.bot_dir, &self.bot_id, mode)?;
         self.providers.set_permission_mode_cached(saved)?;
         if saved == PermissionMode::None {
             self.approvals.downgrade_all();
+        } else if prev_mode == PermissionMode::Auto && saved == PermissionMode::Ask {
+            self.approvals.clear_all_session_rules();
         }
         Ok(self.get_permissions())
     }
@@ -4544,6 +4547,84 @@ for raw in sys.stdin:
         ));
         assert_eq!(rx.blocking_recv().unwrap().decision, ApprovalDecision::Deny);
         assert!(engine.approvals.list_pending("default").is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_permission_mode_auto_to_ask_clears_session_rules() {
+        let root = std::env::temp_dir().join(format!(
+            "herdr-auto-to-ask-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let config_dir = root.join("config");
+        let state_dir = root.join("state");
+        let main_bot_dir = config_dir.join("bots/main");
+        fs::create_dir_all(&main_bot_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(
+            main_bot_dir.join("bot.toml"),
+            "name = \"Main\"\n[model]\nprovider = \"claude\"\npermission_mode = \"auto\"\n",
+        )
+        .unwrap();
+
+        let core = CoreConfig {
+            state_dir: state_dir.clone(),
+            config_dir: config_dir.clone(),
+            cwd: root.clone(),
+            env: BTreeMap::from([
+                ("HOME".into(), root.display().to_string()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+            ]),
+        };
+        let bot_cfg = load_bot_config(&config_dir, &state_dir, "main").unwrap();
+        let desc = describe_bot(&bot_cfg.bot_dir, "main").unwrap();
+        let db = DbHandle::open(&state_dir.join("herdr-bot.db")).unwrap();
+        let (wakeups, _) = broadcast::channel(8);
+        let engine = BrainEngine::new(&core, &bot_cfg, &desc, db, wakeups).unwrap();
+
+        let req = crate::adapters::ControlCanUseToolRequest {
+            request_id: "req-a2a-1".to_string(),
+            tool_name: "Bash".to_string(),
+            display_name: "Bash".to_string(),
+            input: json!({ "command": "rkm get 123 -o /tmp/a.md" }),
+            description: None,
+            decision_reason: None,
+            tool_use_id: None,
+        };
+        let ApprovalRegistration::Pending { payload, rx } =
+            engine
+                .approvals
+                .register_or_auto_allow("default", "t1", &req, 60_000)
+        else {
+            panic!("expected pending");
+        };
+        engine
+            .decide_approval(&DecideApprovalRequest {
+                chat_id: "default".to_string(),
+                approval_id: payload.approval_id,
+                turn_id: Some("t1".to_string()),
+                decision: ApprovalDecision::AllowSession,
+                message: None,
+            })
+            .unwrap();
+        assert_eq!(rx.blocking_recv().unwrap().decision, ApprovalDecision::AllowSession);
+        assert!(matches!(
+            engine
+                .approvals
+                .register_or_auto_allow("default", "t1", &req, 60_000),
+            ApprovalRegistration::AutoAllowed { .. }
+        ));
+
+        // Switching auto -> ask clears session rules so the command prompts again.
+        let perms = engine.set_permission_mode(PermissionMode::Ask).unwrap();
+        assert_eq!(perms.permission_mode, PermissionMode::Ask);
+        assert!(matches!(
+            engine
+                .approvals
+                .register_or_auto_allow("default", "t2", &req, 60_000),
+            ApprovalRegistration::Pending { .. }
+        ));
 
         let _ = fs::remove_dir_all(&root);
     }

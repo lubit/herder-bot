@@ -368,6 +368,13 @@ pub fn claude_stream_args(
             args.push("--permission-prompt-tool".to_string());
             args.push("stdio".to_string());
         }
+        PermissionMode::Auto => {
+            args.push("host".to_string());
+            args.push("--permission-mode".to_string());
+            args.push("auto".to_string());
+            args.push("--permission-prompt-tool".to_string());
+            args.push("stdio".to_string());
+        }
     }
 
     let has_mcp = mcp_config_path.is_some_and(Path::exists);
@@ -379,8 +386,8 @@ pub fn claude_stream_args(
         args.push(mcp.display().to_string());
         args.push("--allowedTools".to_string());
         args.push(allowed.join(","));
-    } else if permission_mode == PermissionMode::Ask {
-        // Leave --tools unset in ask mode so built-in tools remain visible and prompt via stdio.
+    } else if permission_mode != PermissionMode::None {
+        // Leave --tools unset in ask/auto mode so built-in tools remain visible and prompt via stdio.
         if !normalized_extra.is_empty() {
             args.push("--allowedTools".to_string());
             args.push(normalized_extra.join(","));
@@ -1701,6 +1708,28 @@ mod tests {
             ask_mcp[mcp_idx + 3],
             "Read,Glob,Grep,mcp__herdr-bot__*,WebSearch"
         );
+
+        // Auto mode: adds --permission-mode auto alongside host/stdio and omits --tools without MCP.
+        let auto_no_mcp = claude_stream_args(
+            "claude-carbon",
+            "opus",
+            "PREFIX",
+            "",
+            true,
+            None,
+            &["WebSearch".to_string()],
+            &[],
+            PermissionMode::Auto,
+        );
+        let auto_pp = auto_no_mcp.iter().position(|a| a == "--permission-prompts").unwrap();
+        assert_eq!(auto_no_mcp[auto_pp + 1], "host");
+        assert_eq!(auto_no_mcp[auto_pp + 2], "--permission-mode");
+        assert_eq!(auto_no_mcp[auto_pp + 3], "auto");
+        assert_eq!(auto_no_mcp[auto_pp + 4], "--permission-prompt-tool");
+        assert_eq!(auto_no_mcp[auto_pp + 5], "stdio");
+        assert!(!auto_no_mcp.iter().any(|a| a == "--tools"));
+        let auto_at = auto_no_mcp.iter().position(|a| a == "--allowedTools").unwrap();
+        assert_eq!(auto_no_mcp[auto_at + 1], "WebSearch");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

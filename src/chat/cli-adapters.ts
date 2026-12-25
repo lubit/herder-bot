@@ -136,7 +136,7 @@ function claudeToolArgs(mcpConfig: string | undefined, extraAllowedTools: readon
     const merged = new Set([...BASE_CLAUDE_MCP_ALLOWED_TOOLS, ...extra]);
     return ["--mcp-config", mcpConfig, "--allowedTools", [...merged].join(",")];
   }
-  if (permissionMode === "ask") return extra.length ? ["--allowedTools", extra.join(",")] : [];
+  if (permissionMode !== "none") return extra.length ? ["--allowedTools", extra.join(",")] : [];
   if (extra.length === 0) return ["--tools", ""];
 
   const builtinNames = new Set<string>();
@@ -150,10 +150,12 @@ function claudeToolArgs(mcpConfig: string | undefined, extraAllowedTools: readon
 export function claudeStreamArgs(model: string, frozenPrefix: string, options: ClaudeStreamJsonOptions, effort?: ModelEffort): readonly string[] {
   const path = options.mcpConfigPath;
   const mcpConfig = path && existsSync(path) ? path : undefined;
-  const prompts = options.permissionMode === "ask" ? ["host", "--permission-prompt-tool", "stdio"] : ["none"];
+  const mode = options.permissionMode ?? "none";
+  const prompts = mode === "none" ? ["none"] : ["host", "--permission-prompt-tool", "stdio"];
   return [
-    ...STREAM_JSON_ARGS, "--verbose", "--include-partial-messages", "--permission-prompts", ...prompts,
-    ...claudeToolArgs(mcpConfig, options.extraAllowedTools, options.permissionMode),
+    ...STREAM_JSON_ARGS, "--verbose", "--include-partial-messages",
+    ...(mode === "auto" ? ["--permission-mode", "auto"] : []), "--permission-prompts", ...prompts,
+    ...claudeToolArgs(mcpConfig, options.extraAllowedTools, mode),
     "--no-session-persistence", "--settings", '{"disableAllHooks":true}',
     ...(options.strictMcp === false ? [] : ["--strict-mcp-config"]),
     ...(model ? ["--model", model] : []),
@@ -362,7 +364,8 @@ export class ClaudeStreamJsonModelProvider implements ModelProvider {
   }
 
   stream(request: ModelStreamRequest, signal?: AbortSignal): AsyncIterable<ModelStreamChunk> {
-    if (this.options.permissionMode === "ask") throw new Error(this.id + ": ask mode requires an interactive CLI session");
+    const mode = this.options.permissionMode ?? "none";
+    if (mode !== "none") throw new Error(this.id + ": " + mode + " mode requires an interactive CLI session");
     const args = claudeStreamArgs(request.model ?? "", request.frozenPrefix, this.options, request.effort);
     return streamCli(this.id, this.options.launch ?? this.options.binary ?? "claude", args, streamJsonInput(buildClaudePromptBody(request)),
       streamJsonParser(this.id, this.options.secrets), this.options, signal);
